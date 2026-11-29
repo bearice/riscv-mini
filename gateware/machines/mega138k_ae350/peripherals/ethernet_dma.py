@@ -22,18 +22,24 @@ class EthernetDDRPort(LiteXModule):
         self.requests=q=crossing([('addr',32),('write',1),('data',256),('mask',32)],'sys','ddr')
         self.responses=r=crossing([('data',256)],'ddr','sys')
         f=OneHotFSM(reset_state='IDLE');self.backend=ClockDomainsRenamer('ddr')(f)
-        addr,data,mask=Signal(32),Signal(256),Signal(32)
-        write=Signal();result=Signal(256)
+        addr,data,mask=Signal(32,reset_less=True),Signal(256,reset_less=True),Signal(32,reset_less=True)
+        write=Signal();result=Signal(256,reset_less=True)
+        idle_ce=[Signal(reset=1,name=f'eth_ddr_idle_ce{k}') for k in range(10)]
+        for _s in idle_ce:_s.attr.add(('syn_preserve',1))
+        idle_ce_next=(f.ongoing('IDLE') & ~q.source.valid) | (f.ongoing('RESP') & r.sink.ready)
+        self.sync.ddr += [
+            *[s.eq(idle_ce_next) for s in idle_ce],
+            If(idle_ce[0],addr.eq(q.source.addr),write.eq(q.source.write)),
+            If(idle_ce[1],mask.eq(q.source.mask)),
+            *[If(idle_ce[2+k],data[32*k:32*(k+1)].eq(q.source.data[32*k:32*(k+1)])) for k in range(8)],
+        ]
         self.comb += [ui.addr.eq(addr[2:31]),ui.cmd.eq(Mux(write,0,1)),ui.burst.eq(0),
             ui.wr_data.eq(data),ui.wr_data_mask.eq(mask),ui.wr_data_end.eq(ui.wr_data_en),
             r.sink.data.eq(result)]
         # IDLE samples the request head every cycle, so neither the CDC valid
         # nor the arbiter's ready enables the 256-bit registers. Write
         # acknowledgements carry stale data that no client reads.
-        f.act('IDLE',q.source.ready.eq(1),
-            NextValue(addr,q.source.addr),NextValue(data,q.source.data),
-            NextValue(mask,q.source.mask),NextValue(write,q.source.write),
-            If(q.source.valid,NextState('SEND')))
+        f.act('IDLE',q.source.ready.eq(1),If(q.source.valid,NextState('SEND')))
         f.act('SEND',self.pending.eq(1),ui.cmd_en.eq(~write|ui.wr_data_rdy),
             ui.wr_data_en.eq(write & ui.cmd_ready & ui.wr_data_rdy),
             If(ui.cmd_ready & (~write|ui.wr_data_rdy),

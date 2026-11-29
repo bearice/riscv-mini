@@ -353,7 +353,7 @@ class DDRSoC(LiteXModule):
             DDRMemoryArbiter(self.ddr.ui,cpu_ui,video.ui,self.ethernet_dma.memory.ui,self.usb.dma.memory.ui,gfx2d=self.gfx2d.ui))
         self.comb += [arbiter.network_pending.eq(self.ethernet_dma.memory.pending),
                       arbiter.usb_pending.eq(self.usb.dma.memory.pending),
-                      arbiter.gfx2d_pending.eq(self.gfx2d.engine.busy)]
+                      arbiter.gfx2d_pending.eq(self.gfx2d.ui_pending)]
         self.comb += [self.crg.hdmi_pll.mode.eq(video.mode),
                       self.crg.hdmi_pll.cus_idiv.eq(video.cus_pll[0:2]),
                       self.crg.hdmi_pll.cus_m8.eq(video.cus_pll[2:12]),
@@ -448,9 +448,9 @@ class DDRSoC(LiteXModule):
             'puts $syn_constraints {GLOBAL syn_romstyle=logic}',
             *['puts $syn_constraints {INS "ae350_ddr_fifo_%d" syn_ramstyle=block_ram}' % width
               for width in (REQ_WIDTH, RESP_WIDTH)],
-            'puts $syn_constraints {INS "g3d_dx_mem" syn_ramstyle=block_ram}',
-            'puts $syn_constraints {INS "g3d_dy_mem" syn_ramstyle=block_ram}',
             'puts $syn_constraints {INS "g3d_sb_mem" syn_ramstyle=block_ram}',
+            'puts $syn_constraints {INS "f3d_sb6_mem" syn_ramstyle=block_ram}',
+            'puts $syn_constraints {INS "g3d_recip_lut" syn_romstyle=block_rom}',
             'close $syn_constraints',
         ]
         if self.sfp is not None:

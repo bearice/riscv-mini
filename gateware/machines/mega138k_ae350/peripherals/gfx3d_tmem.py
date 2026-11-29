@@ -27,9 +27,9 @@ def _bank_row_offset(v_half, log2_w):
     """Compute v_half * max(1, 2^(log2_w - 1)) without negative shift counts."""
     out = Signal(12)
     cases = {0: out.eq(v_half)}
-    for k in range(1, 9):
+    for k in range(1, 11):
         cases[k] = out.eq(v_half << (k - 1))
-    cases["default"] = out.eq(v_half << 7)
+    cases["default"] = out.eq(v_half << 9)
     return out, Case(log2_w, cases)
 
 
@@ -43,7 +43,7 @@ class Tmem4Bank(Module):
       3 = Bank_OO (u[0]=1, v[0]=1)
     """
 
-    def __init__(self, depth_per_bank=1024, clock_domain="ddr"):
+    def __init__(self, depth_per_bank=1024, clock_domain="ddr", reg_wr=False):
         self.depth_per_bank = depth_per_bank
         self.adr_bits = (depth_per_bank - 1).bit_length()
 
@@ -86,15 +86,34 @@ class Tmem4Bank(Module):
             wr_bank_adr.eq((self.wr_base >> 2) + wr_row_off + wr_u_half),
         ]
 
-        for b in range(4):
-            self.comb += [
-                wr_ports[b].adr.eq(wr_bank_adr),
-                wr_ports[b].dat_w.eq(self.wr_dat),
-                wr_ports[b].we.eq(self.wr_en & (wr_bank == b)),
-                rd_ports[b].adr.eq(self.rd_adr[b]),
-                rd_ports[b].re.eq(self.rd_re),
-                self.rd_dat[b].eq(rd_ports[b].dat_r),
+        if reg_wr:
+            wr_adr_q = Signal(self.adr_bits, reset_less=True)
+            wr_dat_q = Signal(32, reset_less=True)
+            wr_we_q = [Signal(reset=0) for _ in range(4)]
+            self.sync += [
+                wr_adr_q.eq(wr_bank_adr),
+                wr_dat_q.eq(self.wr_dat),
+                *[wr_we_q[b].eq(self.wr_en & (wr_bank == b)) for b in range(4)],
             ]
+            for b in range(4):
+                self.comb += [
+                    wr_ports[b].adr.eq(wr_adr_q),
+                    wr_ports[b].dat_w.eq(wr_dat_q),
+                    wr_ports[b].we.eq(wr_we_q[b]),
+                    rd_ports[b].adr.eq(self.rd_adr[b]),
+                    rd_ports[b].re.eq(self.rd_re),
+                    self.rd_dat[b].eq(rd_ports[b].dat_r),
+                ]
+        else:
+            for b in range(4):
+                self.comb += [
+                    wr_ports[b].adr.eq(wr_bank_adr),
+                    wr_ports[b].dat_w.eq(self.wr_dat),
+                    wr_ports[b].we.eq(self.wr_en & (wr_bank == b)),
+                    rd_ports[b].adr.eq(self.rd_adr[b]),
+                    rd_ports[b].re.eq(self.rd_re),
+                    self.rd_dat[b].eq(rd_ports[b].dat_r),
+                ]
 
 
 class TmemSampler(Module):
@@ -145,63 +164,91 @@ class TmemSampler(Module):
         self.wv = Signal(8)
         self.bounds_discard = Signal()
 
-        # --- Stage 0: Signed UV corner wrap & bank address generation ---
+        # --- Stage 0: Pre-registered power-of-2 bitmasks & Signed UV corner wrap ---
         u_raw0 = Signal((32, True))
         v_raw0 = Signal((32, True))
-        u1_lo = Signal(14)
-        v1_lo = Signal(14)
-        tex_w = Signal(13)
-        tex_h = Signal(13)
-        mask_w = Signal(12)
-        mask_h = Signal(12)
+        u1_lo12 = Signal(12)
+        v1_lo12 = Signal(12)
+        w_mask_c = Signal(12)
+        h_mask_c = Signal(12)
+        mask_w_r = Signal(12, reset=15)
+        mask_h_r = Signal(12, reset=15)
+        inv_mask_w_r = Signal(12, reset=0xFF0)
+        inv_mask_h_r = Signal(12, reset=0xFF0)
+        tmem_base_c = [Signal(10, reset_less=True, name=f"tmem_base_c{k}") for k in range(4)]
+        log2_tex_w_v0 = Signal(4, reset=4, name="tmem_log2w_v0")
+        log2_tex_w_v1 = Signal(4, reset=4, name="tmem_log2w_v1")
+        for _s in (*tmem_base_c, log2_tex_w_v0, log2_tex_w_v1):
+            _s.attr.add(("syn_preserve", 1))
+        log2_tex_w_v0.attr.add(("syn_maxfan", 4))
+        log2_tex_w_v1.attr.add(("syn_maxfan", 4))
+        self.comb += [
+            Case(self.log2_tex_w, {
+                **{k: w_mask_c.eq((1 << k) - 1) for k in range(13)},
+                "default": w_mask_c.eq(0xFFF),
+            }),
+            Case(self.log2_tex_h, {
+                **{k: h_mask_c.eq((1 << k) - 1) for k in range(13)},
+                "default": h_mask_c.eq(0xFFF),
+            }),
+        ]
+        self.sync += [
+            mask_w_r.eq(w_mask_c),
+            mask_h_r.eq(h_mask_c),
+            inv_mask_w_r.eq(0xFFF ^ w_mask_c),
+            inv_mask_h_r.eq(0xFFF ^ h_mask_c),
+            *[tb.eq(self.tmem_base[2:12]) for tb in tmem_base_c],
+            log2_tex_w_v0.eq(self.log2_tex_w),
+            log2_tex_w_v1.eq(self.log2_tex_w),
+        ]
 
         self.comb += [
             u_raw0.eq(self.u_q32_16[16:48]),
-            u1_lo.eq(Cat(u_raw0[0:13], Constant(0, 1)) + 1),
+            u1_lo12.eq(u_raw0[0:12] + 1),
             v_raw0.eq(self.v_q32_16[16:48]),
-            v1_lo.eq(Cat(v_raw0[0:13], Constant(0, 1)) + 1),
-            tex_w.eq(1 << self.log2_tex_w),
-            tex_h.eq(1 << self.log2_tex_h),
-            mask_w.eq(tex_w - 1),
-            mask_h.eq(tex_h - 1),
+            v1_lo12.eq(v_raw0[0:12] + 1),
         ]
 
-        def wrap_coord0(raw, size, mask, mode):
-            """Compute wrapped 12-bit coordinate and OOB flag for +0 axis."""
-            oob = Signal()
-            clamped = Signal(12)
-            wrapped = Signal(12)
-            is_neg = raw[31]
-            is_ge_size = (~raw[31]) & ((raw[13:31] != 0) | (raw[0:13] >= size))
+        def wrap_axis(raw0, lo12, mask, inv_mask, mode):
+            """Compute wrapped 12-bit coords and OOB flags for (+0, +1) via power-of-2 bitmasks."""
+            hi_gt = Signal()
+            lo_ge0 = Signal()
+            at_max = Signal()
+            neg0 = Signal()
+            neg1 = Signal()
+            ge0 = Signal()
+            ge1 = Signal()
+            oob0 = Signal()
+            oob1 = Signal()
+            is_rep = Signal()
+            rep0 = Signal(12)
+            rep1 = Signal(12)
+            clamp0 = Signal(12)
+            clamp1 = Signal(12)
+            w0 = Signal(12)
+            w1 = Signal(12)
             self.comb += [
-                oob.eq(is_neg | is_ge_size),
-                clamped.eq(
-                    Mux(is_neg, 0, Mux(is_ge_size, mask, raw[0:12]))
-                ),
-                wrapped.eq(Mux(mode == WRAP_REPEAT, raw[0:12] & mask, clamped)),
+                hi_gt.eq(raw0[12:31] != 0),
+                lo_ge0.eq((raw0[0:12] & inv_mask) != 0),
+                at_max.eq((raw0[0:12] | inv_mask) == 0xFFF),
+                neg0.eq(raw0[31]),
+                neg1.eq(raw0[31] & (raw0[0:31] != 0x7fffffff)),
+                ge0.eq((raw0[31] == 0) & (hi_gt | lo_ge0)),
+                ge1.eq((raw0[31] == 0) & (hi_gt | lo_ge0 | at_max)),
+                oob0.eq(neg0 | ge0),
+                oob1.eq(neg1 | ge1),
+                is_rep.eq(mode == WRAP_REPEAT),
+                rep0.eq(raw0[0:12] & mask),
+                rep1.eq(lo12 & mask),
+                clamp0.eq(Mux(neg0, 0, Mux(ge0, mask, raw0[0:12]))),
+                clamp1.eq(Mux(neg1, 0, Mux(ge1, mask, lo12))),
+                w0.eq(Mux(is_rep, rep0, clamp0)),
+                w1.eq(Mux(is_rep, rep1, clamp1)),
             ]
-            return wrapped, oob
+            return w0, oob0, w1, oob1
 
-        def wrap_coord1(raw0, lo1, size, mask, mode):
-            """Compute wrapped 12-bit coordinate and OOB flag for raw0 + 1."""
-            oob = Signal()
-            clamped = Signal(12)
-            wrapped = Signal(12)
-            is_neg = raw0[31] & (raw0[0:31] != 0x7fffffff)
-            is_ge_size = (~raw0[31]) & ((raw0[13:31] != 0) | (lo1 >= size))
-            self.comb += [
-                oob.eq(is_neg | is_ge_size),
-                clamped.eq(
-                    Mux(is_neg, 0, Mux(is_ge_size, mask, lo1[0:12]))
-                ),
-                wrapped.eq(Mux(mode == WRAP_REPEAT, lo1[0:12] & mask, clamped)),
-            ]
-            return wrapped, oob
-
-        u0_w, oob_u0 = wrap_coord0(u_raw0, tex_w, mask_w, self.wrap_u)
-        u1_w, oob_u1 = wrap_coord1(u_raw0, u1_lo, tex_w, mask_w, self.wrap_u)
-        v0_w, oob_v0 = wrap_coord0(v_raw0, tex_h, mask_h, self.wrap_v)
-        v1_w, oob_v1 = wrap_coord1(v_raw0, v1_lo, tex_h, mask_h, self.wrap_v)
+        u0_w, oob_u0, u1_w, oob_u1 = wrap_axis(u_raw0, u1_lo12, mask_w_r, inv_mask_w_r, self.wrap_u)
+        v0_w, oob_v0, v1_w, oob_v1 = wrap_axis(v_raw0, v1_lo12, mask_h_r, inv_mask_h_r, self.wrap_v)
 
         # --- Stage 0 -> Stage 1: Register wrapped coords & wu/wv ---
         s0_valid = Signal()
@@ -239,16 +286,20 @@ class TmemSampler(Module):
         c_badr = [Signal(tmem.adr_bits) for _ in range(4)]
         c_oob = [Signal() for _ in range(4)]
 
+        row_off_v0, row_case_v0 = _bank_row_offset(v0_r[1:12], log2_tex_w_v0)
+        row_off_v1, row_case_v1 = _bank_row_offset(v1_r[1:12], log2_tex_w_v1)
+        self.comb += [
+            row_case_v0,
+            row_case_v1,
+        ]
+
         for idx, (uk, vm, ou, ov) in enumerate(corners_uv):
-            v_half = Signal(11)
-            u_half = Signal(11)
-            row_off, row_case = _bank_row_offset(v_half, self.log2_tex_w)
+            row_off_vm = row_off_v1 if idx >= 2 else row_off_v0
             self.comb += [
                 c_bank[idx].eq(Cat(uk[0], vm[0])),
-                v_half.eq(vm[1:12]),
-                u_half.eq(uk[1:12]),
-                row_case,
-                c_badr[idx].eq((self.tmem_base >> 2) + row_off + u_half),
+                c_badr[idx].eq(
+                    tmem_base_c[idx] + (row_off_vm[0:tmem.adr_bits] | uk[1:1 + tmem.adr_bits])
+                ),
                 c_oob[idx].eq(
                     ((self.wrap_u == WRAP_BORDER_DISCARD) & ou)
                     | ((self.wrap_v == WRAP_BORDER_DISCARD) & ov)

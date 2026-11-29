@@ -29,12 +29,19 @@ class RegisteredFlagAsyncFIFO(Module, _FIFOInterface):
         self.submodules += produce, consume
         self.comb += [produce.ce.eq(self.writable & self.we),
                       consume.ce.eq(self.readable & self.re)]
-        produce_rdomain = Signal(depth_bits+1)
-        produce.q.attr.add("no_retiming")
-        self.specials += MultiReg(produce.q, produce_rdomain, "read")
-        consume_wdomain = Signal(depth_bits+1)
-        consume.q.attr.add("no_retiming")
-        self.specials += MultiReg(consume.q, consume_wdomain, "write")
+        produce_gray_tx = Signal(depth_bits + 1)
+        produce_gray_tx.attr.add("no_retiming")
+        produce_gray_tx.attr.add(("syn_preserve", 1))
+        self.sync.write += produce_gray_tx.eq(produce.q_next)
+        produce_rdomain = Signal(depth_bits + 1)
+        self.specials += MultiReg(produce_gray_tx, produce_rdomain, "read", n=3)
+
+        consume_gray_tx = Signal(depth_bits + 1)
+        consume_gray_tx.attr.add("no_retiming")
+        consume_gray_tx.attr.add(("syn_preserve", 1))
+        self.sync.read += consume_gray_tx.eq(consume.q_next)
+        consume_wdomain = Signal(depth_bits + 1)
+        self.specials += MultiReg(consume_gray_tx, consume_wdomain, "write", n=3)
         self.writable.reset = Constant(1)
         p = produce.q_next
         full = (p[-1] != consume_wdomain[-1]) & (p[-2] != consume_wdomain[-2])
@@ -150,16 +157,18 @@ class SDClockCrossing(LiteXModule):
             If(resp.source.valid & resp.source.ready,pending.eq(0))]
         fsm=FSM(reset_state='IDLE');self.backend=ClockDomainsRenamer('mem')(fsm)
         off,data,result=Signal(12),Signal(32),Signal(32)
+        off.attr.add(("syn_maxfan", 8))
         write,error=Signal(),Signal()
         self.comb += [native.off.eq(off),native.wdata.eq(data),native.write.eq(write),
                       resp.sink.data.eq(result),resp.sink.error.eq(error)]
         fsm.act('IDLE',req.source.ready.eq(1),If(req.source.valid,
             NextValue(off,req.source.off),NextValue(data,req.source.data),NextValue(write,req.source.write),NextState('DECODE')))
         # The native read mux settles into free-running registers during
-        # DECODE; SAMPLE captures them, keeping the mux off the enables.
+        # DECODE/DECODE2; SAMPLE captures them, keeping the mux off the enables.
         rdata_q,ok_q=Signal(32),Signal()
         self.sync.mem += [rdata_q.eq(native.rdata),ok_q.eq(native.ok)]
-        fsm.act('DECODE',native.selected.eq(1),NextState('SAMPLE'))
+        fsm.act('DECODE',native.selected.eq(1),NextState('DECODE2'))
+        fsm.act('DECODE2',native.selected.eq(1),NextState('SAMPLE'))
         fsm.act('SAMPLE',native.selected.eq(1),NextValue(result,rdata_q),NextValue(error,~ok_q),NextState('COMMIT'))
         # A dedicated valid register drives the response FIFO's write enable
         # rather than a decode of the binary FSM state.

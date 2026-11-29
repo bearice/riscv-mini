@@ -1,23 +1,11 @@
-/* AE350 TinyGL GFX3D Hardware-Accelerated Benchmark:
- *   Single-texture 1,000-triangle rotating 3D mesh, single-light Gouraud shading,
- *   GFX3D hardware perspective-correct rasterizer + 16-bit Z-buffer,
- *   GFX2D FILL_RECT clear & double-buffered XRGB8888 HDMI swap.
+/* AE350 TinyGL GFX3D v2 DMA CmdList Benchmark & HDMI Demo.
  *
- * Writes results to AE350_RESULTS_BASE (800 MHz CPU clock):
- *   out[0] = status (0xC3900000 running, 0xC3900001 done)
- *   out[1] = gfx2d_ok (1 if GFX2D probe succeeded)
- *   out[2] = 320x240 FPS (x100, e.g. 6000 = 60.00 FPS)
- *   out[3] = 320x240 avg cycles/frame (total)
- *   out[4] = 320x240 avg cycles/frame (vertex+clip)
- *   out[5] = 320x240 avg cycles/frame (raster/submit)
- *   out[6] = 640x480 FPS (x100)
- *   out[7] = 640x480 avg cycles/frame (total)
- *   out[8] = 640x480 avg cycles/frame (vertex+clip)
- *   out[9] = 640x480 avg cycles/frame (raster/submit)
- *   out[10] = tris_submitted (last frame)
- *   out[11] = tris_drawn (last frame)
- *   out[12..14] = 640x480 avg cycles/frame (prep, hw wait, mmio) on completion;
- *                 out[12..15] = trap info if faulted (0x80000000|cause, pc, val, ra)
+ * Renders a 1000-triangle perspective-textured Gouraud Z-buffered grid mesh in
+ * native RGB565 using single-submission per-frame DMA CmdLists:
+ *   1. 320x240 RGB565 offscreen -> optional 2D bilinear 2x scale to 640x480 HDMI
+ *   2. 640x480 RGB565 direct -> 640x480 HDMI page flip
+ *
+ * Writes summary words at AE350_RESULTS_BASE and prints detailed timings to UART.
  */
 #include <stdint.h>
 #include "ae350_address_map.h"
@@ -29,52 +17,75 @@
 #include "zbuffer.h"
 #include "zgl.h"
 
-#define CPU_HZ 800000000ULL
-#define BENCH_FRAMES 16
-#define GRID_COLS 20
-#define GRID_ROWS 25
-/* 20 * 25 quads * 2 tris/quad = 1,000 triangles */
+#define CPU_HZ        800000000ULL
+#define BENCH_FRAMES  16
+#define GRID_COLS     20
+#define GRID_ROWS     25
+#define TEX_SIZE      64
 
-#define FB0_32_ADDR    0x09000000u
-#define FB1_32_ADDR    0x09200000u
-#define BUF_320_COLOR  ((uint32_t *)(uintptr_t)0x09400000u)
-#define BUF_ZBUFFER    ((uint16_t *)(uintptr_t)0x09500000u)
-
-#define UART_DATA 0x20u
-#define UART_LSR  0x34u
-#define UART_REG(offset) (*(volatile uint32_t *)(AE350_UART_BASE + (offset)))
+#define BUF_320       (AE350_DIAG_VIDEO_FB1 + 0x00200000u)
+#define BUF_Z         (AE350_DIAG_VIDEO_FB1 + 0x00300000u)
+#define CMD_BUF_ADDR  (AE350_DIAG_VIDEO_FB1 + 0x00400000u)
+#define CMD_BUF_BYTES 0x00080000u
+#define TEX_BUF_ADDR  (AE350_DIAG_VIDEO_FB1 + 0x00480000u)
 
 static volatile uint32_t *out = (volatile uint32_t *)(uintptr_t)AE350_RESULTS_BASE;
-static int g_gfx2d_ok = 0;
-static uint32_t g_tex_cfg_cached = 0;
-static uint32_t g_last_z_cfg = 0xFFFFFFFFu;
-static uint32_t g_last_tex_cfg = 0xFFFFFFFFu;
-static uint64_t g_cyc_prep = 0;
-static uint64_t g_cyc_wait = 0;
-static uint64_t g_cyc_mmio = 0;
+#define UART_THR_REG (*(volatile uint32_t *)(uintptr_t)(AE350_UART_BASE + 0x20u))
+#define UART_LSR_REG (*(volatile uint32_t *)(uintptr_t)(AE350_UART_BASE + 0x34u))
+#define UART_RBR_REG (*(volatile uint32_t *)(uintptr_t)(AE350_UART_BASE + 0x20u))
 
-static void putc_uart(char c) {
-    while (!(UART_REG(UART_LSR) & 0x20u)) {}
-    UART_REG(UART_DATA) = (uint8_t)c;
+static void uart_putc(char c) {
+    while ((UART_LSR_REG & 0x20u) == 0u) {}
+    UART_THR_REG = (uint32_t)(uint8_t)c;
 }
-static void puts_uart(const char *s) { while (*s) putc_uart(*s++); }
-static void put_u32_dec(uint32_t v) {
-    char buf[12];
+
+static void uart_puts(const char *s) {
+    while (*s) {
+        if (*s == '\n') uart_putc('\r');
+        uart_putc(*s++);
+    }
+}
+
+static void uart_drain(void) {
+    while ((UART_LSR_REG & 0x40u) == 0u) {}
+}
+
+static void uart_put_dec(uint64_t v) {
+    char buf[24];
     int n = 0;
-    if (v == 0) { putc_uart('0'); return; }
-    while (v > 0) { buf[n++] = (char)('0' + (v % 10u)); v /= 10u; }
-    while (n > 0) putc_uart(buf[--n]);
+    if (v == 0u) {
+        uart_putc('0');
+        return;
+    }
+    while (v > 0u) {
+        buf[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    }
+    while (n > 0) uart_putc(buf[--n]);
 }
 
-__attribute__((noreturn)) void trap_report(unsigned cause, unsigned pc,
-                                         unsigned value, unsigned ra, unsigned sp) {
-    (void)sp;
+static void uart_put_hex(uint32_t v) {
+    static const char hex[] = "0123456789ABCDEF";
+    uart_puts("0x");
+    for (int i = 28; i >= 0; i -= 4) uart_putc(hex[(v >> i) & 0xFu]);
+}
+
+__attribute__((noreturn)) void trap_report(
+    unsigned cause, unsigned pc, unsigned value, unsigned ra, unsigned sp) {
     out[12] = 0x80000000u | cause;
     out[13] = pc;
     out[14] = value;
     out[15] = ra;
+    (void)sp;
+    uart_puts("\nTRAP cause="); uart_put_hex(cause);
+    uart_puts(" pc="); uart_put_hex(pc);
+    uart_puts(" val="); uart_put_hex(value);
+    uart_puts("\n");
+    uart_drain();
     for (;;) __asm__ volatile("wfi");
 }
+
+static uint16_t g_tex[TEX_SIZE * TEX_SIZE] __attribute__((aligned(32)));
 
 typedef struct {
     float x, y, z;
@@ -83,188 +94,52 @@ typedef struct {
 } MeshVert;
 
 static MeshVert g_mesh[(GRID_ROWS + 1) * (GRID_COLS + 1)];
-static uint16_t g_tex[64 * 64];
-
-static void gfx2d_clear_hook(void *user, uint16_t color, int w, int h,
-                             uint16_t *pbuf, uint16_t *zbuf) {
-    (void)user;
-    (void)color;
-    ae350_gfx3d_wait(0x100000u);
-    if (pbuf) {
-        /* 0xFF141E33 matches glClearColor(0.08, 0.12, 0.20, 1.0) in XRGB8888 */
-        ae350_gfx2d_fill_rect_fmt((uint32_t)(uintptr_t)pbuf, (uint32_t)(w * 4),
-                                  (uint32_t)w, (uint32_t)h, 0xFF141E33u,
-                                  AE350_GFX2D_FMT_XRGB8888);
-        ae350_gfx2d_wait(0xffffu);
-    }
-    if (zbuf) {
-        ae350_gfx2d_fill_rect_fmt((uint32_t)(uintptr_t)zbuf, (uint32_t)(w * 2),
-                                  (uint32_t)w, (uint32_t)h, 0xFFFFu,
-                                  AE350_GFX2D_FMT_RGB565);
-        ae350_gfx2d_wait(0xffffu);
-    }
-}
-
-static void gfx3d_hw_set_tex(ZBuffer *zb, const uint16_t *tex, int w, int h) {
-    (void)zb;
-    ae350_gfx3d_upload_tex_rgb565(tex, w, h, 1,
-                                  AE350_G3D_WRAP_REPEAT, AE350_G3D_WRAP_REPEAT);
-    g_tex_cfg_cached = AE350_G3D_TEX_CFG;
-    g_last_tex_cfg = g_tex_cfg_cached;
-}
-
-static inline int16_t to_q12_4(float v) {
-    return (int16_t)(v * 16.0f + (v >= 0.0f ? 0.5f : -0.5f));
-}
-
-static inline uint32_t to_uq16_16(float z) {
-    if (z <= 0.0f) return 0u;
-    if (z >= 65535.0f) return 0xFFFF0000u;
-    return (uint32_t)(z * 65536.0f);
-}
-
-static inline uint32_t pack_rgba(const ZBufferPoint *p) {
-    int r = p->r >> 8;
-    int g = p->g >> 8;
-    int b = p->b >> 8;
-    if (r < 0) r = 0; else if (r > 255) r = 255;
-    if (g < 0) g = 0; else if (g > 255) g = 255;
-    if (b < 0) b = 0; else if (b > 255) b = 255;
-    return 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
-}
-
-static inline uint32_t clamp_q_uq2_30(float q) {
-    if (q <= (1.0f / 256.0f)) return 0x00400000u;
-    if (q >= 1.0f) return 0x40000000u;
-    uint32_t v = (uint32_t)(q * 1073741824.0f + 0.5f);
-    if (v < 0x00400000u) v = 0x00400000u;
-    if (v > 0x40000000u) v = 0x40000000u;
-    return v;
-}
-
-static void gfx3d_hw_draw_tri(ZBuffer *zb, const ZBufferPoint *p0,
-                              const ZBufferPoint *p1, const ZBufferPoint *p2,
-                              int xmin, int ymin, int xmax, int ymax,
-                              int use_tex, int smooth) {
-    uint64_t cy0 = tgl_rdcycle();
-    float w0 = p0->w, w1 = p1->w, w2 = p2->w;
-    float w_min = w0;
-    if (w1 < w_min) w_min = w1;
-    if (w2 < w_min) w_min = w2;
-    if (w_min <= 0.0f) return;
-
-    float q0 = w_min / w0;
-    float q1 = w_min / w1;
-    float q2 = w_min / w2;
-    if (q0 < (1.0f / 256.0f)) q0 = 1.0f / 256.0f; else if (q0 > 1.0f) q0 = 1.0f;
-    if (q1 < (1.0f / 256.0f)) q1 = 1.0f / 256.0f; else if (q1 > 1.0f) q1 = 1.0f;
-    if (q2 < (1.0f / 256.0f)) q2 = 1.0f / 256.0f; else if (q2 > 1.0f) q2 = 1.0f;
-
-    float tw = (float)zb->tex_w * 1048576.0f;
-    float th = (float)zb->tex_h * 1048576.0f;
-    int32_t s0 = use_tex ? (int32_t)(p0->u * tw * q0) : 0;
-    int32_t t0 = use_tex ? (int32_t)(p0->v * th * q0) : 0;
-    int32_t s1 = use_tex ? (int32_t)(p1->u * tw * q1) : 0;
-    int32_t t1 = use_tex ? (int32_t)(p1->v * th * q1) : 0;
-    int32_t s2 = use_tex ? (int32_t)(p2->u * tw * q2) : 0;
-    int32_t t2 = use_tex ? (int32_t)(p2->v * th * q2) : 0;
-
-    uint32_t q0_u = clamp_q_uq2_30(q0);
-    uint32_t q1_u = clamp_q_uq2_30(q1);
-    uint32_t q2_u = clamp_q_uq2_30(q2);
-
-    uint32_t c0 = (use_tex && zb->tex_env_replace) ? 0xFFFFFFFFu : pack_rgba(p0);
-    uint32_t c1 = (use_tex && zb->tex_env_replace) ? 0xFFFFFFFFu : (smooth ? pack_rgba(p1) : c0);
-    uint32_t c2 = (use_tex && zb->tex_env_replace) ? 0xFFFFFFFFu : (smooth ? pack_rgba(p2) : c0);
-
-    uint32_t xy0 = ((uint32_t)(uint16_t)to_q12_4(p0->sy) << 16) | (uint16_t)to_q12_4(p0->sx);
-    uint32_t xy1 = ((uint32_t)(uint16_t)to_q12_4(p1->sy) << 16) | (uint16_t)to_q12_4(p1->sx);
-    uint32_t xy2 = ((uint32_t)(uint16_t)to_q12_4(p2->sy) << 16) | (uint16_t)to_q12_4(p2->sx);
-
-    uint32_t z0 = to_uq16_16(p0->fz);
-    uint32_t z1 = to_uq16_16(p1->fz);
-    uint32_t z2 = to_uq16_16(p2->fz);
-
-    uint32_t flags = AE350_G3D_FLAG_PERSP | (smooth ? AE350_G3D_FLAG_GOURAUD : 0u);
-    uint32_t z_cfg = (zb->depth_test ? (AE350_G3D_Z_TEST_EN | AE350_G3D_Z_FUNC_LESS) : AE350_G3D_Z_FUNC_ALWAYS) |
-                     (zb->depth_write ? AE350_G3D_Z_WRITE_EN : 0u) |
-                     AE350_G3D_COLOR_WRITE_EN;
-    uint32_t tex_cfg = use_tex ? g_tex_cfg_cached : (g_tex_cfg_cached & ~AE350_G3D_TEX_EN);
-
-    uint64_t cy1 = tgl_rdcycle();
-    g_cyc_prep += cy1 - cy0;
-    ae350_gfx3d_wait(0x100000u);
-    uint64_t cy2 = tgl_rdcycle();
-    g_cyc_wait += cy2 - cy1;
-
-    if (z_cfg != g_last_z_cfg) {
-        AE350_G3D_Z_CFG = z_cfg;
-        g_last_z_cfg = z_cfg;
-    }
-    if (tex_cfg != g_last_tex_cfg) {
-        AE350_G3D_TEX_CFG = tex_cfg;
-        g_last_tex_cfg = tex_cfg;
-    }
-
-    AE350_G3D_TRI(0)  = flags;
-    AE350_G3D_TRI(1)  = 0u;
-    AE350_G3D_TRI(2)  = 0u;
-    AE350_G3D_TRI(3)  = xy0;
-    AE350_G3D_TRI(4)  = z0;
-    AE350_G3D_TRI(5)  = (uint32_t)s0;
-    AE350_G3D_TRI(6)  = (uint32_t)t0;
-    AE350_G3D_TRI(7)  = q0_u;
-    AE350_G3D_TRI(8)  = c0;
-    AE350_G3D_TRI(9)  = xy1;
-    AE350_G3D_TRI(10) = z1;
-    AE350_G3D_TRI(11) = (uint32_t)s1;
-    AE350_G3D_TRI(12) = (uint32_t)t1;
-    AE350_G3D_TRI(13) = q1_u;
-    AE350_G3D_TRI(14) = c1;
-    AE350_G3D_TRI(15) = xy2;
-    AE350_G3D_TRI(16) = z2;
-    AE350_G3D_TRI(17) = (uint32_t)s2;
-    AE350_G3D_TRI(18) = (uint32_t)t2;
-    AE350_G3D_TRI(19) = q2_u;
-    AE350_G3D_TRI(20) = c2;
-    AE350_G3D_TRI(21) = ((uint32_t)(uint16_t)ymin << 16) | (uint16_t)xmin;
-    AE350_G3D_TRI(22) = ((uint32_t)(uint16_t)ymax << 16) | (uint16_t)xmax;
-    AE350_G3D_TRI(23) = 0u;
-    AE350_G3D_CTRL    = 1u;
-    g_cyc_mmio += tgl_rdcycle() - cy2;
-}
 
 static void build_texture(void) {
-    for (int y = 0; y < 64; y++) {
-        for (int x = 0; x < 64; x++) {
-            int chk = ((x >> 3) ^ (y >> 3)) & 1;
-            int r = chk ? (24 + (x >> 3)) : (8 + (y >> 3));
-            int g = chk ? (48 + (y >> 2)) : (20 + (x >> 2));
-            int b = chk ? 31 : (12 + ((x + y) >> 3));
-            if (r > 31) r = 31;
-            if (g > 63) g = 63;
-            if (b > 31) b = 31;
-            g_tex[y * 64 + x] = (uint16_t)((r << 11) | (g << 5) | b);
+    for (int y = 0; y < TEX_SIZE; y++) {
+        for (int x = 0; x < TEX_SIZE; x++) {
+            int cx = (x >> 3) & 1;
+            int cy = (y >> 3) & 1;
+            uint32_t r, g, b;
+            if (cx ^ cy) {
+                r = 40u + (uint32_t)x * 3u;
+                g = 120u + (uint32_t)y * 2u;
+                b = 220u;
+            } else {
+                r = 220u;
+                g = 80u + (uint32_t)x * 2u;
+                b = 60u + (uint32_t)y * 2u;
+            }
+            if ((x & 7) == 0 || (y & 7) == 0) {
+                r = 250u; g = 250u; b = 250u;
+            }
+            g_tex[y * TEX_SIZE + x] = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
         }
     }
+    ae350_dma_sync_for_device((uint32_t)(uintptr_t)g_tex, (uint32_t)sizeof(g_tex));
 }
 
 static void build_mesh(void) {
-    for (int j = 0; j <= GRID_ROWS; j++) {
-        float v = (float)j / (float)GRID_ROWS;
-        float py = (v - 0.5f) * 2.2f;
-        for (int i = 0; i <= GRID_COLS; i++) {
-            float u = (float)i / (float)GRID_COLS;
-            float px = (u - 0.5f) * 2.6f;
-            float pz = 0.25f * tgl_sinf(px * 3.0f) * tgl_cosf(py * 3.0f);
-            float dx = 0.75f * tgl_cosf(px * 3.0f) * tgl_cosf(py * 3.0f);
-            float dy = -0.75f * tgl_sinf(px * 3.0f) * tgl_sinf(py * 3.0f);
-            float nx = -dx, ny = -dy, nz = 1.0f;
-            float inv = 1.0f / tgl_sqrtf(nx * nx + ny * ny + nz * nz);
-            MeshVert *mv = &g_mesh[j * (GRID_COLS + 1) + i];
-            mv->x = px; mv->y = py; mv->z = pz;
-            mv->nx = nx * inv; mv->ny = ny * inv; mv->nz = nz * inv;
-            mv->u = u * 4.0f; mv->v = v * 4.0f;
+    for (int iy = 0; iy <= GRID_ROWS; iy++) {
+        float v = (float)iy / (float)GRID_ROWS;
+        float theta = (v - 0.5f) * 3.1415926f;
+        float ct = tgl_cosf(theta);
+        float st = tgl_sinf(theta);
+        for (int ix = 0; ix <= GRID_COLS; ix++) {
+            float u = (float)ix / (float)GRID_COLS;
+            float phi = u * 6.2831852f;
+            float cp = tgl_cosf(phi);
+            float sp = tgl_sinf(phi);
+            MeshVert *mv = &g_mesh[iy * (GRID_COLS + 1) + ix];
+            float ripple = 1.0f + 0.14f * tgl_sinf(phi * 3.0f) * tgl_cosf(theta * 2.0f);
+            mv->nx = ct * cp;
+            mv->ny = st;
+            mv->nz = ct * sp;
+            mv->x = 1.25f * ripple * mv->nx;
+            mv->y = 1.25f * ripple * mv->ny;
+            mv->z = 1.25f * ripple * mv->nz;
+            mv->u = u * 3.0f;
+            mv->v = v * 2.0f;
         }
     }
 }
@@ -272,211 +147,381 @@ static void build_mesh(void) {
 static void draw_mesh(float angle_deg) {
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
-    glTranslatef(0.0f, 0.0f, -3.4f);
-    glRotatef(25.0f, 1.0f, 0.0f, 0.0f);
+    glTranslatef(0.0f, 0.0f, -3.5f);
+    glRotatef(angle_deg * 0.7f, 1.0f, 0.0f, 0.0f);
     glRotatef(angle_deg, 0.0f, 1.0f, 0.0f);
 
-    glBegin(GL_TRIANGLES);
-    for (int j = 0; j < GRID_ROWS; j++) {
-        const MeshVert *row0 = &g_mesh[j * (GRID_COLS + 1)];
-        const MeshVert *row1 = &g_mesh[(j + 1) * (GRID_COLS + 1)];
-        for (int i = 0; i < GRID_COLS; i++) {
-            const MeshVert *v00 = &row0[i];
-            const MeshVert *v10 = &row0[i + 1];
-            const MeshVert *v01 = &row1[i];
-            const MeshVert *v11 = &row1[i + 1];
-
-            glNormal3f(v00->nx, v00->ny, v00->nz);
-            glTexCoord2f(v00->u, v00->v);
-            glVertex3f(v00->x, v00->y, v00->z);
-            glNormal3f(v10->nx, v10->ny, v10->nz);
-            glTexCoord2f(v10->u, v10->v);
-            glVertex3f(v10->x, v10->y, v10->z);
-            glNormal3f(v11->nx, v11->ny, v11->nz);
-            glTexCoord2f(v11->u, v11->v);
-            glVertex3f(v11->x, v11->y, v11->z);
-
-            glNormal3f(v00->nx, v00->ny, v00->nz);
-            glTexCoord2f(v00->u, v00->v);
-            glVertex3f(v00->x, v00->y, v00->z);
-            glNormal3f(v11->nx, v11->ny, v11->nz);
-            glTexCoord2f(v11->u, v11->v);
-            glVertex3f(v11->x, v11->y, v11->z);
-            glNormal3f(v01->nx, v01->ny, v01->nz);
-            glTexCoord2f(v01->u, v01->v);
-            glVertex3f(v01->x, v01->y, v01->z);
+    for (int iy = 0; iy < GRID_ROWS; iy++) {
+        glBegin(GL_TRIANGLE_STRIP);
+        for (int ix = 0; ix <= GRID_COLS; ix++) {
+            const MeshVert *a = &g_mesh[iy * (GRID_COLS + 1) + ix];
+            const MeshVert *b = &g_mesh[(iy + 1) * (GRID_COLS + 1) + ix];
+            glNormal3f(a->nx, a->ny, a->nz);
+            glTexCoord2f(a->u, a->v);
+            glVertex3f(a->x, a->y, a->z);
+            glNormal3f(b->nx, b->ny, b->nz);
+            glTexCoord2f(b->u, b->v);
+            glVertex3f(b->x, b->y, b->z);
         }
+        glEnd();
     }
-    glEnd();
+}
+
+/* Per-frame GFX3D v2 DMA command-list recorder */
+static Ae350G3dCmdBuf g_cb = { 0 };
+static uint32_t g_frame_tex_cfg = 0u;
+static uint16_t g_pending_texels = 0u;
+static int      g_tex_dirty = 0;
+
+static void gfx3d_begin_frame(uint32_t fb_addr, int w, int h, uint32_t zbuf_addr, uint8_t z_cfg) {
+    uint32_t stride = ((uint32_t)w * 2u + 31u) & ~31u;
+    ae350_g3d_cmdbuf_init(&g_cb, (void *)(uintptr_t)CMD_BUF_ADDR, CMD_BUF_BYTES);
+    ae350_g3d_emit_set_target(
+        &g_cb, fb_addr, stride, (uint16_t)w, (uint16_t)h, AE350_G3D_FMT_RGB565,
+        zbuf_addr, stride, z_cfg, g_frame_tex_cfg, 0xFF000000u);
+    if (g_tex_dirty) {
+        ae350_g3d_emit_load_tmem(&g_cb, TEX_BUF_ADDR, g_pending_texels, g_frame_tex_cfg, 1);
+        g_tex_dirty = 0;
+    }
+}
+
+static void gfx3d_hw_clear(
+    void *user, uint16_t color, int w, int h, uint16_t *pbuf, uint16_t *zbuf) {
+    (void)user;
+    ae350_g3d_emit_clear(&g_cb, 0u, 0u, (uint16_t)w, (uint16_t)h,
+                         (uint32_t)color, 0xFFFFu, pbuf != 0, zbuf != 0);
+}
+
+static uint32_t ilog2_int(int v) {
+    uint32_t s = 0u;
+    while (v > 1) {
+        v >>= 1;
+        s++;
+    }
+    return s;
+}
+
+static void gfx3d_hw_set_tex(ZBuffer *zb, const uint16_t *tex, int w, int h) {
+    (void)zb;
+    if (!tex || w <= 0 || h <= 0 || w * h > 4096) return;
+    uint32_t n = (uint32_t)w * (uint32_t)h;
+    volatile uint16_t *dst = (volatile uint16_t *)(uintptr_t)TEX_BUF_ADDR;
+    for (uint32_t i = 0u; i < n; i++) {
+        dst[i] = tex[i];
+    }
+    ae350_dma_sync_for_device(TEX_BUF_ADDR, n * 2u);
+    g_frame_tex_cfg = ae350_g3d_make_tex_cfg(
+        1u, 1u, AE350_G3D_WRAP_REPEAT, AE350_G3D_WRAP_REPEAT, 0u,
+        ilog2_int(w), ilog2_int(h), 0u);
+    g_pending_texels = (uint16_t)n;
+    g_tex_dirty = 1;
+    if (g_cb.words != 0) {
+        ae350_g3d_emit_load_tmem(&g_cb, TEX_BUF_ADDR, g_pending_texels, g_frame_tex_cfg, 1);
+        g_tex_dirty = 0;
+    }
+}
+
+static void gfx3d_hw_draw_tri(
+    ZBuffer *zb, const ZBufferPoint *p0, const ZBufferPoint *p1, const ZBufferPoint *p2,
+    int xmin, int ymin, int xmax, int ymax, int use_tex, int smooth) {
+    Ae350G3dVert v0, v1, v2;
+    const float inv256 = 1.0f / 256.0f;
+    uint8_t z_cfg = (uint8_t)((zb->depth_test ? AE350_G3D_Z_TEST_EN : 0u)
+                              | (zb->depth_write ? AE350_G3D_Z_WRITE_EN : 0u)
+                              | AE350_G3D_Z_FUNC_LESS
+                              | AE350_G3D_COLOR_WRITE_EN);
+
+    v0.x = p0->sx; v0.y = p0->sy; v0.z = p0->fz;
+    v0.r = (float)p0->r * inv256; v0.g = (float)p0->g * inv256; v0.b = (float)p0->b * inv256;
+    v0.u = p0->u; v0.v = p0->v; v0.w = p0->w; v0.a = 0xFFu;
+
+    v1.x = p1->sx; v1.y = p1->sy; v1.z = p1->fz;
+    v1.r = (float)p1->r * inv256; v1.g = (float)p1->g * inv256; v1.b = (float)p1->b * inv256;
+    v1.u = p1->u; v1.v = p1->v; v1.w = p1->w; v1.a = 0xFFu;
+
+    v2.x = p2->sx; v2.y = p2->sy; v2.z = p2->fz;
+    v2.r = (float)p2->r * inv256; v2.g = (float)p2->g * inv256; v2.b = (float)p2->b * inv256;
+    v2.u = p2->u; v2.v = p2->v; v2.w = p2->w; v2.a = 0xFFu;
+
+    if (!smooth) {
+        v0.r = v2.r; v0.g = v2.g; v0.b = v2.b;
+        v1.r = v2.r; v1.g = v2.g; v1.b = v2.b;
+    }
+
+    ae350_g3d_emit_triangle(
+        &g_cb, &v0, &v1, &v2,
+        xmin, ymin, xmax + 1, ymax + 1,
+        use_tex ? zb->tex_w : 1, use_tex ? zb->tex_h : 1,
+        use_tex, smooth, use_tex,
+        0, z_cfg, 0, g_frame_tex_cfg);
 }
 
 static void setup_gl(ZBuffer *zb, int w, int h) {
-    ae350_gfx3d_init();
-    g_last_z_cfg = 0xFFFFFFFFu;
-    g_last_tex_cfg = 0xFFFFFFFFu;
-    ZB_setHwBackend(zb, gfx3d_hw_draw_tri, gfx3d_hw_set_tex);
-
     glInit(zb);
-    glSetClearHook(gfx2d_clear_hook, 0);
-    glClearColor(0.08f, 0.12f, 0.20f, 1.0f);
+    glSetClearHook(gfx3d_hw_clear, 0);
     glViewport(0, 0, w, h);
-
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
-    gluPerspective(45.0, (double)w / (double)h, 0.5, 20.0);
-
-    glMatrixMode(GL_MODELVIEW);
-    glLoadIdentity();
-
-    static const GLfloat light_pos[4] = { 1.0f, 2.0f, 2.0f, 0.0f };
-    static const GLfloat light_diff[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
-    static const GLfloat light_amb[4] = { 0.25f, 0.25f, 0.25f, 1.0f };
-    static const GLfloat mat_diff[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
-    glLightfv(GL_LIGHT0, GL_POSITION, light_pos);
-    glLightfv(GL_LIGHT0, GL_DIFFUSE, light_diff);
-    glLightfv(GL_LIGHT0, GL_AMBIENT, light_amb);
-    glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE, mat_diff);
+    float aspect = (float)w / (float)h;
+    glFrustum(-0.6f * aspect, 0.6f * aspect, -0.6f, 0.6f, 1.5f, 12.0f);
 
     glEnable(GL_DEPTH_TEST);
-    glEnable(GL_LIGHTING);
-    glEnable(GL_LIGHT0);
-    glEnable(GL_TEXTURE_2D);
-    glDisable(GL_CULL_FACE);
+    glDepthFunc(GL_LESS);
+    glEnable(GL_CULL_FACE);
+    glCullFace(GL_BACK);
     glShadeModel(GL_SMOOTH);
 
-    GLuint tex_id = 0;
-    glGenTextures(1, &tex_id);
-    glBindTexture(GL_TEXTURE_2D, tex_id);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 64, 64, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, g_tex);
+    glEnable(GL_LIGHTING);
+    glEnable(GL_LIGHT0);
+    {
+        float pos[4]  = { 3.0f, 4.0f, 5.0f, 0.0f };
+        float diff[4] = { 0.85f, 0.85f, 0.80f, 1.0f };
+        float amb[4]  = { 0.20f, 0.22f, 0.28f, 1.0f };
+        float zero[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        glLightfv(GL_LIGHT0, GL_POSITION, pos);
+        glLightfv(GL_LIGHT0, GL_DIFFUSE, diff);
+        glLightfv(GL_LIGHT0, GL_AMBIENT, amb);
+        glLightfv(GL_LIGHT0, GL_SPECULAR, zero);
+    }
+    glEnable(GL_COLOR_MATERIAL);
+    glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, TEX_SIZE, TEX_SIZE, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, g_tex);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    glClearColor(0.06f, 0.09f, 0.16f, 1.0f);
 }
 
-static void run_bench_320x240(void) {
-    ZBuffer *zb = ZB_open(320, 240, (uint16_t *)0, BUF_ZBUFFER);
-    ZB_setTarget32(zb, BUF_320_COLOR);
-    ae350_gfx3d_set_target((uint32_t)(uintptr_t)BUF_320_COLOR, 320u,
-                           (uint32_t)(uintptr_t)BUF_ZBUFFER);
-    setup_gl(zb, 320, 240);
-    glResetStats();
+typedef struct {
+    uint32_t fps_x100;
+    uint32_t vsync_fps_x100;
+    uint32_t avg_ren_cyc;
+    uint32_t avg_tot_cyc;
+    uint32_t avg_vtx_clip_cyc;
+    uint32_t avg_setup_cyc;
+    uint32_t avg_wait_cyc;
+    uint32_t avg_present_cyc;
+    uint32_t avg_hw_cyc;
+    uint32_t cmd_bytes;
+    uint32_t pixels_out;
+    uint32_t tris_submitted;
+    uint32_t tris_drawn;
+} BenchRes;
 
-    uint64_t t_start = tgl_rdcycle();
+static BenchRes run_bench(int w, int h, uint32_t offscreen_fb, int gfx2d_ok, int scale_2x) {
+    ZBuffer *zb = ZB_open(w, h, (uint16_t *)(uintptr_t)offscreen_fb, (uint16_t *)(uintptr_t)BUF_Z);
+    ZB_setHwBackend(zb, gfx3d_hw_draw_tri, gfx3d_hw_set_tex);
+    g_tex_dirty = 0;
+    g_cb.words = 0;
+    setup_gl(zb, w, h);
+
+    uint64_t sum_ren = 0u, sum_tot = 0u, sum_vtx_clip = 0u, sum_setup = 0u;
+    uint64_t sum_wait = 0u, sum_pres = 0u, sum_hw = 0u;
+    uint32_t last_tris_sub = 0u, last_tris_drawn = 0u;
+    uint32_t last_cmd_bytes = 0u, last_pixels = 0u;
+    unsigned slot = 0u;
+
+    uint8_t default_z_cfg = (uint8_t)(AE350_G3D_Z_TEST_EN | AE350_G3D_Z_WRITE_EN
+                                      | AE350_G3D_Z_FUNC_LESS | AE350_G3D_COLOR_WRITE_EN);
+
     for (int f = 0; f < BENCH_FRAMES; f++) {
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        draw_mesh((float)(f * 6));
-    }
-    ae350_gfx3d_wait(0x100000u);
-    uint64_t total_cycles = tgl_rdcycle() - t_start;
-
-    if (g_gfx2d_ok) {
-        uint32_t *hdmi_fb = (uint32_t *)ae350_video_frame_data(0);
-        if (hdmi_fb) {
-            ae350_gfx2d_scale((uint32_t)(uintptr_t)BUF_320_COLOR, 1280u, 320u, 240u,
-                              AE350_GFX2D_FMT_XRGB8888,
-                              (uint32_t)(uintptr_t)hdmi_fb, 2560u, 640u, 480u,
-                              AE350_GFX2D_FMT_XRGB8888,
-                              0u, 0u, 0x00008000u, 0x00008000u,
-                              0xFFu, AE350_GFX2D_FLAG_BILINEAR);
-            ae350_gfx2d_wait(0xffffu);
+        uint32_t target_fb = offscreen_fb;
+        if (!scale_2x) {
+            void *p = ae350_video_frame_data(slot);
+            if (p) target_fb = (uint32_t)(uintptr_t)p;
+            ZB_setTarget(zb, (uint16_t *)(uintptr_t)target_fb);
         }
-        ae350_video_present(0);
+
+        glResetStats();
+        uint64_t t0 = tgl_rdcycle();
+
+        gfx3d_begin_frame(target_fb, w, h, BUF_Z, default_z_cfg);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        draw_mesh((float)f * 11.0f);
+        ae350_g3d_emit_end(&g_cb);
+        last_cmd_bytes = ae350_g3d_cmdbuf_bytes(&g_cb);
+
+        uint64_t ts0 = tgl_rdcycle();
+        ae350_gfx3d_submit_cmdlist(CMD_BUF_ADDR, last_cmd_bytes, 0x4000000u);
+        uint64_t ts1 = tgl_rdcycle();
+        g_cb.words = 0;
+
+        last_pixels = ae350_gfx3d_pixels_out();
+        sum_hw += ae350_gfx3d_cycles();
+
+        uint64_t tp0 = ts1;
+        if (scale_2x) {
+            if (gfx2d_ok) {
+                void *hdmi = ae350_video_frame_data(slot);
+                if (hdmi) {
+                    ae350_gfx2d_scale(
+                        offscreen_fb, (uint32_t)w * 2u, (uint32_t)w, (uint32_t)h,
+                        AE350_GFX2D_FMT_RGB565,
+                        (uint32_t)(uintptr_t)hdmi, 1280u, 640u, 480u,
+                        AE350_GFX2D_FMT_RGB565,
+                        0u, 0u, 32768u, 32768u, 0xFFu, AE350_GFX2D_FLAG_BILINEAR);
+                    ae350_gfx2d_wait(0x100000u);
+                    ae350_video_present(slot);
+                    slot ^= 1u;
+                }
+            }
+        } else {
+            ae350_video_present(slot);
+            slot ^= 1u;
+        }
+        uint64_t t1 = tgl_rdcycle();
+
+        TinyGLStats st;
+        glGetStats(&st);
+        sum_ren      += (ts1 - t0);
+        sum_tot      += (t1 - t0);
+        sum_vtx_clip += (st.cycles_vertex + st.cycles_clip);
+        sum_setup    += st.cycles_raster;
+        sum_wait     += (ts1 - ts0);
+        sum_pres     += (t1 - tp0);
+        last_tris_sub   = st.tris_submitted;
+        last_tris_drawn = st.tris_drawn;
     }
-    TinyGLStats st;
-    glGetStats(&st);
 
-    uint64_t avg_tot = total_cycles / BENCH_FRAMES;
-    uint32_t fps_x100 = (uint32_t)((CPU_HZ * 100ULL * BENCH_FRAMES) / (total_cycles ? total_cycles : 1ULL));
-    out[2] = fps_x100;
-    out[3] = (uint32_t)avg_tot;
-    out[4] = (uint32_t)((st.cycles_vertex + st.cycles_clip) / BENCH_FRAMES);
-    out[5] = (uint32_t)(st.cycles_raster / BENCH_FRAMES);
-    out[10] = st.tris_submitted / BENCH_FRAMES;
-    out[11] = st.tris_drawn / BENCH_FRAMES;
+    glClose();
+    ZB_close(zb);
 
-    puts_uart("320x240 HW FPS="); put_u32_dec(fps_x100 / 100u); putc_uart('.');
-    put_u32_dec(fps_x100 % 100u);
-    puts_uart(" cyc="); put_u32_dec((uint32_t)avg_tot);
-    puts_uart(" tris="); put_u32_dec(out[11]); puts_uart("\r\n");
+    BenchRes r;
+    r.avg_ren_cyc      = (uint32_t)(sum_ren / BENCH_FRAMES);
+    r.avg_tot_cyc      = (uint32_t)(sum_tot / BENCH_FRAMES);
+    r.avg_vtx_clip_cyc = (uint32_t)(sum_vtx_clip / BENCH_FRAMES);
+    r.avg_setup_cyc    = (uint32_t)(sum_setup / BENCH_FRAMES);
+    r.avg_wait_cyc     = (uint32_t)(sum_wait / BENCH_FRAMES);
+    r.avg_present_cyc  = (uint32_t)(sum_pres / BENCH_FRAMES);
+    r.avg_hw_cyc       = (uint32_t)(sum_hw / BENCH_FRAMES);
+    r.fps_x100         = r.avg_ren_cyc ? (uint32_t)((CPU_HZ * 100ULL) / r.avg_ren_cyc) : 0u;
+    r.vsync_fps_x100   = r.avg_tot_cyc ? (uint32_t)((CPU_HZ * 100ULL) / r.avg_tot_cyc) : 0u;
+    r.cmd_bytes        = last_cmd_bytes;
+    r.pixels_out       = last_pixels;
+    r.tris_submitted   = last_tris_sub;
+    r.tris_drawn       = last_tris_drawn;
+    return r;
 }
 
-static void run_bench_640x480(void) {
-    uint32_t *fb = (uint32_t *)ae350_video_frame_data(1);
-    ZBuffer *zb = ZB_open(640, 480, (uint16_t *)0, BUF_ZBUFFER);
-    ZB_setTarget32(zb, fb);
-    ae350_gfx3d_set_target((uint32_t)(uintptr_t)fb, 640u,
-                           (uint32_t)(uintptr_t)BUF_ZBUFFER);
-    setup_gl(zb, 640, 480);
-    glResetStats();
-    g_cyc_prep = 0; g_cyc_wait = 0; g_cyc_mmio = 0;
-
-    uint64_t t_start = tgl_rdcycle();
-    for (int f = 0; f < BENCH_FRAMES; f++) {
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        draw_mesh((float)(f * 6));
-    }
-    ae350_gfx3d_wait(0x100000u);
-    uint64_t total_cycles = tgl_rdcycle() - t_start;
-    ae350_video_present(1);
-
-    TinyGLStats st;
-    glGetStats(&st);
-
-    uint64_t avg_tot = total_cycles / BENCH_FRAMES;
-    uint32_t fps_x100 = (uint32_t)((CPU_HZ * 100ULL * BENCH_FRAMES) / (total_cycles ? total_cycles : 1ULL));
-    out[6] = fps_x100;
-    out[7] = (uint32_t)avg_tot;
-    out[8] = (uint32_t)((st.cycles_vertex + st.cycles_clip) / BENCH_FRAMES);
-    out[9] = (uint32_t)(st.cycles_raster / BENCH_FRAMES);
-    out[12] = (uint32_t)(g_cyc_prep / BENCH_FRAMES);
-    out[13] = (uint32_t)(g_cyc_wait / BENCH_FRAMES);
-    out[14] = (uint32_t)(g_cyc_mmio / BENCH_FRAMES);
-
-    puts_uart("640x480 HW FPS="); put_u32_dec(fps_x100 / 100u); putc_uart('.');
-    put_u32_dec(fps_x100 % 100u);
-    puts_uart(" cyc="); put_u32_dec((uint32_t)avg_tot);
-    puts_uart(" vtx="); put_u32_dec(out[8]);
-    puts_uart(" rst="); put_u32_dec(out[9]);
-    puts_uart("\r\n");
+static void print_res(const char *tag, const BenchRes *r) {
+    uart_puts(tag);
+    uart_puts(": fps="); uart_put_dec(r->fps_x100 / 100u);
+    uart_putc('.');
+    uint32_t frac = r->fps_x100 % 100u;
+    if (frac < 10u) uart_putc('0');
+    uart_put_dec(frac);
+    uart_puts(" vsync_fps="); uart_put_dec(r->vsync_fps_x100 / 100u);
+    uart_putc('.');
+    uint32_t vfrac = r->vsync_fps_x100 % 100u;
+    if (vfrac < 10u) uart_putc('0');
+    uart_put_dec(vfrac);
+    uart_puts(" ren_cyc="); uart_put_dec(r->avg_ren_cyc);
+    uart_puts(" tot_cyc="); uart_put_dec(r->avg_tot_cyc);
+    uart_puts(" vtx="); uart_put_dec(r->avg_vtx_clip_cyc);
+    uart_puts(" setup="); uart_put_dec(r->avg_setup_cyc);
+    uart_puts(" wait="); uart_put_dec(r->avg_wait_cyc);
+    uart_puts(" pres="); uart_put_dec(r->avg_present_cyc);
+    uart_puts(" hw100m="); uart_put_dec(r->avg_hw_cyc);
+    uart_puts(" pix="); uart_put_dec(r->pixels_out);
+    uart_puts(" cmdB="); uart_put_dec(r->cmd_bytes);
+    uart_puts(" tris="); uart_put_dec(r->tris_drawn);
+    uart_putc('/'); uart_put_dec(r->tris_submitted);
+    uart_puts("\n");
+    uart_drain();
 }
 
 int main(void) {
-    __asm__ volatile("csrw 0x7cc, %0\ncsrs 0x7ca, %1" :: "r"(23), "r"(3) : "memory");
-    for (unsigned i = 0; i < 16; i++) out[i] = 0;
+    __asm__ volatile("csrw 0x7cc,%0\ncsrs 0x7ca,%1" :: "r"(23), "r"(3) : "memory");
+    for (unsigned i = 0u; i < 16u; i++) out[i] = 0u;
     out[0] = 0xC3900000u;
-
-    puts_uart("\r\n=== AE350 TinyGL GFX3D HW Bench ===\r\n");
-
-    if (ae350_video_set_mode(0, AE350_VIDEO_XRGB8888) ||
-        ae350_video_init_buffers((void *)(uintptr_t)FB0_32_ADDR,
-                                 (void *)(uintptr_t)FB1_32_ADDR, 2560)) {
-        puts_uart("FAIL: video init\r\n");
-        out[0] = 0xC39000FFu;
-        return 0;
-    }
-    g_gfx2d_ok = (ae350_gfx2d_probe() == AE350_GFX2D_OK) ? 1 : 0;
-    out[1] = (uint32_t)g_gfx2d_ok;
 
     build_texture();
     build_mesh();
 
-    run_bench_320x240();
-    run_bench_640x480();
+    ae350_dma_sync_for_cpu(AE350_DIAG_VIDEO_FB0, 1280u * 480u);
+    ae350_dma_sync_for_cpu(AE350_DIAG_VIDEO_FB1, 1280u * 480u);
+    ae350_dma_sync_for_cpu(BUF_320, 640u * 240u);
+    ae350_dma_sync_for_cpu(BUF_Z, 1280u * 480u);
 
-    out[0] = 0xC3900001u;
-    puts_uart("BENCH DONE\r\n");
+    ae350_video_set_mode(0u, AE350_VIDEO_RGB565);
+    ae350_video_init_buffers((void *)(uintptr_t)AE350_DIAG_VIDEO_FB0,
+                             (void *)(uintptr_t)AE350_DIAG_VIDEO_FB1, 1280u);
 
-    /* Continuous interactive display loop at 640x480 XRGB8888 double-buffered */
-    ZBuffer *zb = ZB_open(640, 480, (uint16_t *)0, BUF_ZBUFFER);
-    setup_gl(zb, 640, 480);
-    unsigned frame = 0;
-    for (;;) {
-        unsigned slot = frame & 1u;
-        uint32_t *hdmi_fb = (uint32_t *)ae350_video_frame_data(slot);
-        ZB_setTarget32(zb, hdmi_fb);
-        ae350_gfx3d_set_target((uint32_t)(uintptr_t)hdmi_fb, 640u,
-                               (uint32_t)(uintptr_t)BUF_ZBUFFER);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        draw_mesh((float)((frame * 3) % 360));
-        ae350_gfx3d_wait(0x100000u);
-        ae350_video_present(slot);
-        frame++;
+    int gfx2d_ok = (ae350_gfx2d_probe() == AE350_GFX2D_OK) ? 1 : 0;
+    ae350_gfx3d_init();
+
+    uart_puts("AE350 TINYGL GFX3D v"); uart_put_dec(ae350_gfx3d_version());
+    uart_puts(" gfx2d="); uart_put_dec((uint32_t)gfx2d_ok);
+    uart_puts("\n");
+
+    BenchRes r320 = run_bench(320, 240, BUF_320, gfx2d_ok, 1);
+    BenchRes r640 = run_bench(640, 480, AE350_DIAG_VIDEO_FB0, gfx2d_ok, 0);
+
+    out[1]  = (uint32_t)gfx2d_ok;
+    out[2]  = r320.fps_x100;
+    out[3]  = r320.avg_ren_cyc;
+    out[4]  = r320.avg_vtx_clip_cyc;
+    out[5]  = r320.avg_setup_cyc;
+    out[6]  = r640.fps_x100;
+    out[7]  = r640.avg_ren_cyc;
+    out[8]  = r640.avg_vtx_clip_cyc;
+    out[9]  = r640.avg_setup_cyc;
+    out[10] = r640.tris_submitted;
+    out[11] = r640.tris_drawn;
+    out[12] = r640.avg_wait_cyc;
+    out[13] = r640.avg_hw_cyc;
+    out[14] = r640.pixels_out;
+    out[15] = r640.cmd_bytes;
+    out[0]  = 0xC3900001u;
+    __asm__ volatile("fence rw,rw" ::: "memory");
+
+    print_res("320x240", &r320);
+    print_res("640x480", &r640);
+    uart_puts("BENCH DONE\n");
+    uart_drain();
+
+    /* Continuous 640x480 HDMI demo + re-print summary at ~1.5s and ~3.5s for passive UART observers */
+    {
+        ZBuffer *zb = ZB_open(640, 480, (uint16_t *)(uintptr_t)AE350_DIAG_VIDEO_FB0,
+                              (uint16_t *)(uintptr_t)BUF_Z);
+        ZB_setHwBackend(zb, gfx3d_hw_draw_tri, gfx3d_hw_set_tex);
+        g_tex_dirty = 0;
+        g_cb.words = 0;
+        setup_gl(zb, 640, 480);
+        uint8_t z_cfg = (uint8_t)(AE350_G3D_Z_TEST_EN | AE350_G3D_Z_WRITE_EN
+                                  | AE350_G3D_Z_FUNC_LESS | AE350_G3D_COLOR_WRITE_EN);
+        unsigned slot = 0u;
+        float ang = 0.0f;
+        uint64_t t_boot_done = tgl_rdcycle();
+        int reprinted = 0;
+
+        for (;;) {
+            void *p = ae350_video_frame_data(slot);
+            uint32_t dst = p ? (uint32_t)(uintptr_t)p : AE350_DIAG_VIDEO_FB0;
+            ZB_setTarget(zb, (uint16_t *)(uintptr_t)dst);
+            gfx3d_begin_frame(dst, 640, 480, BUF_Z, z_cfg);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            draw_mesh(ang);
+            ae350_g3d_emit_end(&g_cb);
+            ae350_gfx3d_submit_cmdlist(CMD_BUF_ADDR, ae350_g3d_cmdbuf_bytes(&g_cb), 0x4000000u);
+            g_cb.words = 0;
+            if (p) {
+                ae350_video_present(slot);
+                slot ^= 1u;
+            }
+            ang += 2.0f;
+            if (ang >= 360.0f) ang -= 360.0f;
+
+            uint64_t dt = tgl_rdcycle() - t_boot_done;
+            if ((reprinted == 0 && dt > 1200000000ULL) ||
+                (reprinted == 1 && dt > 2800000000ULL)) {
+                reprinted++;
+                print_res("320x240", &r320);
+                print_res("640x480", &r640);
+                uart_puts("BENCH DONE\n");
+                uart_drain();
+            }
+        }
     }
 }

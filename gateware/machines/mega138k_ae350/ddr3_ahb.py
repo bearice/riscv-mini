@@ -241,6 +241,7 @@ class DDR3AHB(LiteXModule):
         # One 32-byte read line, valid only inside the burst that fetched it.
         self.rline_valid = rline_valid = Signal()
         self.rline_block = rline_block = Signal(27)
+        rline_addr_blk = Signal(27)
         self.rline_data = rline_data = Signal(256)
         rline_hit = Signal()
         expected = Signal(32)
@@ -263,6 +264,9 @@ class DDR3AHB(LiteXModule):
         owned_trans = Signal(2)
         owned_wdata = Signal(bus.data_width)
         saved_wdata = Signal()
+        saved_wdata_q = [Signal(reset=0, name=f"ddr3ahb_sw_q{k}") for k in range(4)]
+        for _s in saved_wdata_q:
+            _s.attr.add(("syn_preserve", 1))
         data_word = Signal(bus.data_width)
         # Owned-phase comparisons stay off the live HREADY equation. Mixing
         # them through must_flush pulled a carry chain into DDR_HREADY.
@@ -272,8 +276,41 @@ class DDR3AHB(LiteXModule):
         o_continue = Signal()
         o_sequential = Signal()
         o_aligned = Signal()
+        o_aligned_fast = Signal()
         o_in_range = Signal()
         o_bad = Signal()
+        max_size_code = (bus.data_width // 8).bit_length() - 1
+        base_aligned32 = (self.base & 31) == 0
+        pow2_window = (
+            self.base > 0
+            and (self.base & (self.base - 1)) == 0
+            and self.size > 0
+            and (self.size & (self.size - 1)) == 0
+            and self.base < self.size
+            and (self.base + self.size) <= (1 << 32)
+        )
+
+        def _aligned_fast_expr(a, sz):
+            terms = [sz == 0, (sz == 1) & ~a[0], (sz == 2) & (a[0:2] == 0)]
+            if max_size_code >= 3:
+                terms.append((sz == 3) & (a[0:3] == 0))
+            return _or_tree(terms)
+
+        def _in_range_expr(a):
+            if pow2_window:
+                b_bit = self.base.bit_length() - 1
+                s_bit = self.size.bit_length() - 1
+                ge_base = _or_tree([a[i] for i in range(b_bit, 32)])
+                hi_zero = (
+                    Constant(1)
+                    if s_bit >= 31
+                    else ~_or_tree([a[i] for i in range(s_bit + 1, 32)])
+                )
+                mid_zero = ~_or_tree([a[i] for i in range(b_bit, s_bit)])
+                lt_top = hi_zero & (~a[s_bit] | mid_zero)
+                return ge_base & lt_top
+            return (a >= self.base) & (a < self.base + self.size)
+
         self.comb += [
             data_word.eq(Mux(saved_wdata, owned_wdata, bus.wdata)),
             step.eq(Constant(1, 32) << bus.size),
@@ -292,12 +329,13 @@ class DDR3AHB(LiteXModule):
             o_next.eq(Mux((owned_burst != 0) & ~owned_burst[0],
                 (owned_addr & ~o_wrap) | ((owned_addr + o_step) & o_wrap), owned_addr + o_step)),
             o_continue.eq(chain & (owned_trans == 3) & _equal(owned_addr, expected)
-                & (owned_burst == burst_type) & (owned_size == burst_size)
-                & (owned_prot == burst_prot) & (owned_write == burst_write)),
+                & _equal(Cat(owned_burst, owned_size, owned_prot, owned_write),
+                         Cat(burst_type, burst_size, burst_prot, burst_write))),
             o_sequential.eq(o_continue & ~owned_write),
             o_aligned.eq((owned_addr & ((1 << owned_size) - 1)) == 0),
-            o_in_range.eq((owned_addr >= self.base) & (owned_addr < self.base + self.size)),
-            o_bad.eq(~o_in_range | ~o_aligned | (owned_size > (bus.data_width // 8).bit_length() - 1)
+            o_aligned_fast.eq(_aligned_fast_expr(owned_addr, owned_size)),
+            o_in_range.eq(_in_range_expr(owned_addr)),
+            o_bad.eq(~o_in_range | ~o_aligned_fast | (owned_size > max_size_code)
                      | ~ready_i | self.recovering | self.recovery_failed),
         ]
         # The registered decoder presents HTRANS only on the acceptance cycle.
@@ -325,6 +363,7 @@ class DDR3AHB(LiteXModule):
         wbuf_data = Signal(256)
         wbuf_strb = Signal(32)
         wbuf_block = Signal(27)
+        wbuf_addr_blk = Signal(27)
         rel = Signal(32)
         peek_rel = Signal(32)
         beat_lane = Signal(3)
@@ -342,8 +381,10 @@ class DDR3AHB(LiteXModule):
         self.comb += [same_control.eq(_equal(Cat(peek_burst,peek_size,peek_prot),
                                              Cat(burst_type,burst_size,burst_prot))),
             peek_expected.eq(_equal(peek_addr,expected)),
-            peek_same_line.eq(_equal(peek_rel[5:32],rel[5:32])),
-            peek_same_buffer.eq(_equal(peek_rel[5:32],wbuf_block))]
+            peek_same_line.eq(_equal(peek_addr[5:32], addr[5:32]) if base_aligned32
+                              else _equal(peek_rel[5:32], rel[5:32])),
+            peek_same_buffer.eq(_equal(peek_addr[5:32], wbuf_addr_blk) if base_aligned32
+                                else _equal(peek_rel[5:32], wbuf_block))]
         # An aligned beat fits in one data-bus lane of the 32-byte line.
         # Shift only inside that lane; a 32-bit barrel fans out across the buffer.
         lane_bytes = bus.data_width // 8
@@ -359,7 +400,8 @@ class DDR3AHB(LiteXModule):
                         Mux(tsize == 2, 0x0f, (1 << lane_bytes) - 1)))),
             lane_strb.eq(lane_ones << rel[:lane_shift]),
             beat_lane.eq(rel[lane_shift:lane_shift + (nlanes - 1).bit_length()]),
-            same_line.eq(self.wbuf_valid & _equal(wbuf_block, rel[5:32])),
+            same_line.eq(self.wbuf_valid & (_equal(wbuf_addr_blk, addr[5:32]) if base_aligned32
+                                            else _equal(wbuf_block, rel[5:32]))),
             write_merge.eq(is_write & chain & (peek_trans == 3) & peek_write
                 & peek_expected & same_control
                 & peek_same_line),
@@ -372,7 +414,7 @@ class DDR3AHB(LiteXModule):
         ]
         # DATA samples the beat. CAPTURE then writes one lane of the buffer
         # from these registers, so the 256-bit merge is not a barrel shift.
-        hold_data = Signal(bus.data_width)
+        hold_data = Signal(bus.data_width, reset_less=True)
         hold_strb = Signal(lane_bytes)
         hold_lane = Signal(3)
         hold_same = Signal()
@@ -455,8 +497,10 @@ class DDR3AHB(LiteXModule):
                    src_continue, save_data):
             # The only legal hit: this beat continues the open read burst and
             # names the 32-byte block already held. Anything else drops the line.
+            blk_match = (_equal(rline_addr_blk, src_addr[5:32]) if base_aligned32
+                         else _equal(rline_block, (src_addr - self.base)[5:32]))
             read_hit = (~src_write & ~src_bad & ~self.write_fault & src_sequential
-                        & rline_valid & _equal(rline_block, (src_addr - self.base)[5:32]))
+                        & rline_valid & blk_match)
             return [
                 NextValue(self.n_req, self.n_req + 1),
                 NextValue(self.n_write, self.n_write + src_write),
@@ -475,10 +519,9 @@ class DDR3AHB(LiteXModule):
                     NextValue(self.read_control, Cat(src_trans, src_burst, src_size, src_prot, src_write)),
                 ),
                 NextValue(rline_hit, read_hit),
+                NextValue(rline_valid, read_hit),
                 If(read_hit,
                     hit_event.eq(1),
-                ).Else(
-                    NextValue(rline_valid, 0),
                 ),
                 NextValue(expected, src_next),
                 NextValue(burst_type, src_burst),
@@ -498,15 +541,18 @@ class DDR3AHB(LiteXModule):
                 If(self.write_fault & ~src_bad,
                     NextValue(self.write_fault, 0),
                     NextValue(saved_wdata, 0),
+                    *[NextValue(s, 0) for s in saved_wdata_q],
                     NextState("REJECT1"),
                 ).Elif(src_bad,
                     NextValue(self.write_fault, 0),
                     NextValue(self.n_error, self.n_error + 1),
                     NextValue(saved_wdata, 0),
+                    *[NextValue(s, 0) for s in saved_wdata_q],
                     NextState("REJECT1"),
                 ).Else(
                     # Owned write data is consumed two cycles later, in CAPTURE.
                     NextValue(saved_wdata, save_data),
+                    *[NextValue(s, save_data) for s in saved_wdata_q],
                     NextState("DATA"),
                 ),
             ]
@@ -532,8 +578,9 @@ class DDR3AHB(LiteXModule):
 
         def capture():
             # The registered decoder presents an accepted transfer for one cycle.
-            # Keep its address, control and write data until this adapter can
-            # run it; the live bus will not still be offering them.
+            # Keep its address and control until this adapter can run it; the live
+            # bus will not still be offering them. Write data is captured outside
+            # the FSM whenever ~owned & ~decode_saved & ~saved_wdata.
             return [
                 NextValue(owned, 1),
                 NextValue(owned_addr, bus.addr),
@@ -542,17 +589,42 @@ class DDR3AHB(LiteXModule):
                 NextValue(owned_burst, bus.burst),
                 NextValue(owned_prot, bus.prot),
                 NextValue(owned_trans, bus.trans),
-                capture_wdata(),
             ]
 
-        def capture_wdata():
-            # Owned data is read only after a capture set saved_wdata, so a
-            # spare sample is harmless and keeps flush decisions off its enable.
-            return NextValue(owned_wdata, bus.wdata)
+        if bus.data_width == 64:
+            wdata_cap_q = [Signal(name=f"ddr3ahb_wdata_cap_q{k}") for k in range(4)]
+            for _s in wdata_cap_q:
+                _s.attr.add(("syn_keep", 1))
+            self.comb += [
+                wdata_cap_q[k].eq(~owned & ~decode_saved & ~saved_wdata_q[k])
+                for k in range(4)
+            ]
+            self.sync += [
+                If(wdata_cap_q[k], owned_wdata[16 * k:16 * (k + 1)].eq(bus.wdata[16 * k:16 * (k + 1)]))
+                for k in range(4)
+            ]
+        else:
+            wdata_cap_lo = Signal(name="ddr3ahb_wdata_cap_lo")
+            wdata_cap_lo.attr.add(("syn_keep", 1))
+            self.comb += wdata_cap_lo.eq(~owned & ~decode_saved & ~saved_wdata)
+            self.sync += If(wdata_cap_lo, owned_wdata.eq(bus.wdata))
 
         fsm = OneHotFSM(reset_state="ADDRESS")
         self.fsm = fsm
+        if bus.data_width == 64:
+            cap_ce = [Signal(reset=0, name=f"ddr3ahb_cap_ce{k}") for k in range(4)]
+            for _s in cap_ce:
+                _s.attr.add(("syn_preserve", 1))
+            self.sync += [
+                *[cap_ce[k].eq(fsm.ongoing("DATA") & (is_write | ~rline_hit)) for k in range(4)],
+                *[If(cap_ce[k], hold_data[16 * k:16 * (k + 1)].eq(
+                    Mux(saved_wdata_q[k], owned_wdata[16 * k:16 * (k + 1)], bus.wdata[16 * k:16 * (k + 1)])))
+                  for k in range(4)],
+            ]
+        else:
+            self.sync += If(fsm.ongoing("CAPTURE"), hold_data.eq(data_word))
         fsm.act("DECODE",
+            NextValue(decode_saved, 0),
             *accept(owned_trans, owned_addr, owned_write, owned_size, owned_burst,
                     owned_prot, o_bad, o_in_range, o_aligned, o_sequential, o_next,
                     o_continue, decode_saved),
@@ -597,9 +669,16 @@ class DDR3AHB(LiteXModule):
             # BUSY and an in-block sequential write keep the buffer open.
             # An owned transfer waits here with HREADY low, then runs from its
             # captured phase rather than the live bus.
-            If(bus.trans[1] & ~owned, capture_wdata()),
+            If(~owned,
+                NextValue(owned_addr, bus.addr),
+                NextValue(owned_write, bus.write),
+                NextValue(owned_size, bus.size),
+                NextValue(owned_burst, bus.burst),
+                NextValue(owned_prot, bus.prot),
+                NextValue(owned_trans, bus.trans),
+            ),
             If(must_flush,
-               If(bus.trans[1] & ~owned, *capture()),
+               If(bus.trans[1] & ~owned, NextValue(owned, 1)),
                NextValue(retire, 0),
                NextState("COMMIT"),
                ready_d.eq(0),
@@ -610,7 +689,8 @@ class DDR3AHB(LiteXModule):
                ready_d.eq(0),
             ).Elif(bus.trans[1] | pending,
                NextValue(pending, 0),
-               *accept_bus(),
+               NextValue(decode_saved, 0),
+               NextState("DECODE"),
                ready_d.eq(0),
             ).Else(
                ready_d.eq(1),
@@ -637,8 +717,8 @@ class DDR3AHB(LiteXModule):
         )
         fsm.act("CAPTURE",
             NextValue(saved_wdata, 0),
+            *[NextValue(s, 0) for s in saved_wdata_q],
             If(is_write,
-                NextValue(hold_data, data_word),
                 NextState("WBUF"),
                 ready_d.eq(0),
             ).Else(
@@ -667,6 +747,7 @@ class DDR3AHB(LiteXModule):
             NextValue(wbuf_data, Cat(*next_bytes)),
             NextValue(wbuf_strb, Cat(*next_bits)),
             NextValue(wbuf_block, rel[5:32]),
+            NextValue(wbuf_addr_blk, addr[5:32]),
             NextValue(self.wbuf_valid, 1),
             If(write_merge | write_busy,
                 NextState("EARLY"),
@@ -743,6 +824,7 @@ class DDR3AHB(LiteXModule):
                     # only the validity bit decides whether later beats use it.
                     NextValue(rline_data, resp.dout[:256]),
                     NextValue(rline_block, rel[5:32]),
+                    NextValue(rline_addr_blk, addr[5:32]),
                     If(ready_i & ~end_burst,
                         NextValue(rline_valid, 1),
                     ).Else(

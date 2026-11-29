@@ -72,7 +72,7 @@ initial begin
   memory_wr_data_rdy=0;#1;
   if(memory_cmd_en || memory_wr_data_en || cpu_cmd_ready)$fatal(1,"write with no data space");
   repeat(3)tick;change;memory_wr_data_rdy=1;memory_cmd_ready=0;#1;
-  if(memory_wr_data_en || cpu_cmd_ready || cpu_wr_data_rdy)$fatal(1,"data without command");
+  if(memory_cmd_en || memory_wr_data_en || cpu_cmd_ready || cpu_wr_data_rdy)$fatal(1,"command/data when cmd_ready low");
   repeat(3)tick;change;memory_cmd_ready=1;#1;
   if(!memory_cmd_en || !memory_wr_data_en || !memory_wr_data_end ||
      memory_wr_data!==cpu_wr_data || memory_wr_data_mask!==cpu_wr_data_mask)$fatal(1,"atomic write payload");

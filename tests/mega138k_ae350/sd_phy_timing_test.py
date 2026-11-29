@@ -6,8 +6,8 @@ from migen import *
 from migen.sim import run_simulation, passive
 from litex.build.io import SDROutput, SDRTristate
 from litex.gen import LiteXModule
-from litesdcard.phy import _sdpads_layout,SDPHYClocker,SDPHYCMDW,SDPHYCMDR
-from gateware.machines.mega138k_ae350.peripherals.sd_phy import RegisteredSDPHYIO
+from litesdcard.phy import _sdpads_layout,SDPHYClocker,SDPHYCMDW
+from gateware.machines.mega138k_ae350.peripherals.sd_phy import RegisteredSDPHYIO,SDPHYCMDR
 
 def crc7(data):
     crc=0

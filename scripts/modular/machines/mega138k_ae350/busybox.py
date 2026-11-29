@@ -140,6 +140,7 @@ def _recipe(store):
     files = [
         *sorted((root / 'firmware/linux/x11-gl').rglob('*')),
         *sorted((root / 'firmware/vendor/tinygl').rglob('*')),
+        root / 'firmware/bsp/mega138k_ae350/gfx2d/ae350_gfx3d_setup.h',
         root / 'firmware/linux/ae350_gfx3d_uapi.h',
         root / 'firmware/linux/ae350/patches/40-up-cmpxchg-syscall.patch',
         Path(__file__).resolve(),
@@ -156,6 +157,7 @@ def _recipe(store):
 def _build_script(store, work, out, cache, linux_src):
     port = store.root / 'firmware/linux/x11-gl'
     tinygl = store.root / 'firmware/vendor/tinygl'
+    g3d_setup_h = store.root / 'firmware/bsp/mega138k_ae350/gfx2d/ae350_gfx3d_setup.h'
     uapi_h = store.root / 'firmware/linux/ae350_gfx3d_uapi.h'
 
     script = f'''#!/usr/bin/env bash
@@ -168,6 +170,7 @@ CACHE={shlex.quote(str(cache))}
 LINUX_SRC={shlex.quote(str(linux_src))}
 PORT={shlex.quote(str(port))}
 TINYGL={shlex.quote(str(tinygl))}
+G3D_SETUP_H={shlex.quote(str(g3d_setup_h))}
 UAPI_H={shlex.quote(str(uapi_h))}
 
 SRC="$WORK/src"
@@ -210,6 +213,7 @@ fi
 if [ ! -x "$GEN_CPIO" ]; then
     gcc -O2 "$LINUX_SRC/usr/gen_init_cpio.c" -o "$GEN_CPIO"
 fi
+cp "$G3D_SETUP_H" "$SYSROOT/include/ae350_gfx3d_setup.h"
 cp "$UAPI_H" "$SYSROOT/include/ae350_gfx3d_uapi.h"
 
 # Helper to extract once
@@ -425,7 +429,7 @@ done
     -o "$ROOTFS/usr/bin/ae350-gl-apps" \
     -L"$SYSROOT/lib" -lXext -lX11 -lxcb -lXau -lXdmcp -lm
 
-for app in ae350_wm xinfo glxgears glxmesh; do
+for app in ae350_wm xinfo glxgears glxmesh gfx3d_v2_test; do
     ln -sf ae350-gl-apps "$ROOTFS/usr/bin/$app"
 done
 

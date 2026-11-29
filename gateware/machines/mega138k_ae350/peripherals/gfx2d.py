@@ -7,8 +7,8 @@ from migen import (Array, Case, Cat, ClockDomainsRenamer, Constant,
 from litex.gen import LiteXModule
 from gateware.machines.mega138k_ae350 import address_map as amap
 from gateware.machines.mega138k_ae350.ddr3_ahb import DDR3UI
-from gateware.machines.mega138k_ae350.onehot_fsm import OneHotFSM
-from gateware.machines.mega138k_ae350.peripherals.gfx3d_pipeline import Gfx3DPipeline
+from gateware.machines.mega138k_ae350.onehot_fsm import ExplicitOneHotFSM, OneHotFSM
+from gateware.machines.mega138k_ae350.peripherals.gfx3d_cmd import Gfx3DEngine
 
 ERR_NONE = 0
 ERR_UNSUPPORTED = 1
@@ -46,7 +46,7 @@ DESC_NAMES = (
 
 
 class ShaderALU(LiteXModule):
-    def __init__(self, lut_ports=None):
+    def __init__(self, lut_ports=None, use_p0_mux=False):
         self.insts = [Signal(64) for _ in range(4)]
         self.stage_idx = Signal(2)
         self.stage_next = Signal(2)
@@ -54,6 +54,12 @@ class ShaderALU(LiteXModule):
         self.r_in = [[Signal((16, True)) for _ in range(4)] for _ in range(4)]
         self.src_pix = [Signal((16, True)) for _ in range(4)]
         self.dst_pix = [Signal((16, True)) for _ in range(4)]
+        if use_p0_mux:
+            self.next_in_ce = Signal()
+            self.p0_src = [Signal((16, True)) for _ in range(4)]
+            self.p0_dst = [Signal((16, True)) for _ in range(4)]
+            self.p0_r2 = [Signal((16, True)) for _ in range(4)]
+            self.p0_r3 = [Signal((16, True)) for _ in range(4)]
         # FG/BG/uniforms are unorm8 channels held static for a whole command.
         self.fg_pix = [Signal(8) for _ in range(4)]
         self.bg_pix = [Signal(8) for _ in range(4)]
@@ -125,39 +131,135 @@ class ShaderALU(LiteXModule):
             .Else(pred_ok.eq(1))
         ]
 
-        def select_src(idx_slice):
+        def select_src(idx_slice, is_s1=False):
             # FG/BG/U0..U7 operands and idx decode are static per stage, so
             # pre-register 4 entries and mux by stage_idx.
+            # When use_p0_mux=True (Gfx2DEngine, where insts settle 10+ cycles
+            # before T_COMP_START), stage insts_r[st] into a local 1-cycle
+            # register per stage so cross-chip insts_r placement does not sit
+            # on the 4-bit decode.
+            if use_p0_mux:
+                idx_locs = [Signal(4, reset_less=True) for _ in range(4)]
+                for _il in idx_locs:
+                    _il.attr.add(("syn_preserve", 1))
+                if is_s1:
+                    uimm_locs = [Signal(reset_less=True) for _ in range(4)]
+                    imm8_locs = [Signal(8, reset_less=True) for _ in range(4)]
+                    for _s in (*uimm_locs, *imm8_locs):
+                        _s.attr.add(("syn_preserve", 1))
             static_tbl = [[Signal(8, reset_less=True) for _ in range(4)] for _ in range(4)]
-            sel_tbl = [[Signal(reset_less=True) for _ in range(7)] for _ in range(4)]
             for st in range(4):
-                idx_st = insts_r[st][idx_slice]
+                if use_p0_mux:
+                    self.sync += idx_locs[st].eq(insts_r[st][idx_slice])
+                    idx_st = idx_locs[st]
+                else:
+                    idx_st = insts_r[st][idx_slice]
+                if use_p0_mux and is_s1:
+                    self.sync += [
+                        uimm_locs[st].eq(insts_r[st][10]),
+                        imm8_locs[st].eq(insts_r[st][0:8]),
+                    ]
+                    uimm_st = uimm_locs[st]
+                    imm8_st = imm8_locs[st]
+                else:
+                    uimm_st = Constant(0, 1)
+                    imm8_st = insts_r[st][0:8]
                 for c in range(4):
                     uni = Signal(8, reset_less=True)
                     self.sync += uni.eq(
                         Array([self.uniforms[u][c] for u in range(8)])[idx_st[0:3]])
                     fgbg = Mux(idx_st[0], self.bg_pix[c], self.fg_pix[c])
-                    self.sync += static_tbl[st][c].eq(Mux(idx_st[3], uni, fgbg))
-                self.sync += [sel_tbl[st][k].eq(idx_st == k) for k in range(6)]
-                self.sync += sel_tbl[st][6].eq(idx_st >= 6)
+                    val_st = Mux(idx_st[3], uni, fgbg)
+                    if use_p0_mux and is_s1:
+                        val_st = Mux(uimm_st, imm8_st, val_st)
+                    self.sync += static_tbl[st][c].eq(val_st)
 
             static_q = [Signal(8, reset_less=True) for _ in range(4)]
-            sel = [Signal(reset_less=True) for _ in range(7)]
             self.sync += [
-                [static_q[c].eq(Array([static_tbl[st][c] for st in range(4)])[self.stage_next])
-                 for c in range(4)],
-                [sel[k].eq(Array([sel_tbl[st][k] for st in range(4)])[self.stage_next])
-                 for k in range(7)],
+                static_q[c].eq(Array([static_tbl[st][c] for st in range(4)])[self.stage_next])
+                for c in range(4)
             ]
-            cands = [*self.r_in, self.src_pix, self.dst_pix, static_q]
+
+            if not use_p0_mux:
+                sel_tbl = [[Signal(reset_less=True) for _ in range(7)] for _ in range(4)]
+                for st in range(4):
+                    idx_st = insts_r[st][idx_slice]
+                    self.sync += [sel_tbl[st][k].eq(idx_st == k) for k in range(6)]
+                    self.sync += sel_tbl[st][6].eq(idx_st >= 6)
+                sel = [Signal(reset_less=True) for _ in range(7)]
+                self.sync += [
+                    sel[k].eq(Array([sel_tbl[st][k] for st in range(4)])[self.stage_next])
+                    for k in range(7)
+                ]
+                cands = [*self.r_in, self.src_pix, self.dst_pix, static_q]
+                res = [Signal((16, True)) for _ in range(4)]
+                for c in range(4):
+                    self.comb += res[c].eq(reduce(or_, [
+                        Mux(s, cand[c], 0) for s, cand in zip(sel, cands)]))
+                return res
+
+            # Fold next_in_ce and (for S1) use_imm into local per-channel
+            # select strobes (max fanout = 16), bypassing both external
+            # alu_in_ce muxes and the post-swizzle use_imm mux.
+            st_rout = [[Signal(reset_less=True) for _ in range(4)] for _ in range(4)]
+            st_src_out = [Signal(reset_less=True) for _ in range(4)]
+            st_dst_out = [Signal(reset_less=True) for _ in range(4)]
+            st_p0_src = [Signal(reset_less=True) for _ in range(4)]
+            st_p0_dst = [Signal(reset_less=True) for _ in range(4)]
+            st_p0_r2 = [Signal(reset_less=True) for _ in range(4)]
+            st_p0_r3 = [Signal(reset_less=True) for _ in range(4)]
+            st_static = [Signal(reset_less=True) for _ in range(4)]
+            for st in range(4):
+                idx_st = idx_locs[st]
+                uimm_st = uimm_locs[st] if is_s1 else Constant(0, 1)
+                self.sync += [
+                    *[st_rout[st][k].eq(~uimm_st & (idx_st == k)) for k in range(4)],
+                    st_src_out[st].eq(~uimm_st & (idx_st == 4)),
+                    st_dst_out[st].eq(~uimm_st & (idx_st == 5)),
+                    st_p0_src[st].eq(~uimm_st & ((idx_st == 0) | (idx_st == 4))),
+                    st_p0_dst[st].eq(~uimm_st & ((idx_st == 1) | (idx_st == 5))),
+                    st_p0_r2[st].eq(~uimm_st & (idx_st == 2)),
+                    st_p0_r3[st].eq(~uimm_st & (idx_st == 3)),
+                    st_static[st].eq(uimm_st | (idx_st >= 6)),
+                ]
+
+            nxt_ce = self.next_in_ce
+            sel_rout_n = [Array([st_rout[st][k] for st in range(4)])[self.stage_next] for k in range(4)]
+            sel_src_n = Array(st_src_out)[self.stage_next]
+            sel_dst_n = Array(st_dst_out)[self.stage_next]
+            sel_p0s_n = Array(st_p0_src)[self.stage_next]
+            sel_p0d_n = Array(st_p0_dst)[self.stage_next]
+            sel_p0r2_n = Array(st_p0_r2)[self.stage_next]
+            sel_p0r3_n = Array(st_p0_r3)[self.stage_next]
+            sel_stat_n = Array(st_static)[self.stage_next]
+
             res = [Signal((16, True)) for _ in range(4)]
             for c in range(4):
-                self.comb += res[c].eq(reduce(or_, [
-                    Mux(s, cand[c], 0) for s, cand in zip(sel, cands)]))
+                cand_list = [
+                    self.r_out[0][c], self.r_out[1][c], self.r_out[2][c], self.r_out[3][c],
+                    self.src_out[c], self.dst_out[c],
+                    self.p0_src[c], self.p0_dst[c], self.p0_r2[c], self.p0_r3[c],
+                ]
+                sels = [Signal(reset_less=True) for _ in range(11)]
+                for _s in sels:
+                    _s.attr.add(("syn_preserve", 1))
+                self.sync += [
+                    *[sels[k].eq(~nxt_ce & sel_rout_n[k]) for k in range(4)],
+                    sels[4].eq(~nxt_ce & sel_src_n),
+                    sels[5].eq(~nxt_ce & sel_dst_n),
+                    sels[6].eq(nxt_ce & sel_p0s_n),
+                    sels[7].eq(nxt_ce & sel_p0d_n),
+                    sels[8].eq(nxt_ce & sel_p0r2_n),
+                    sels[9].eq(nxt_ce & sel_p0r3_n),
+                    sels[10].eq(sel_stat_n),
+                ]
+                terms = [Mux(s, cand, 0) for s, cand in zip(sels[:10], cand_list)]
+                terms.append(Mux(sels[10], static_q[c], 0))
+                self.comb += res[c].eq(reduce(or_, terms))
             return res
 
         s0_raw = select_src(slice(44, 48))
-        s1_raw = select_src(slice(40, 44))
+        s1_raw = select_src(slice(40, 44), is_s1=True)
         s2_raw = select_src(slice(36, 40))
 
         def apply_swz(raw, swz):
@@ -168,11 +270,14 @@ class ShaderALU(LiteXModule):
 
         s0_vec = apply_swz(s0_raw, swz0)
         s1_swz = apply_swz(s1_raw, swz1)
-        s1_vec = [Signal((16, True)) for _ in range(4)]
-        self.comb += [
-            If(use_imm, [s1_vec[c].eq(imm8) for c in range(4)])
-            .Else([s1_vec[c].eq(s1_swz[c]) for c in range(4)])
-        ]
+        if use_p0_mux:
+            s1_vec = s1_swz
+        else:
+            s1_vec = [Signal((16, True)) for _ in range(4)]
+            self.comb += [
+                If(use_imm, [s1_vec[c].eq(imm8) for c in range(4)])
+                .Else([s1_vec[c].eq(s1_swz[c]) for c in range(4)])
+            ]
         s2_vec = apply_swz(s2_raw, swz2)
 
         inst_is_wb = Signal()
@@ -635,7 +740,7 @@ class BilinearFilter(LiteXModule):
     """
     LATENCY = 6
 
-    def __init__(self):
+    def __init__(self, split_ce=False):
         self.p00 = Signal(32)
         self.p10 = Signal(32)
         self.p01 = Signal(32)
@@ -643,6 +748,11 @@ class BilinearFilter(LiteXModule):
         self.wu = Signal(9)
         self.wv = Signal(9)
         self.ce = Signal(reset=1)
+        self.ce.attr.add(("syn_maxfan", 16))
+        if split_ce:
+            self.ce_ch = [Signal(reset=1) for _ in range(4)]
+            for _c in self.ce_ch:
+                _c.attr.add(("syn_maxfan", 16))
         self.out = Signal(32, reset_less=True)
 
         wu1 = Signal(9, reset_less=True)
@@ -652,13 +762,14 @@ class BilinearFilter(LiteXModule):
 
         for c in range(4):
             sl = slice(8 * c, 8 * c + 8)
+            ch_ce = self.ce_ch[c] if split_ce else self.ce
             # Differences and pass-through endpoints are registered with no
             # logic after them so they can sit in the DSP input registers.
             dt = Signal((9, True), reset_less=True)
             db = Signal((9, True), reset_less=True)
             e00 = Signal(8, reset_less=True)
             e01 = Signal(8, reset_less=True)
-            self.sync += If(self.ce,
+            self.sync += If(ch_ce,
                 dt.eq(self.p10[sl] - self.p00[sl]),
                 db.eq(self.p11[sl] - self.p01[sl]),
                 e00.eq(self.p00[sl]),
@@ -668,7 +779,7 @@ class BilinearFilter(LiteXModule):
             pb = Signal((18, True), reset_less=True)
             e00_q = Signal(8, reset_less=True)
             e01_q = Signal(8, reset_less=True)
-            self.sync += If(self.ce,
+            self.sync += If(ch_ce,
                 pt.eq(dt * wu1),
                 pb.eq(db * wu1),
                 e00_q.eq(e00),
@@ -685,26 +796,26 @@ class BilinearFilter(LiteXModule):
                 top_full.eq((pt + Cat(Constant(0, 8), e00_q) + 128) >> 8),
                 bot_full.eq((pb + Cat(Constant(0, 8), e01_q) + 128) >> 8),
             ]
-            self.sync += If(self.ce, top.eq(top_full[0:8]), bot.eq(bot_full[0:8]))
+            self.sync += If(ch_ce, top.eq(top_full[0:8]), bot.eq(bot_full[0:8]))
 
             dv = Signal((9, True), reset_less=True)
             top_q = Signal(8, reset_less=True)
-            self.sync += If(self.ce, dv.eq(bot - top), top_q.eq(top))
+            self.sync += If(ch_ce, dv.eq(bot - top), top_q.eq(top))
             pv = Signal((18, True), reset_less=True)
             top_qq = Signal(8, reset_less=True)
-            self.sync += If(self.ce, pv.eq(dv * wv_d[3]), top_qq.eq(top_q))
+            self.sync += If(ch_ce, pv.eq(dv * wv_d[3]), top_qq.eq(top_q))
             out_full = Signal((19, True))
             self.comb += out_full.eq((pv + Cat(Constant(0, 8), top_qq) + 128) >> 8)
-            self.sync += If(self.ce, self.out[sl].eq(out_full[0:8]))
+            self.sync += If(ch_ce, self.out[sl].eq(out_full[0:8]))
 
 
 class Frag3DPort:
-    """Shared 3D fragment injection and Late-Z sideband interface (Stage 2a).
+    """Shared 3D fragment injection and Late-Z sideband interface (GFX3D v2 II=1).
 
-    Connects 3D fragment streams to Gfx2DEngine's BilinearFilter, DST_LB,
-    and 4-way time-multiplexed ShaderALU while keeping static command registers isolated.
+    Shares Gfx2DEngine's BilinearFilter while bypassing the 6-cycle time-multiplexed
+    2D ShaderALU via a dedicated 3-stage II=1 Frag3DMod datapath.
     """
-    LATENCY = BilinearFilter.LATENCY + 2
+    LATENCY = BilinearFilter.LATENCY + 3
 
     def __init__(self):
         self.active = Signal()
@@ -725,8 +836,14 @@ class Frag3DPort:
         self.z_pass = Signal()
         self.bounds_discard = Signal()
         self.stall_in = Signal()
+        self.stall_in_g = [Signal() for _ in range(7)]
+        self.stall_in_b = Signal()
+        self.fb_addr = Signal(32)
+        self.fb_stride_bytes = Signal(16)
+        self.fb_fmt = Signal(2)
 
         self.ready = Signal()
+        self.ready_g = [Signal() for _ in range(7)]
         self.pipe_busy = Signal()
         self.out_valid = Signal()
         self.out_rgba = Signal(32)
@@ -739,11 +856,13 @@ class Frag3DPort:
         self.out_frag_kill = Signal()
         self.out_we_color = Signal()
         self.out_we_z = Signal()
+        self.out_px_blk = Signal(26)
+        self.out_px_lane = Signal(4)
 
 
 class Gfx2DEngine(LiteXModule):
     def __init__(self, pal_port, lut_ports, ddr_size=1 << 30,
-                 response_timeout=1 << 18):
+                 response_timeout=1 << 18, ext_rd_valid=False):
         self.ui = DDR3UI()
         self.req = Signal()
         self.ack = Signal()
@@ -751,6 +870,12 @@ class Gfx2DEngine(LiteXModule):
         self.desc = desc = [Signal(32) for _ in DESC_NAMES]
         self.busy = Signal(reset_less=True)
         self.frag3d = frag3d = Frag3DPort()
+        if ext_rd_valid:
+            self.rd_vld_copy = Signal()
+            self.rd_vld_blit = Signal()
+            self.rd_vld_src_upk = Signal()
+            self.rd_vld_pal_upk = Signal()
+            self.rd_vld_dst_upk = Signal()
 
         local_desc = [Signal(32, reset_less=True) for _ in DESC_NAMES]
         op = local_desc[0][0:4]
@@ -811,17 +936,21 @@ class Gfx2DEngine(LiteXModule):
         w_step = Signal(11, reset_less=True)
         self.sync += w_step.eq(Mux(scaled, w_pick, 1024))
 
-        src_format = Signal(4)
+        src_format_comb = Signal(4)
+        src_format = Signal(4, reset_less=True)
         dst_format = Signal(4)
         # The descriptor is stable before start (see height_m1_q), so the
-        # widely used 32-bit format decode is registered.
+        # widely used 32-bit format decode and src_format are registered.
         fmt32 = Signal(reset_less=True)
         fmt32.attr.add(("syn_maxfan", 64))
-        self.sync += fmt32.eq(fmt == FMT_XRGB8888)
+        self.sync += [
+            fmt32.eq(fmt == FMT_XRGB8888),
+            src_format.eq(src_format_comb),
+        ]
         self.comb += [
             dst_format.eq(fmt[0:4]),
-            src_format.eq(Mux((op >= OP_SHADER) & src_fmt_override,
-                              shader_cfg[12:16], fmt[0:4])),
+            src_format_comb.eq(Mux((op >= OP_SHADER) & src_fmt_override,
+                                   shader_cfg[12:16], fmt[0:4])),
         ]
 
         def get_bpp_shift(f):
@@ -830,9 +959,19 @@ class Gfx2DEngine(LiteXModule):
 
         dst_bpp_shift = Signal(2, reset_less=True)
         src_bpp_shift = Signal(2, reset_less=True)
+        dst_bpp_shift.attr.add(("syn_maxfan", 16))
+        src_bpp_shift.attr.add(("syn_maxfan", 16))
+        ubase_bpp_sh = Signal(2, reset_less=True, name="g2d_ubase_bpp_sh")
+        src_off_bpp_sh = Signal(2, reset_less=True, name="g2d_soff_bpp_sh")
+        dst_off_bpp_sh = Signal(2, reset_less=True, name="g2d_doff_bpp_sh")
+        for _s in (ubase_bpp_sh, src_off_bpp_sh, dst_off_bpp_sh):
+            _s.attr.add(("syn_preserve", 1))
         self.sync += [
             dst_bpp_shift.eq(get_bpp_shift(dst_format)),
-            src_bpp_shift.eq(get_bpp_shift(src_format)),
+            src_bpp_shift.eq(get_bpp_shift(src_format_comb)),
+            ubase_bpp_sh.eq(get_bpp_shift(src_format_comb)),
+            src_off_bpp_sh.eq(get_bpp_shift(src_format_comb)),
+            dst_off_bpp_sh.eq(get_bpp_shift(dst_format)),
         ]
 
         req_sync = [Signal() for _ in range(2)]
@@ -842,6 +981,8 @@ class Gfx2DEngine(LiteXModule):
         row_bytes = Signal(32, reset_less=True)
         src_row_bytes = Signal(32, reset_less=True)
         row = Signal(32, reset_less=True)
+        row_step = Signal(32, reset_less=True)
+        row_alu = Signal(16, reset_less=True)
         rows_left = Signal(32, reset_less=True)
         last_row = Signal(reset_less=True)
         beat = Signal(32, reset_less=True)
@@ -849,7 +990,7 @@ class Gfx2DEngine(LiteXModule):
         elapsed = Signal(max=response_timeout + 1)
         elapsed_timeout = Signal()
         self.sync += elapsed_timeout.eq(elapsed >= response_timeout - 1)
-        err = Signal(32)
+        err = Signal(3)
 
         beat_base = Signal(32, reset_less=True)
         row_start = Signal(32, reset_less=True)
@@ -916,9 +1057,13 @@ class Gfx2DEngine(LiteXModule):
         self.comb += beat_mask.eq(Mux(first_beat, first_mask,
                                      Mux(is_last_beat, last_mask, 0xffffffff)))
         src_beat_base = Signal(32, reset_less=True)
-        # COPY, BLIT and tiled ops are exclusive, so one beat register
-        # serves all of them.
+        # Keep beat_buf for C_WPREP out_data; give each unpacker a dedicated
+        # local capture buffer so one 256-bit source is not routed cross-chip.
         beat_buf = Signal(256, reset_less=True)
+        blit_buf = Signal(256, reset_less=True, name="g2d_blit_buf")
+        tile_unpack_buf = Signal(256, reset_less=True, name="g2d_tile_upk_buf")
+        for _b in (beat_buf, blit_buf, tile_unpack_buf):
+            _b.attr.add(("syn_preserve", 1))
         b_byte_idx = Signal(5, reset_less=True)
         src_beat_loaded = Signal(reset_less=True)
         src_byte_off = Signal(32, reset_less=True)
@@ -958,6 +1103,7 @@ class Gfx2DEngine(LiteXModule):
         self.comb += blit_expanded.eq(
             Mux(fmt32, Cat(*blit_pix_32), Cat(*blit_pix_16)))
         blit_exp_reg = Signal(256, reset_less=True)
+        self.sync += blit_exp_reg.eq(blit_expanded)
 
         # Output DDR registers
         req_blk = Signal(26, reset_less=True)
@@ -966,10 +1112,9 @@ class Gfx2DEngine(LiteXModule):
         is_rd_state = Signal()
         src_byte = Signal(8)
         self.comb += src_byte.eq(
-            Array([beat_buf[i*8:(i+1)*8] for i in range(32)])[b_byte_idx]
+            Array([blit_buf[i*8:(i+1)*8] for i in range(32)])[b_byte_idx]
         )
         src_byte_q = Signal(8)
-        src_byte_pending = Signal()
 
         # Line Buffers. SRC_LB holds two source-row slots (slot = row[0]),
         # each split into even/odd column banks so a bilinear 2x2 fetch
@@ -1008,6 +1153,8 @@ class Gfx2DEngine(LiteXModule):
         t_src_blk = Signal(26, reset_less=True)
         t_src_off = Signal(5, reset_less=True)
         t_dst_base_blk = Signal(26, reset_less=True)
+        t_dst_base_blk_p1 = Signal(26, reset_less=True)
+        self.sync += t_dst_base_blk_p1.eq(t_dst_base_blk + 1)
         t_dst_blk = Signal(26, reset_less=True)
         # T_DST_RREQ is always entered at least one cycle after t_dst_blk
         # last changed, so its increment can be registered.
@@ -1017,6 +1164,14 @@ class Gfx2DEngine(LiteXModule):
         t_src_is_first = Signal(reset_less=True)
         t_dst_is_first = Signal(reset_less=True)
         sub_idx = Signal(6, reset_less=True)
+        sub_idx_s32 = Signal(3, reset_less=True, name="g2d_sub_s32")
+        sub_idx_s16 = Signal(4, reset_less=True, name="g2d_sub_s16")
+        sub_idx_s8 = Signal(5, reset_less=True, name="g2d_sub_s8")
+        sub_idx_d32 = Signal(3, reset_less=True, name="g2d_sub_d32")
+        sub_idx_d16 = Signal(4, reset_less=True, name="g2d_sub_d16")
+        for _s in (sub_idx_s32, sub_idx_s16, sub_idx_s8, sub_idx_d32, sub_idx_d16):
+            _s.attr.add(("syn_preserve", 1))
+            _s.attr.add(("syn_maxfan", 16))
         lb_wr_ptr = Signal(11, reset_less=True)
         lb_is_last_pix = Signal(reset_less=True)
         wb_is_last_pix = Signal(reset_less=True)
@@ -1024,17 +1179,36 @@ class Gfx2DEngine(LiteXModule):
         alu_sub = Signal(3)
         alu_stage = Signal(2)
         alu_stage_next = Signal(2)
-        pipe_ce = Signal(reset=1, name="g2d_pipe_ce")
+        pipe_ce = Signal(reset=1, reset_less=True, name="g2d_pipe_ce")
         pipe_ce.attr.add(("syn_preserve", 1))
-        pipe_ce.attr.add(("syn_maxfan", 16))
-        pipe_ce_3d = Signal(reset=1, name="g3d_pipe_ce")
-        pipe_ce_3d.attr.add(("syn_preserve", 1))
-        pipe_ce_3d.attr.add(("syn_maxfan", 16))
+        pipe_ce.attr.add(("syn_maxfan", 12))
+        alu_in_ce = [Signal(reset=1, reset_less=True, name=f"g2d_alu_ince_{g}") for g in range(8)]
+        for _s in alu_in_ce:
+            _s.attr.add(("syn_preserve", 1))
+        busy_f3d_local = Signal(reset=0, name="g2d_busy_f3d_local")
+        busy_f3d_local_b = Signal(reset=0, name="g2d_busy_f3d_locb")
+        busy_f3d_ext = Signal(reset=0, name="g2d_busy_f3d_ext")
+        busy_f3d_g = [Signal(reset=0, name=f"g2d_busy_f3d_g{k}") for k in range(7)]
+        for _b in (busy_f3d_local, busy_f3d_local_b, busy_f3d_ext, *busy_f3d_g):
+            _b.attr.add(("syn_preserve", 1))
+        f3d_ce = Signal(reset=1, name="g3d_pipe_ce")
+        f3d_ce_b = Signal(name="g3d_pipe_ce_b")
+        self.comb += [
+            f3d_ce.eq(~busy_f3d_local & ~frag3d.stall_in),
+            f3d_ce_b.eq(~busy_f3d_local_b & ~frag3d.stall_in_b),
+        ]
 
         def delayed(sig, n):
             for _ in range(n):
                 q = Signal(len(sig), reset_less=True)
                 self.sync += If(pipe_ce, q.eq(sig))
+                sig = q
+            return sig
+
+        def delayed_3d(sig, n):
+            for _ in range(n):
+                q = Signal(len(sig), reset_less=True)
+                self.sync += If(f3d_ce, q.eq(sig))
                 sig = q
             return sig
 
@@ -1148,6 +1322,7 @@ class Gfx2DEngine(LiteXModule):
         my_hi = Signal(16, reset_less=True)
         y_off = Signal(32, reset_less=True)
         sc_row_addr = Signal(32, reset_less=True)
+        u_base_bytes = Signal(16, reset_less=True)
         sc_src_addr = Signal(32, reset_less=True)
         self.sync += [
             my_a.eq(load_y),
@@ -1156,7 +1331,8 @@ class Gfx2DEngine(LiteXModule):
             my_hi.eq(my_a * my_b[16:32]),
             y_off.eq(my_lo + (my_hi << 16)),
             sc_row_addr.eq(src_addr + y_off),
-            sc_src_addr.eq(sc_row_addr + (u_base << src_bpp_shift)),
+            u_base_bytes.eq(u_base << ubase_bpp_sh),
+            sc_src_addr.eq(sc_row_addr + u_base_bytes),
         ]
         setup_wait = Signal(4, reset_less=True)
 
@@ -1172,7 +1348,7 @@ class Gfx2DEngine(LiteXModule):
         p0_r3 = [Signal(16, reset_less=True) for _ in range(4)]
 
         # Time-multiplexed Shader ALU (5-cycle pipeline x 4 passes = 20 cycles per 5 pixels)
-        self.stage0 = alu = ShaderALU(lut_ports=lut_ports)
+        self.stage0 = alu = ShaderALU(lut_ports=lut_ports, use_p0_mux=True)
         for s_idx, inst in enumerate((inst0, inst1, inst2, inst3)):
             self.comb += alu.insts[s_idx].eq(inst)
         self.comb += [
@@ -1180,9 +1356,11 @@ class Gfx2DEngine(LiteXModule):
             alu.stage_next.eq(alu_stage_next),
             alu.last_stage.eq(last_stage),
         ]
+        uniforms_alu = [Signal(32, reset_less=True) for _ in range(8)]
+        self.sync += [uniforms_alu[u].eq(uniforms_raw[u]) for u in range(8)]
         # Unpack uniforms to 4 channels each: 0=.b, 1=.g, 2=.r, 3=.a
         for u in range(8):
-            u_raw = uniforms_raw[u]
+            u_raw = uniforms_alu[u]
             self.comb += [alu.uniforms[u][c].eq(u_raw[8*c:8*(c+1)])
                           for c in range(4)]
 
@@ -1267,9 +1445,15 @@ class Gfx2DEngine(LiteXModule):
             fe_x.eq(fd_x),
             fe_uc.eq(fd_uc),
         )
-        self.bilinear = bilinear = BilinearFilter()
+        self.bilinear = bilinear = BilinearFilter(split_ce=True)
+        bil_pipe_ce_top = Signal(reset=1, reset_less=True, name="g2d_bil_pipe_ce_top")
+        bil_pipe_ce_top.attr.add(("syn_preserve", 1))
+        bil_pipe_ce_ch = [Signal(reset=1, reset_less=True, name=f"g2d_bil_pipe_ce_ch{c}") for c in range(4)]
+        for _s in bil_pipe_ce_ch:
+            _s.attr.add(("syn_preserve", 1))
         self.comb += [
-            bilinear.ce.eq(pipe_ce),
+            bilinear.ce.eq(Mux(frag3d.active, f3d_ce, bil_pipe_ce_top)),
+            *[bilinear.ce_ch[c].eq(Mux(frag3d.active, f3d_ce, bil_pipe_ce_ch[c])) for c in range(4)],
             bilinear.p00.eq(Mux(frag3d.active, frag3d.p00, fe_p[0])),
             bilinear.p10.eq(Mux(frag3d.active, frag3d.p10, fe_p[1])),
             bilinear.p01.eq(Mux(frag3d.active, frag3d.p01, fe_p[2])),
@@ -1280,20 +1464,12 @@ class Gfx2DEngine(LiteXModule):
         ff_x = delayed(fe_x, BilinearFilter.LATENCY)
         ff_uc = delayed(fe_uc, BilinearFilter.LATENCY)
         ff_fu = delayed(fe_fu, BilinearFilter.LATENCY)
-        f3d_rgba_d = delayed(frag3d.rgba, BilinearFilter.LATENCY)
-        f3d_tex_en_d = delayed(frag3d.tex_en, BilinearFilter.LATENCY)
-        f3d_uses_dst_d = delayed(frag3d.uses_dst, BilinearFilter.LATENCY)
 
         # Stage 0 inputs (with P0 pipeline register). The DST read trails
-        # comp_idx by FE_LAT cycles (or frag3d.dst_adr by LATENCY-1 cycles)
-        # so it lands with the filtered source.
+        # comp_idx by FE_LAT cycles so it lands with the filtered source.
         self.comb += [
             self.dst_lb_r.re.eq(pipe_ce),
-            self.dst_lb_r.adr.eq(Mux(
-                frag3d.active,
-                delayed(frag3d.dst_adr, BilinearFilter.LATENCY - 2),
-                delayed(comp_idx, fe_lat - 1),
-            )),
+            self.dst_lb_r.adr.eq(delayed(comp_idx, fe_lat - 1)),
         ]
         src_lb_dat = bilinear.out
         dst_lb_dat = Signal(32, reset_less=True)
@@ -1310,17 +1486,23 @@ class Gfx2DEngine(LiteXModule):
             Cat(dst_lb_dat[16:24], Constant(0, 8)),
             Cat(dst_lb_dat[24:32], Constant(0, 8)),
         ]
+        fg_alu = Signal(32, reset_less=True)
+        bg_alu = Signal(32, reset_less=True)
+        self.sync += [
+            fg_alu.eq(fg),
+            bg_alu.eq(bg),
+        ]
         fg_ch = [
-            Cat(fg[0:8], Constant(0, 8)),
-            Cat(fg[8:16], Constant(0, 8)),
-            Cat(fg[16:24], Constant(0, 8)),
-            Cat(fg[24:32], Constant(0, 8)),
+            Cat(fg_alu[0:8], Constant(0, 8)),
+            Cat(fg_alu[8:16], Constant(0, 8)),
+            Cat(fg_alu[16:24], Constant(0, 8)),
+            Cat(fg_alu[24:32], Constant(0, 8)),
         ]
         bg_ch = [
-            Cat(bg[0:8], Constant(0, 8)),
-            Cat(bg[8:16], Constant(0, 8)),
-            Cat(bg[16:24], Constant(0, 8)),
-            Cat(bg[24:32], Constant(0, 8)),
+            Cat(bg_alu[0:8], Constant(0, 8)),
+            Cat(bg_alu[8:16], Constant(0, 8)),
+            Cat(bg_alu[16:24], Constant(0, 8)),
+            Cat(bg_alu[24:32], Constant(0, 8)),
         ]
         p0_r2 = [Signal((16, True), reset_less=True) for _ in range(4)]
         # R3 = {V_frac, U_frac, V_clamp, U_clamp} on scaled ops and
@@ -1328,39 +1510,35 @@ class Gfx2DEngine(LiteXModule):
         self.sync += If(pipe_ce,
             p0_fetch_x.eq(ff_x),
             p0_r3[0].eq(Mux(scaled, ff_uc, ff_x)),
-            p0_r3[1].eq(Mux(scaled, y0, row[0:16])),
+            p0_r3[1].eq(Mux(scaled, y0, row_alu)),
             p0_r3[2].eq(Mux(scaled, ff_fu, 0)),
             p0_r3[3].eq(Mux(scaled, fv, 0)),
-            p0_r2[0].eq(Mux(frag3d.active, Cat(f3d_rgba_d[0:8], Constant(0, 8)), ff_x[0:16])),
-            p0_r2[1].eq(Mux(frag3d.active, Cat(f3d_rgba_d[8:16], Constant(0, 8)), row[0:16])),
-            p0_r2[2].eq(Mux(frag3d.active, Cat(f3d_rgba_d[16:24], Constant(0, 8)), 0)),
-            p0_r2[3].eq(Mux(frag3d.active, Cat(f3d_rgba_d[24:32], Constant(0, 8)), 0)),
-            [p0_src_pix[c].eq(Mux(
-                frag3d.active,
-                Mux(f3d_tex_en_d, src_lb_ch[c], 0xFF),
-                Mux(uses_src, src_lb_ch[c], fg_ch[c]),
-            )) for c in range(4)],
-            [p0_dst_pix[c].eq(Mux(
-                frag3d.active,
-                Mux(f3d_uses_dst_d, dst_lb_ch[c], bg_ch[c]),
-                Mux(uses_dst, dst_lb_ch[c], bg_ch[c]),
-            )) for c in range(4)],
+            p0_r2[0].eq(ff_x[0:16]),
+            p0_r2[1].eq(row_alu),
+            p0_r2[2].eq(0),
+            p0_r2[3].eq(0),
+            [p0_src_pix[c].eq(Mux(uses_src, src_lb_ch[c], fg_ch[c])) for c in range(4)],
+            [p0_dst_pix[c].eq(Mux(uses_dst, dst_lb_ch[c], bg_ch[c])) for c in range(4)],
         )
         # FG/BG are static for the whole command.
         for c in range(4):
             self.comb += [
                 alu.fg_pix[c].eq(fg_ch[c]),
                 alu.bg_pix[c].eq(bg_ch[c]),
-                alu.src_pix[c].eq(Mux(pipe_ce, p0_src_pix[c], alu.src_out[c])),
-                alu.dst_pix[c].eq(Mux(pipe_ce, p0_dst_pix[c], alu.dst_out[c])),
-                alu.r_in[0][c].eq(Mux(pipe_ce, p0_src_pix[c], alu.r_out[0][c])),
-                alu.r_in[1][c].eq(Mux(pipe_ce, p0_dst_pix[c], alu.r_out[1][c])),
-                alu.r_in[2][c].eq(Mux(pipe_ce, p0_r2[c], alu.r_out[2][c])),
-                alu.r_in[3][c].eq(Mux(pipe_ce, p0_r3[c], alu.r_out[3][c])),
+                alu.p0_src[c].eq(p0_src_pix[c]),
+                alu.p0_dst[c].eq(p0_dst_pix[c]),
+                alu.p0_r2[c].eq(p0_r2[c]),
+                alu.p0_r3[c].eq(p0_r3[c]),
+                alu.src_pix[c].eq(Mux(alu_in_ce[2 * c], p0_src_pix[c], alu.src_out[c])),
+                alu.dst_pix[c].eq(Mux(alu_in_ce[2 * c], p0_dst_pix[c], alu.dst_out[c])),
+                alu.r_in[0][c].eq(Mux(alu_in_ce[2 * c], p0_src_pix[c], alu.r_out[0][c])),
+                alu.r_in[1][c].eq(Mux(alu_in_ce[2 * c + 1], p0_dst_pix[c], alu.r_out[1][c])),
+                alu.r_in[2][c].eq(Mux(alu_in_ce[2 * c + 1], p0_r2[c], alu.r_out[2][c])),
+                alu.r_in[3][c].eq(Mux(alu_in_ce[2 * c + 1], p0_r3[c], alu.r_out[3][c])),
             ]
         self.comb += [
-            alu.p_in.eq(Mux(pipe_ce, 0, alu.p_out)),
-            alu.discard_in.eq(Mux(pipe_ce, 0, alu.discard_out)),
+            alu.p_in.eq(Mux(alu_in_ce[0], 0, alu.p_out)),
+            alu.discard_in.eq(Mux(alu_in_ce[0], 0, alu.discard_out)),
         ]
 
         # Writeback packer signals
@@ -1383,12 +1561,19 @@ class Gfx2DEngine(LiteXModule):
             rd_vld_buf.eq(self.ui.rd_data_valid),
         ]
 
-        self.fsm = fsm = OneHotFSM(reset_state='IDLE')
+        self.fsm = fsm = ExplicitOneHotFSM(reset_state='IDLE')
         self.sync += [local_desc[i].eq(desc[i]) for i in range(len(DESC_NAMES))]
         # Responses arrive only for this engine's single outstanding read,
         # whose wait state consumes them, so no state decode is needed on
         # the 256-bit capture enable.
-        self.sync += If(rd_vld_buf, beat_buf.eq(self.ui.rd_data))
+        self.sync += [
+            If(self.rd_vld_copy if ext_rd_valid else rd_vld_buf,
+               beat_buf.eq(self.ui.rd_data)),
+            If(self.rd_vld_blit if ext_rd_valid else rd_vld_buf,
+               blit_buf.eq(self.ui.rd_data)),
+            If((self.rd_vld_src_upk | self.rd_vld_pal_upk | self.rd_vld_dst_upk) if ext_rd_valid else rd_vld_buf,
+               tile_unpack_buf.eq(self.ui.rd_data)),
+        ]
         self.comb += [
             is_rd_state.eq(fsm.ongoing('C_RSEND') | fsm.ongoing('B_RD_SEND') |
                            fsm.ongoing('T_SRC_RREQ') | fsm.ongoing('T_DST_RREQ')),
@@ -1397,14 +1582,17 @@ class Gfx2DEngine(LiteXModule):
             self.ui.addr.eq(Cat(Constant(0, 3), req_blk)),
             self.ui.wr_data.eq(out_data),
             self.ui.wr_data_mask.eq(~out_mask),
-            self.ui.wr_data_end.eq(0),
         ]
         # The COPY_AREA read address src_beat_base + beat * 32 advances with
         # beat, and the IMAGE_BLIT source step src_beat_base + 32 is
         # free-running: src_beat_base never steps on consecutive cycles.
         c_rd_base = Signal(32, reset_less=True)
         src_beat_inc = Signal(32, reset_less=True)
-        self.sync += src_beat_inc.eq(src_beat_base + 32)
+        c_rd_base_inc = Signal(32, reset_less=True)
+        self.sync += [
+            src_beat_inc.eq(src_beat_base + 32),
+            c_rd_base_inc.eq(Cat(Constant(0, 5), c_rd_base[5:32] + 1)),
+        ]
         rd_base = Signal(32)
         self.comb += rd_base.eq(Mux(fsm.ongoing('B_RD_PREP'), src_beat_base, c_rd_base))
         # HEIGHT is stable for several cycles before start is seen. Two
@@ -1421,8 +1609,16 @@ class Gfx2DEngine(LiteXModule):
         fsm.act('IDLE',
                 self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
                 NextValue(self.busy, 0),
+                NextValue(busy_f3d_local, 0),
+                NextValue(busy_f3d_local_b, 0),
+                NextValue(busy_f3d_ext, 0),
+                *[NextValue(b, 0) for b in busy_f3d_g],
                 If(start & ~frag3d.active, NextValue(err, 0),
                    NextValue(self.busy, 1),
+                   NextValue(busy_f3d_local, 1),
+                   NextValue(busy_f3d_local_b, 1),
+                   NextValue(busy_f3d_ext, 1),
+                   *[NextValue(b, 1) for b in busy_f3d_g],
                    NextState('INIT')))
 
         src_span = Signal(32, reset_less=True)
@@ -1508,10 +1704,12 @@ class Gfx2DEngine(LiteXModule):
                                   (src_addr[0] != 0) | (src_stride[0] != 0), 0))),
                 NextState('INIT2B'))
 
+        dst_addr_q = Signal(32, reset_less=True)
+        self.sync += dst_addr_q.eq(dst_addr)
         fsm.act('INIT2B',
                 self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
                 NextValue(src_end, src_addr + src_span),
-                NextValue(dst_end, dst_addr + dst_span),
+                NextValue(dst_end, dst_addr_q + dst_span),
                 NextValue(rb_hi5, row_bytes >> 5),
                 NextValue(rb_lo5, row_bytes[0:5]),
                 NextState('INIT2B2'))
@@ -1537,7 +1735,7 @@ class Gfx2DEngine(LiteXModule):
         fsm.act('INIT2B2',
                 self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
                 NextValue(overlap_src_lt_dst, src_addr < dst_end),
-                NextValue(overlap_dst_lt_src, dst_addr < src_end),
+                NextValue(overlap_dst_lt_src, dst_addr_q < src_end),
                 NextValue(scaled_src_oob, scaled & (ext_big | (src_end > ddr_size))),
                 NextState('INIT2C'))
 
@@ -1650,16 +1848,6 @@ class Gfx2DEngine(LiteXModule):
                 NextValue(src_row_start, src_row_start_down),
                 NextValue(row, height - 1),
                 NextState('ROW_SETUP'))
-
-        pascal = [NextValue(beats, beats_w_reg),
-                  NextValue(beats_left, beats_w_reg),
-                  NextValue(is_last_beat, beats_w_reg == 1),
-                  NextValue(first_beat, 1),
-                  NextValue(beat_base, row_start & ~Constant(31, 32)),
-                  NextValue(beat_byte, row_start & ~Constant(31, 32)),
-                  NextValue(first_mask, first_mask_reg),
-                  NextValue(last_mask, last_mask_reg)]
-
         bad_row_addr_reg = Signal(reset_less=True)
         fsm.act('ROW_SETUP',
                 self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
@@ -1678,38 +1866,94 @@ class Gfx2DEngine(LiteXModule):
                 ).Else(
                     NextState('ROW_PASCAL')
                 ))
+        self.sync += [
+            row_step.eq(Mux(dir_down, row - 1, row + 1)),
+            row_alu.eq(row[0:16]),
+        ]
+        op_is_copy_r = Signal(reset_less=True, name="g2d_op_copy_r")
+        op_is_blit_r = Signal(reset_less=True, name="g2d_op_blit_r")
+        op_is_shader_r = Signal(reset_less=True, name="g2d_op_shader_r")
+        op_is_fill_r = Signal(reset_less=True, name="g2d_op_fill_r")
+        for _sig in (op_is_copy_r, op_is_blit_r, op_is_shader_r, op_is_fill_r):
+            _sig.attr.add(("syn_preserve", 1))
+            _sig.attr.add(("syn_maxfan", 8))
+        self.sync += [
+            op_is_copy_r.eq(op == OP_COPY_AREA),
+            op_is_blit_r.eq(op == OP_IMAGE_BLIT),
+            op_is_shader_r.eq(op >= OP_SHADER),
+            op_is_fill_r.eq(op == OP_FILL_RECT),
+        ]
+
+        pascal_ce_g = [Signal(reset=0, name=f"g2d_pascal_ce_g{k}") for k in range(4)]
+        pascal_copy_ce = Signal(reset=0, name="g2d_pascal_copy_ce")
+        pascal_blit_ce_a = Signal(reset=0, name="g2d_pascal_blit_ce_a")
+        pascal_blit_ce_b = Signal(reset=0, name="g2d_pascal_blit_ce_b")
+        pascal_shader_ce_a = Signal(reset=0, name="g2d_pascal_shader_ce_a")
+        pascal_shader_ce_b = Signal(reset=0, name="g2d_pascal_shader_ce_b")
+        for _sig in (*pascal_ce_g, pascal_copy_ce, pascal_blit_ce_a, pascal_blit_ce_b,
+                     pascal_shader_ce_a, pascal_shader_ce_b):
+            _sig.attr.add(("syn_preserve", 1))
+        row_go = fsm.ongoing('ROW_CHECK') & ~bad_row_addr_reg
+        self.sync += [
+            *[ce.eq(row_go) for ce in pascal_ce_g],
+            pascal_copy_ce.eq(row_go & op_is_copy_r),
+            pascal_blit_ce_a.eq(row_go & op_is_blit_r),
+            pascal_blit_ce_b.eq(row_go & op_is_blit_r),
+            pascal_shader_ce_a.eq(row_go & op_is_shader_r),
+            pascal_shader_ce_b.eq(row_go & op_is_shader_r),
+            If(pascal_ce_g[0],
+                beats.eq(beats_w_reg),
+                beats_left.eq(beats_w_reg),
+                is_last_beat.eq(beats_w_reg == 1),
+                first_beat.eq(1),
+            ),
+            If(pascal_ce_g[1],
+                beat_base.eq(row_start & ~Constant(31, 32)),
+                beat_byte.eq(row_start & ~Constant(31, 32)),
+            ),
+            If(pascal_ce_g[2],
+                first_mask.eq(first_mask_reg),
+            ),
+            If(pascal_ce_g[3],
+                last_mask.eq(last_mask_reg),
+            ),
+            If(pascal_copy_ce,
+                src_beat_base.eq(src_row_start & ~Constant(31, 32)),
+                c_rd_base.eq(src_row_start & ~Constant(31, 32)),
+            ),
+            If(pascal_blit_ce_a,
+                src_beat_base.eq(src_row_start & ~Constant(31, 32)),
+                src_byte_off.eq(src_row_start[0:5]),
+                bytes_in_beat.eq(32 - src_row_start[0:5]),
+                bytes_in_beat_zero.eq(0),
+                src_beat_loaded.eq(0),
+            ),
+            If(pascal_blit_ce_b,
+                src_bytes_left.eq(blit_wb),
+                src_bytes_left_zero.eq(blit_wb == 0),
+                bit_buf.eq(0),
+                bit_cnt.eq(Mux(fmt32, row_start[2:5], row_start[1:5])),
+            ),
+            If(pascal_shader_ce_a,
+                tile_x.eq(0),
+                rem_w.eq(width),
+            ),
+            If(pascal_shader_ce_b,
+                u_first.eq(uv_start_u),
+            ),
+        ]
+
         fsm.act('ROW_PASCAL',
                 self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
-                *pascal,
-                If(op == OP_COPY_AREA,
-                   NextValue(src_beat_base, src_row_start & ~Constant(31, 32)),
-                   NextValue(c_rd_base, src_row_start & ~Constant(31, 32)),
-                   NextState('C_RPREP'))
-                .Elif(op == OP_IMAGE_BLIT,
-                      NextValue(src_beat_base, src_row_start & ~Constant(31, 32)),
-                      NextValue(src_byte_off, src_row_start[0:5]),
-                      NextValue(bytes_in_beat, 32 - src_row_start[0:5]),
-                      NextValue(bytes_in_beat_zero, 0),
-                      NextValue(src_beat_loaded, 0),
-                      NextValue(src_byte_pending, 0),
-                      NextValue(src_bytes_left, blit_wb),
-                      NextValue(src_bytes_left_zero, blit_wb == 0),
-                      NextValue(bit_buf, 0),
-                      NextValue(bit_cnt,
-                                Mux(fmt32,
-                                    row_start[2:5], row_start[1:5])),
-                      NextState('B_FETCH'))
-                .Elif(op >= OP_SHADER,
-                      NextValue(tile_x, 0),
-                      NextValue(rem_w, width),
-                      NextValue(u_first, uv_start_u),
-                      NextState('T_SETUP'))
-                .Else(NextState('PREP')))
+                If(op_is_copy_r, NextState('C_RPREP')),
+                If(op_is_blit_r, NextState('B_FETCH')),
+                If(op_is_shader_r, NextState('T_SETUP')),
+                If(op_is_fill_r, NextState('PREP')))
         down = dir_down
 
         fsm.act('ROW_INC',
                 self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
-                NextValue(row, Mux(down, row - 1, row + 1)),
+                NextValue(row, row_step),
                 NextValue(rows_left, rows_left - 1),
                 NextValue(last_row, rows_left == 2),
                 NextValue(beat, 0),
@@ -1732,8 +1976,6 @@ class Gfx2DEngine(LiteXModule):
         fsm.act('PREP',
                 self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
                 NextValue(req_blk, beat_byte[5:31]),
-                NextValue(out_data, fill_pattern),
-                NextValue(out_mask, beat_mask),
                 NextState('SEND'))
         fsm.act('SEND',
                 self.ui.cmd_en.eq(1), self.ui.wr_data_en.eq(1),
@@ -1768,8 +2010,6 @@ class Gfx2DEngine(LiteXModule):
         fsm.act('C_WPREP',
                 self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
                 NextValue(req_blk, beat_byte[5:31]),
-                NextValue(out_data, beat_buf),
-                NextValue(out_mask, beat_mask),
                 NextState('C_WSEND'))
         fsm.act('C_WSEND',
                 self.ui.cmd_en.eq(1), self.ui.wr_data_en.eq(1),
@@ -1783,32 +2023,34 @@ class Gfx2DEngine(LiteXModule):
                     ).Else(NextState('C_RPREP')),
                 ))
 
+        bit_enough = Mux(fmt32, bit_cnt[3] | bit_cnt[4], bit_cnt[4])
         fsm.act('B_FETCH',
                 self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
-                If(bit_cnt >= blit_pix_per_beat, NextState('B_EXP'))
-                .Elif(src_bytes_left_zero, NextState('B_EXP'))
-                .Elif(bytes_in_beat_zero,
-                      NextValue(src_beat_base, src_beat_inc),
-                      NextValue(src_byte_off, 0), NextValue(bytes_in_beat, 32),
-                      NextValue(bytes_in_beat_zero, 0),
-                      NextValue(src_beat_loaded, 0),
-                      NextState('B_FETCH'))
+                If(bit_enough | src_bytes_left_zero, NextState('B_EXP'))
+                .Elif(bytes_in_beat_zero, NextState('B_NEXT_BEAT'))
                 .Elif(~src_beat_loaded, NextState('B_RD_PREP'))
-                .Elif(~src_byte_pending,
-                      NextValue(src_byte_q, src_byte),
-                      NextValue(src_byte_pending, 1), NextState('B_FETCH'))
-                .Else(NextValue(bit_buf,
-                                bit_buf |
-                                    (Cat(Constant(0, 16), src_byte_q) >> bit_cnt)),
-                      NextValue(bit_cnt, bit_cnt + 8),
-                      NextValue(src_byte_off, src_byte_off + 1),
-                      NextValue(bytes_in_beat, bytes_in_beat - 1),
-                      NextValue(bytes_in_beat_zero, bytes_in_beat == 1),
-                      NextValue(b_byte_idx, b_byte_idx + 1),
-                      NextValue(src_bytes_left, src_bytes_left - 1),
-                      NextValue(src_bytes_left_zero, src_bytes_left == 1),
-                      NextValue(src_byte_pending, 0),
-                      NextState('B_FETCH')))
+                .Else(NextValue(src_byte_q, src_byte),
+                      NextState('B_ACCUM')))
+        fsm.act('B_ACCUM',
+                self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
+                NextValue(bit_buf,
+                          bit_buf |
+                              (Cat(Constant(0, 16), src_byte_q) >> bit_cnt)),
+                NextValue(bit_cnt, bit_cnt + 8),
+                NextValue(src_byte_off, src_byte_off + 1),
+                NextValue(bytes_in_beat, bytes_in_beat - 1),
+                NextValue(bytes_in_beat_zero, bytes_in_beat == 1),
+                NextValue(b_byte_idx, b_byte_idx + 1),
+                NextValue(src_bytes_left, src_bytes_left - 1),
+                NextValue(src_bytes_left_zero, src_bytes_left == 1),
+                NextState('B_FETCH'))
+        fsm.act('B_NEXT_BEAT',
+                self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
+                NextValue(src_beat_base, src_beat_inc),
+                NextValue(src_byte_off, 0), NextValue(bytes_in_beat, 32),
+                NextValue(bytes_in_beat_zero, 0),
+                NextValue(src_beat_loaded, 0),
+                NextState('B_RD_PREP'))
         fsm.act('B_RD_PREP',
                 self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
                 NextValue(req_blk, rd_base[5:31]),
@@ -1830,12 +2072,10 @@ class Gfx2DEngine(LiteXModule):
                 ))
         fsm.act('B_EXP',
                 self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
-                NextValue(blit_exp_reg, blit_expanded), NextState('B_PREP'))
+                NextState('B_PREP'))
         fsm.act('B_PREP',
                 self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
                 NextValue(req_blk, beat_byte[5:31]),
-                NextValue(out_data, blit_exp_reg),
-                NextValue(out_mask, beat_mask),
                 NextState('B_WSEND'))
         fsm.act('B_WSEND',
                 self.ui.cmd_en.eq(1), self.ui.wr_data_en.eq(1),
@@ -1883,7 +2123,7 @@ class Gfx2DEngine(LiteXModule):
             ~elapsed_timeout & self.ui.cmd_ready & self.ui.wr_data_rdy & ~is_last_beat)
         self.sync += If(beat_advance,
             beat.eq(beat + 1),
-            c_rd_base.eq(c_rd_base + 32),
+            c_rd_base.eq(c_rd_base_inc),
             beats_left.eq(beats_left - 1),
             is_last_beat.eq(beats_left == 2),
             first_beat.eq(0),
@@ -1958,7 +2198,7 @@ class Gfx2DEngine(LiteXModule):
                 If(scaled,
                     NextState('T_SC_ROW')
                 ).Elif(uses_src,
-                    NextState('T_SRC_RREQ')
+                    NextState('T_SRC_START')
                 ).Elif(uses_dst,
                     NextState('T_DST_START')
                 ).Else(
@@ -1998,7 +2238,7 @@ class Gfx2DEngine(LiteXModule):
                 NextValue(lb_wr_ptr, 0),
                 NextValue(lb_rem, src_span_px[0:11]),
                 NextValue(lb_is_last_pix, span_is1),
-                NextState('T_SRC_RREQ'))
+                NextState('T_SRC_START'))
 
         # Tags change here; T_SC_TAG2 lets hit0/hit1 pick them up before
         # T_SC_ROW decides on the next row.
@@ -2016,6 +2256,10 @@ class Gfx2DEngine(LiteXModule):
                 self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
                 NextState('T_SC_ROW'))
 
+        fsm.act('T_SRC_START',
+                self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
+                NextState('T_SRC_RREQ'))
+
         fsm.act('T_DST_START',
                 self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
                 NextValue(lb_wr_ptr, 0),
@@ -2024,20 +2268,45 @@ class Gfx2DEngine(LiteXModule):
                 NextValue(req_blk, t_dst_blk),
                 NextState('T_DST_RREQ'))
 
+        src_first_sub_q = Signal(5, reset_less=True)
+        src_first_last_q = Signal(reset_less=True)
+        self.sync += [
+            src_first_sub_q.eq(t_src_off >> src_off_bpp_sh),
+            src_first_last_q.eq(
+                Mux(src_off_bpp_sh == 2, t_src_off[2:5] == 0b111,
+                Mux(src_off_bpp_sh == 1, t_src_off[1:5] == 0b1111,
+                    t_src_off[0:5] == 0b11111))),
+        ]
+        init_src_sub = Signal(5)
+        self.comb += init_src_sub.eq(
+            Mux(t_src_is_first, src_first_sub_q, 0))
+        src_last_sub = Signal(6, reset_less=True)
+        src_penult_sub = Signal(6, reset_less=True)
+        src_sub_is_last = Signal(reset_less=True)
+        self.sync += [
+            src_last_sub.eq(
+                Mux(src_bpp_shift == 2, 7, Mux(src_bpp_shift == 1, 15, 31))),
+            src_penult_sub.eq(
+                Mux(src_bpp_shift == 2, 6, Mux(src_bpp_shift == 1, 14, 30))),
+        ]
+
         fsm.act('T_SRC_RREQ',
-                self.ui.cmd.eq(1), self.ui.cmd_en.eq(1),
+                self.ui.cmd_en.eq(1),
                 If(elapsed_timeout,
                     NextValue(err, ERR_TIMEOUT), NextState('FINISH')
                 ).Elif(self.ui.cmd_ready,
                     NextValue(t_src_blk, t_src_blk + 1),
-                    NextValue(sub_idx,
-                              Mux(t_src_is_first, t_src_off >> src_bpp_shift, 0)),
+                    NextValue(sub_idx, init_src_sub),
+                    NextValue(sub_idx_s32, init_src_sub[0:3]),
+                    NextValue(sub_idx_s16, init_src_sub[0:4]),
+                    NextValue(sub_idx_s8, init_src_sub[0:5]),
+                    NextValue(src_sub_is_last, t_src_is_first & src_first_last_q),
                     NextValue(t_src_is_first, 0),
                     NextState('T_SRC_RWAIT')
                 ))
 
         fsm.act('T_SRC_RWAIT',
-                self.ui.cmd.eq(0), self.ui.cmd_en.eq(0),
+                self.ui.cmd_en.eq(0),
                 If(rd_vld_fsm,
                     NextState('T_SRC_UNPACK')
                 ).Elif(elapsed_timeout,
@@ -2048,14 +2317,11 @@ class Gfx2DEngine(LiteXModule):
         src_p32 = Signal(32)
         src_p16 = Signal(16)
         src_argb = Signal(32)
-        src_last_sub = Signal(6, reset_less=True)
-        self.sync += src_last_sub.eq(
-            Mux(src_bpp_shift == 2, 7, Mux(src_bpp_shift == 1, 15, 31)))
         self.comb += [
-            src_p32.eq(Array([beat_buf[i*32:(i+1)*32]
-                           for i in range(8)])[sub_idx[0:3]]),
-            src_p16.eq(Array([beat_buf[i*16:(i+1)*16]
-                           for i in range(16)])[sub_idx[0:4]]),
+            src_p32.eq(Array([tile_unpack_buf[i*32:(i+1)*32]
+                           for i in range(8)])[sub_idx_s32]),
+            src_p16.eq(Array([tile_unpack_buf[i*16:(i+1)*16]
+                           for i in range(16)])[sub_idx_s16]),
             If((src_format == FMT_XRGB8888) | (src_format == FMT_ARGB8888),
                 src_argb.eq(Cat(src_p32[0:24],
                                 Mux(src_format == FMT_XRGB8888,
@@ -2100,8 +2366,8 @@ class Gfx2DEngine(LiteXModule):
         s2_dat = Signal(32, reset_less=True)
         s2_slot = Signal(reset_less=True)
         self.comb += [
-            src_p8.eq(Array([beat_buf[i*8:(i+1)*8]
-                             for i in range(32)])[sub_idx[0:5]]),
+            src_p8.eq(Array([tile_unpack_buf[i*8:(i+1)*8]
+                             for i in range(32)])[sub_idx_s8]),
             pal_port.adr.eq(src_p8),
         ]
         for k in range(2):
@@ -2133,15 +2399,18 @@ class Gfx2DEngine(LiteXModule):
                     If(scaled,
                         NextState('T_SC_TAG')
                     ).Elif(uses_dst,
-                        NextValue(req_blk, t_dst_blk),
-                        NextState('T_DST_RREQ')
+                        NextState('T_DST_START')
                     ).Else(NextState('T_SRC_DRAIN'))
                 ).Else(
                     NextValue(lb_wr_ptr, lb_wr_ptr + 1),
                     NextValue(lb_rem, lb_rem - 1),
                     NextValue(sub_idx, sub_idx + 1),
+                    NextValue(sub_idx_s32, sub_idx_s32 + 1),
+                    NextValue(sub_idx_s16, sub_idx_s16 + 1),
+                    NextValue(sub_idx_s8, sub_idx_s8 + 1),
+                    NextValue(src_sub_is_last, sub_idx == src_penult_sub),
                     NextValue(lb_is_last_pix, lb_rem == 2),
-                    If(sub_idx == src_last_sub,
+                    If(src_sub_is_last,
                         NextValue(req_blk, t_src_blk),
                         NextState('T_SRC_RREQ')
                     )
@@ -2152,21 +2421,45 @@ class Gfx2DEngine(LiteXModule):
                 self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
                 NextState('T_COMP_START'))
 
+        dst_first_sub_q = Signal(5, reset_less=True)
+        dst_first_last_q = Signal(reset_less=True)
+        self.sync += [
+            dst_first_sub_q.eq(t_dst_off >> dst_off_bpp_sh),
+            dst_first_last_q.eq(
+                Mux(dst_off_bpp_sh == 2, t_dst_off[2:5] == 0b111,
+                Mux(dst_off_bpp_sh == 1, t_dst_off[1:5] == 0b1111,
+                    t_dst_off[0:5] == 0b11111))),
+        ]
+        init_dst_sub = Signal(5)
+        self.comb += init_dst_sub.eq(
+            Mux(t_dst_is_first, dst_first_sub_q, 0))
+        dst_last_sub = Signal(6, reset_less=True)
+        dst_penult_sub = Signal(6, reset_less=True)
+        dst_sub_is_last = Signal(reset_less=True)
+        self.sync += [
+            dst_last_sub.eq(
+                Mux(dst_bpp_shift == 2, 7, Mux(dst_bpp_shift == 1, 15, 31))),
+            dst_penult_sub.eq(
+                Mux(dst_bpp_shift == 2, 6, Mux(dst_bpp_shift == 1, 14, 30))),
+        ]
+
         # DST prefetch
         fsm.act('T_DST_RREQ',
-                self.ui.cmd.eq(1), self.ui.cmd_en.eq(1),
+                self.ui.cmd_en.eq(1),
                 If(elapsed_timeout,
                     NextValue(err, ERR_TIMEOUT), NextState('FINISH')
                 ).Elif(self.ui.cmd_ready,
                     NextValue(t_dst_blk, t_dst_blk_p1),
-                    NextValue(sub_idx,
-                              Mux(t_dst_is_first, t_dst_off >> dst_bpp_shift, 0)),
+                    NextValue(sub_idx, init_dst_sub),
+                    NextValue(sub_idx_d32, init_dst_sub[0:3]),
+                    NextValue(sub_idx_d16, init_dst_sub[0:4]),
+                    NextValue(dst_sub_is_last, t_dst_is_first & dst_first_last_q),
                     NextValue(t_dst_is_first, 0),
                     NextState('T_DST_RWAIT')
                 ))
 
         fsm.act('T_DST_RWAIT',
-                self.ui.cmd.eq(0), self.ui.cmd_en.eq(0),
+                self.ui.cmd_en.eq(0),
                 If(rd_vld_fsm,
                     NextState('T_DST_UNPACK')
                 ).Elif(elapsed_timeout,
@@ -2176,14 +2469,11 @@ class Gfx2DEngine(LiteXModule):
         dst_p32 = Signal(32)
         dst_p16 = Signal(16)
         dst_argb = Signal(32)
-        dst_last_sub = Signal(6, reset_less=True)
-        self.sync += dst_last_sub.eq(
-            Mux(dst_bpp_shift == 2, 7, Mux(dst_bpp_shift == 1, 15, 31)))
         self.comb += [
-            dst_p32.eq(Array([beat_buf[i*32:(i+1)*32]
-                           for i in range(8)])[sub_idx[0:3]]),
-            dst_p16.eq(Array([beat_buf[i*16:(i+1)*16]
-                           for i in range(16)])[sub_idx[0:4]]),
+            dst_p32.eq(Array([tile_unpack_buf[i*32:(i+1)*32]
+                           for i in range(8)])[sub_idx_d32]),
+            dst_p16.eq(Array([tile_unpack_buf[i*16:(i+1)*16]
+                           for i in range(16)])[sub_idx_d16]),
             If((dst_format == FMT_XRGB8888) | (dst_format == FMT_ARGB8888),
                 dst_argb.eq(Cat(dst_p32[0:24],
                                 Mux(dst_format == FMT_XRGB8888,
@@ -2241,8 +2531,11 @@ class Gfx2DEngine(LiteXModule):
                     NextValue(lb_wr_ptr, lb_wr_ptr + 1),
                     NextValue(lb_rem, lb_rem - 1),
                     NextValue(sub_idx, sub_idx + 1),
+                    NextValue(sub_idx_d32, sub_idx_d32 + 1),
+                    NextValue(sub_idx_d16, sub_idx_d16 + 1),
+                    NextValue(dst_sub_is_last, sub_idx == dst_penult_sub),
                     NextValue(lb_is_last_pix, lb_rem == 2),
-                    If(sub_idx == dst_last_sub,
+                    If(dst_sub_is_last,
                         NextValue(req_blk, t_dst_blk),
                         NextState('T_DST_RREQ')
                     )
@@ -2257,55 +2550,161 @@ class Gfx2DEngine(LiteXModule):
             self.comb += out_r0_sat[c].eq(
                 Mux(r0 < 0, 0, Mux(r0 > 255, 255, r0[0:8])))
 
-        self.comb += alu_stage_next.eq(
-            Mux(fsm.ongoing("T_COMP_START"), 0,
-            Mux(alu_sub == 5, Mux(alu_stage >= last_stage, 0, alu_stage + 1), alu_stage))
-        )
+        self.comb += [
+            alu.stage_next.eq(
+                Mux(fsm.ongoing("T_COMP_START"), 0,
+                Mux(alu_sub == 5, Mux(alu_stage >= last_stage, 0, alu_stage + 1), alu_stage))
+            ),
+            alu.next_in_ce.eq(
+                fsm.ongoing("T_COMP_START") |
+                ((alu_sub == 5) & (alu_stage >= last_stage))
+            ),
+        ]
         self.sync += [
             If(fsm.ongoing("T_COMP_START"),
                 alu_sub.eq(0),
                 alu_stage.eq(0),
                 pipe_ce.eq(1),
-                pipe_ce_3d.eq(1),
+                *[s.eq(1) for s in alu_in_ce],
+                bil_pipe_ce_top.eq(1),
+                *[s.eq(1) for s in bil_pipe_ce_ch],
             ).Elif(alu_sub == 5,
                 alu_sub.eq(0),
                 alu_stage.eq(Mux(alu_stage >= last_stage, 0, alu_stage + 1)),
                 pipe_ce.eq(alu_stage >= last_stage),
-                pipe_ce_3d.eq(alu_stage >= last_stage),
+                *[s.eq(alu_stage >= last_stage) for s in alu_in_ce],
+                bil_pipe_ce_top.eq(alu_stage >= last_stage),
+                *[s.eq(alu_stage >= last_stage) for s in bil_pipe_ce_ch],
             ).Else(
                 alu_sub.eq(alu_sub + 1),
                 pipe_ce.eq(0),
-                pipe_ce_3d.eq(0),
+                *[s.eq(0) for s in alu_in_ce],
+                bil_pipe_ce_top.eq(0),
+                *[s.eq(0) for s in bil_pipe_ce_ch],
             )
         ]
 
-        # Stage 2a: 3D sideband shift register matching BilinearFilter + P0 + folded ShaderALU
+        # Dedicated 3-stage II=1 Frag3DMod datapath (shares BilinearFilter only).
+        # Store 72-bit (x, y, z, rgba) 6-cycle sideband in a block-RAM FIFO.
         f3d_vld_pipe = Signal(Frag3DPort.LATENCY)
-        self.sync += If(pipe_ce,
+        self.sync += If(f3d_ce,
             f3d_vld_pipe.eq(Cat(frag3d.active & frag3d.valid & frag3d.ready,
-                                 f3d_vld_pipe[0:Frag3DPort.LATENCY - 1]))
+                                f3d_vld_pipe[0:Frag3DPort.LATENCY - 1]))
         )
-        f3d_sb_in = Cat(frag3d.x, frag3d.y, frag3d.z_new,
-                        frag3d.bounds_discard)
-        f3d_sb_out = delayed(f3d_sb_in, Frag3DPort.LATENCY)
-        # Register z_pass separately at stage 0 so z_lb -> eval_z_func can
-        # place its first FF near the BSRAM without routing to the ALU tile.
-        f3d_z_pass_q = Signal(reset_less=True)
-        self.sync += f3d_z_pass_q.eq(frag3d.z_pass)
-        f3d_z_pass_out = delayed(f3d_z_pass_q, Frag3DPort.LATENCY - 1)
+        f3d_sb6_mem = Memory(72, 16, name="f3d_sb6_mem")
+        f3d_sb6_w = f3d_sb6_mem.get_port(write_capable=True, clock_domain="ddr")
+        f3d_sb6_r = f3d_sb6_mem.get_port(has_re=True, clock_domain="ddr")
+        self.specials += [f3d_sb6_mem, f3d_sb6_w, f3d_sb6_r]
+        f3d_sb6_wp = Signal(4)
+        f3d_sb6_rp = Signal(4)
         self.comb += [
-            frag3d.ready.eq(~self.busy & ~frag3d.stall_in & pipe_ce_3d),
+            f3d_sb6_w.adr.eq(f3d_sb6_wp),
+            f3d_sb6_w.we.eq(f3d_ce),
+            f3d_sb6_w.dat_w.eq(Cat(frag3d.x[0:12], frag3d.y[0:12],
+                                   frag3d.z_new, frag3d.rgba)),
+            f3d_sb6_rp.eq(f3d_sb6_wp - (BilinearFilter.LATENCY - 1)),
+            f3d_sb6_r.adr.eq(f3d_sb6_rp),
+            f3d_sb6_r.re.eq(f3d_ce),
+        ]
+        self.sync += If(f3d_ce, f3d_sb6_wp.eq(f3d_sb6_wp + 1))
+        f3d_flags_out = delayed_3d(
+            Cat(frag3d.z_pass, frag3d.tex_en, frag3d.bounds_discard),
+            BilinearFilter.LATENCY,
+        )
+        sb6_x = f3d_sb6_r.dat_r[0:12]
+        sb6_y = f3d_sb6_r.dat_r[12:24]
+        sb6_z = f3d_sb6_r.dat_r[24:40]
+        sb6_rgba = f3d_sb6_r.dat_r[40:72]
+        sb6_zp = f3d_flags_out[0]
+        sb6_tex_en = f3d_flags_out[1]
+        sb6_bd = f3d_flags_out[2]
+
+        # M0 -> M1 -> M2 (3-stage II=1 texture * vertex modulation + address calc)
+        f3d_m0_tex = Signal(32, reset_less=True)
+        f3d_m0_vert = Signal(32, reset_less=True)
+        f3d_m0_x = Signal(12, reset_less=True)
+        f3d_m0_y = Signal(12, reset_less=True)
+        f3d_m0_z = Signal(16, reset_less=True)
+        f3d_m0_zp = Signal(reset_less=True)
+        f3d_m0_bd = Signal(reset_less=True)
+        f3d_m0_ymul = Signal(28, reset_less=True)
+
+        f3d_m1_prod = [Signal(16, reset_less=True) for _ in range(4)]
+        f3d_m1_x = Signal(12, reset_less=True)
+        f3d_m1_y = Signal(12, reset_less=True)
+        f3d_m1_z = Signal(16, reset_less=True)
+        f3d_m1_zp = Signal(reset_less=True)
+        f3d_m1_bd = Signal(reset_less=True)
+        f3d_m1_row_addr = Signal(32, reset_less=True)
+        f3d_m1_x_off = Signal(16, reset_less=True)
+
+        f3d_m2_rgba = Signal(32, reset_less=True)
+        f3d_m2_x = Signal(12, reset_less=True)
+        f3d_m2_y = Signal(12, reset_less=True)
+        f3d_m2_z = Signal(16, reset_less=True)
+        f3d_m2_zp = Signal(reset_less=True)
+        f3d_m2_bd = Signal(reset_less=True)
+        f3d_m2_addr = Signal(32, reset_less=True)
+
+        # Local CE-free target copies keep external FSM-CE control off DSP input registers.
+        f3d_fb_addr_r = Signal(32, reset_less=True)
+        f3d_fb_stride_r = Signal(16, reset_less=True)
+        f3d_fb_fmt_r = Signal(2, reset_less=True)
+        self.sync += [
+            f3d_fb_addr_r.eq(frag3d.fb_addr),
+            f3d_fb_stride_r.eq(frag3d.fb_stride_bytes),
+            f3d_fb_fmt_r.eq(frag3d.fb_fmt),
+        ]
+
+        self.sync += If(f3d_ce_b,
+            f3d_m0_tex.eq(Mux(sb6_tex_en, bilinear.out, 0xFFFFFFFF)),
+            f3d_m0_vert.eq(sb6_rgba),
+            f3d_m0_x.eq(sb6_x),
+            f3d_m0_y.eq(sb6_y),
+            f3d_m0_z.eq(sb6_z),
+            f3d_m0_zp.eq(sb6_zp),
+            f3d_m0_bd.eq(sb6_bd),
+            f3d_m0_ymul.eq(sb6_y * f3d_fb_stride_r),
+
+            *[f3d_m1_prod[c].eq(
+                f3d_m0_tex[8 * c:8 * (c + 1)] * f3d_m0_vert[8 * c:8 * (c + 1)] + 128
+            ) for c in range(4)],
+            f3d_m1_x.eq(f3d_m0_x),
+            f3d_m1_y.eq(f3d_m0_y),
+            f3d_m1_z.eq(f3d_m0_z),
+            f3d_m1_zp.eq(f3d_m0_zp),
+            f3d_m1_bd.eq(f3d_m0_bd),
+            f3d_m1_row_addr.eq(f3d_fb_addr_r + f3d_m0_ymul),
+            f3d_m1_x_off.eq(Mux(f3d_fb_fmt_r == 1, f3d_m0_x << 2, f3d_m0_x << 1)),
+
+            *[f3d_m2_rgba[8 * c:8 * (c + 1)].eq(
+                (f3d_m1_prod[c] + (f3d_m1_prod[c] >> 8)) >> 8
+            ) for c in range(4)],
+            f3d_m2_x.eq(f3d_m1_x),
+            f3d_m2_y.eq(f3d_m1_y),
+            f3d_m2_z.eq(f3d_m1_z),
+            f3d_m2_zp.eq(f3d_m1_zp),
+            f3d_m2_bd.eq(f3d_m1_bd),
+            f3d_m2_addr.eq(f3d_m1_row_addr + f3d_m1_x_off),
+        )
+
+        self.comb += [
+            frag3d.ready.eq(~busy_f3d_ext & ~frag3d.stall_in),
+            *[frag3d.ready_g[k].eq(~busy_f3d_g[k] & ~frag3d.stall_in_g[k]) for k in range(7)],
             frag3d.pipe_busy.eq((comp_pipe_vld != 0) | (f3d_vld_pipe != 0)),
-            frag3d.out_valid.eq(f3d_vld_pipe[Frag3DPort.LATENCY - 1] & pipe_ce),
-            frag3d.out_rgba.eq(Cat(*out_r0_sat)),
-            Cat(frag3d.out_x, frag3d.out_y, frag3d.out_z,
-                frag3d.out_bounds_discard).eq(f3d_sb_out),
-            frag3d.out_z_pass.eq(f3d_z_pass_out),
-            frag3d.out_shader_discard.eq(alu.discard_out),
-            frag3d.out_frag_kill.eq((~frag3d.out_z_pass) | frag3d.out_shader_discard |
-                                    frag3d.out_bounds_discard),
+            frag3d.out_valid.eq(f3d_vld_pipe[Frag3DPort.LATENCY - 1] & f3d_ce),
+            frag3d.out_rgba.eq(f3d_m2_rgba),
+            frag3d.out_x.eq(f3d_m2_x),
+            frag3d.out_y.eq(f3d_m2_y),
+            frag3d.out_z.eq(f3d_m2_z),
+            frag3d.out_z_pass.eq(f3d_m2_zp),
+            frag3d.out_bounds_discard.eq(f3d_m2_bd),
+            frag3d.out_shader_discard.eq(0),
+            frag3d.out_frag_kill.eq((~frag3d.out_z_pass) | frag3d.out_bounds_discard),
             frag3d.out_we_color.eq(frag3d.out_valid & ~frag3d.out_frag_kill),
             frag3d.out_we_z.eq(frag3d.out_valid & ~frag3d.out_frag_kill),
+            frag3d.out_px_blk.eq(f3d_m2_addr[5:31]),
+            frag3d.out_px_lane.eq(f3d_m2_addr[1:5]),
         ]
         fsm.act('T_COMP_START',
                 self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
@@ -2368,7 +2767,7 @@ class Gfx2DEngine(LiteXModule):
             wb_x.eq(tile_x + wb_idx),
             wb_thresh.eq(
                 Array([Constant(v, 4) for v in bayer_matrix])[
-                    Cat(wb_x[0:2], row[0:2])]),
+                    Cat(wb_x[0:2], row_alu[0:2])]),
             If(fsm.ongoing('T_WB_SETUP'),
                 self.out_lb_r.adr.eq(0)
             ).Elif(fsm.ongoing('T_WB_PACK'),
@@ -2384,10 +2783,9 @@ class Gfx2DEngine(LiteXModule):
                 NextValue(wb_idx_p1, 1),
                 NextValue(wb_rem, tile_w),
                 NextValue(tile_wb_done, 0),
-                NextValue(out_mask, 0),
                 NextValue(byte_slot, t_dst_off),
                 NextValue(cur_wb_blk, t_dst_base_blk),
-                NextValue(nxt_cur_wb_blk, t_dst_base_blk + 1),
+                NextValue(nxt_cur_wb_blk, t_dst_base_blk_p1),
                 NextValue(req_blk, t_dst_base_blk),
                 NextValue(wb_is_last_pix, tile_w == 1),
                 NextState('T_WB_READ'))
@@ -2466,27 +2864,61 @@ class Gfx2DEngine(LiteXModule):
                 self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
                 NextState('T_WB_PACK'))
 
-        wb_cases = {}
-        for s in range(0, 32, 2):
-            if s % 4 == 0:
-                wb_cases[s] = [
-                    If(dst_bpp_shift == 2,
-                        NextValue(out_data[s*8:(s+4)*8], packed_pix[0:32]),
-                        If(~out_disc_q, NextValue(out_mask[s:s+4], 0xF))
-                    ).Else(
-                        NextValue(out_data[s*8:(s+2)*8], packed_pix[0:16]),
-                        If(~out_disc_q, NextValue(out_mask[s:s+2], 0x3))
-                    )
-                ]
+        # Explicit 16-halfword update of out_data/out_mask outside ExplicitOneHotFSM
+        # so zero slice NextValues exist inside fsm.act().
+        ld_out_fill = Signal()
+        ld_out_copy = Signal()
+        ld_out_blit = Signal()
+        clr_out_mask = Signal()
+        pack_out_en = Signal()
+        out_mask_zero = Signal(reset_less=True)
+        self.sync += out_mask_zero.eq(out_mask == 0)
+        self.comb += [
+            ld_out_fill.eq(fsm.ongoing('PREP')),
+            ld_out_copy.eq(fsm.ongoing('C_WPREP')),
+            ld_out_blit.eq(fsm.ongoing('B_PREP')),
+            clr_out_mask.eq(
+                fsm.ongoing('T_WB_SETUP') |
+                (fsm.ongoing('T_WB_SEND') &
+                 (out_mask_zero | (self.ui.cmd_ready & self.ui.wr_data_rdy)))
+            ),
+            pack_out_en.eq(fsm.ongoing('T_WB_PACK')),
+        ]
+        for h in range(16):
+            hw_sl = slice(16 * h, 16 * (h + 1))
+            mk_sl = slice(2 * h, 2 * (h + 1))
+            hit_lo16 = byte_slot == (2 * h)
+            if h & 1:
+                hit_hi32 = (dst_bpp_shift == 2) & (byte_slot == 2 * (h - 1))
+                pack_hit = hit_lo16 | hit_hi32
+                pack_word = Mux(hit_hi32, packed_pix[16:32], packed_pix[0:16])
             else:
-                wb_cases[s] = [
-                    NextValue(out_data[s*8:(s+2)*8], packed_pix[0:16]),
-                    If(~out_disc_q, NextValue(out_mask[s:s+2], 0x3))
-                ]
+                pack_hit = hit_lo16
+                pack_word = packed_pix[0:16]
+            self.sync += [
+                If(ld_out_fill,
+                    out_data[hw_sl].eq(fill_pattern[hw_sl]),
+                    out_mask[mk_sl].eq(beat_mask[mk_sl]),
+                ).Elif(ld_out_copy,
+                    out_data[hw_sl].eq(beat_buf[hw_sl]),
+                    out_mask[mk_sl].eq(beat_mask[mk_sl]),
+                ).Elif(ld_out_blit,
+                    out_data[hw_sl].eq(blit_exp_reg[hw_sl]),
+                    out_mask[mk_sl].eq(beat_mask[mk_sl]),
+                ).Else(
+                    If(pack_out_en & pack_hit,
+                        out_data[hw_sl].eq(pack_word),
+                    ),
+                    If(clr_out_mask,
+                        out_mask[mk_sl].eq(0),
+                    ).Elif(pack_out_en & pack_hit & ~out_disc_q,
+                        out_mask[mk_sl].eq(0x3),
+                    ),
+                ),
+            ]
 
         fsm.act('T_WB_PACK',
                 self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
-                Case(byte_slot, wb_cases),
                 NextValue(byte_slot, byte_slot + pix_bytes),
                 NextValue(wb_idx, wb_idx + 1),
                 NextValue(wb_idx_p1, wb_idx_p1 + 1),
@@ -2505,14 +2937,9 @@ class Gfx2DEngine(LiteXModule):
                 NextValue(nxt_cur_wb_blk, cur_wb_blk + 1),
                 NextState('T_WB_SEND'))
 
-        # out_mask last changes in T_WB_PACK; T_WB_PREP lets this settle so
-        # the arbiter request does not pass through the 32-bit compare.
-        out_mask_zero = Signal(reset_less=True)
-        self.sync += out_mask_zero.eq(out_mask == 0)
         fsm.act('T_WB_SEND',
                 If(out_mask_zero,
                     NextValue(cur_wb_blk, nxt_cur_wb_blk),
-                    NextValue(out_mask, 0),
                     NextValue(byte_slot, 0),
                     If(tile_wb_done,
                         NextState('T_TILE_NEXT')
@@ -2527,7 +2954,6 @@ class Gfx2DEngine(LiteXModule):
                         NextValue(err, ERR_TIMEOUT), NextState('FINISH')
                     ).Elif(self.ui.cmd_ready & self.ui.wr_data_rdy,
                         NextValue(cur_wb_blk, nxt_cur_wb_blk),
-                        NextValue(out_mask, 0),
                         NextValue(byte_slot, 0),
                         If(tile_wb_done,
                             NextState('T_TILE_NEXT')
@@ -2552,6 +2978,10 @@ class Gfx2DEngine(LiteXModule):
         fsm.act('FINISH',
                 self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
                 NextValue(self.busy, 0),
+                NextValue(busy_f3d_local, 0),
+                NextValue(busy_f3d_local_b, 0),
+                NextValue(busy_f3d_ext, 0),
+                *[NextValue(b, 0) for b in busy_f3d_g],
                 NextValue(self.done_err, err), NextValue(self.ack, ~self.ack),
                 NextState('IDLE'))
 
@@ -2600,7 +3030,7 @@ class Gfx2D(LiteXModule):
             lut_rs.append(lut_r)
 
         self.engine = engine = ClockDomainsRenamer('ddr')(
-            Gfx2DEngine(pal_r, lut_rs, ddr_size=ddr_size)
+            Gfx2DEngine(pal_r, lut_rs, ddr_size=ddr_size, ext_rd_valid=True)
         )
         for i, name in enumerate(DESC_NAMES):
             self.comb += engine.desc[i].eq(desc[name])
@@ -2609,19 +3039,40 @@ class Gfx2D(LiteXModule):
         rd_data_q = Signal(256, reset_less=True)
         rd_valid_q = Signal()
         rd_valid_q.attr.add(("syn_maxfan", 32))
+        rd_valid_copy = Signal(reset=0, name="g2d_rd_vld_copy")
+        rd_valid_blit = Signal(reset=0, name="g2d_rd_vld_blit")
+        rd_valid_src_upk = Signal(reset=0, name="g2d_rd_vld_supk")
+        rd_valid_pal_upk = Signal(reset=0, name="g2d_rd_vld_pupk")
+        rd_valid_dst_upk = Signal(reset=0, name="g2d_rd_vld_dupk")
+        for _s in (rd_valid_copy, rd_valid_blit, rd_valid_src_upk,
+                   rd_valid_pal_upk, rd_valid_dst_upk):
+            _s.attr.add(("syn_preserve", 1))
+            _s.attr.add(("syn_maxfan", 16))
+        rd_valid_g3d_fsm = Signal(reset=0, name="g3d_rd_vld_fsm")
+        rd_valid_g3d_g = [Signal(reset=0, name=f"g3d_rd_vld_g{k}") for k in range(8)]
+        for _s in (rd_valid_g3d_fsm, *rd_valid_g3d_g):
+            _s.attr.add(("syn_preserve", 1))
         self.sync.ddr += [
             rd_data_q.eq(self.ui.rd_data),
             rd_valid_q.eq(self.ui.rd_data_valid),
+            rd_valid_copy.eq(self.ui.rd_data_valid),
+            rd_valid_blit.eq(self.ui.rd_data_valid),
+            rd_valid_src_upk.eq(self.ui.rd_data_valid),
+            rd_valid_pal_upk.eq(self.ui.rd_data_valid),
+            rd_valid_dst_upk.eq(self.ui.rd_data_valid),
+            rd_valid_g3d_fsm.eq(self.ui.rd_data_valid),
+            *[r.eq(self.ui.rd_data_valid) for r in rd_valid_g3d_g],
         ]
-        self.submodules.g3d_pipe = g3d_pipe = ClockDomainsRenamer("ddr")(
-            Gfx3DPipeline(engine.frag3d, clock_domain="ddr")
+        self.submodules.g3d_engine = g3d_engine = ClockDomainsRenamer("ddr")(
+            Gfx3DEngine(engine.frag3d, ddr_size=ddr_size, z_max_width=1024)
         )
+        self.g3d_pipe = g3d_engine.pipe
         self.g3d_busy = Signal()
         self.g3d_done = Signal()
         self.g3d_err_param = Signal()
         self.g3d_pixels_out = Signal(32)
+        self.g3d_cycles = Signal(32)
 
-        g3d_tri = [Signal(32, reset_less=True) for _ in range(24)]
         g3d_fb_addr = Signal(32, reset_less=True)
         g3d_fb_stride = Signal(16, reset_less=True)
         g3d_tex_cfg = Signal(32, reset_less=True)
@@ -2629,39 +3080,128 @@ class Gfx2D(LiteXModule):
         g3d_z_cfg = Signal(32, reset_less=True)
         g3d_zbuf_addr = Signal(32, reset_less=True)
         g3d_tmem_addr = Signal(16, reset_less=True)
+        g3d_cmd_addr = Signal(32, reset_less=True)
+        g3d_cmd_bytes = Signal(32, reset_less=True)
 
-        g3d_active_ddr = Signal()
-        g3d_active_ddr.attr.add(("syn_maxfan", 32))
-        g3d_idle_ui = Signal(reset=1)
-        g3d_ui_cmd = Signal()
-        g3d_ui_cmd_en = Signal()
-        g3d_ui_wr_en = Signal()
-        g3d_req_blk = Signal(26, reset_less=True)
-        g3d_wr_data = Signal(256)
-        g3d_wr_mask = Signal(32)
+        g3d_done_pend = Signal(reset=0)
+        g3d_idle_ui_ctrl = Signal(reset=1, name="g3d_idle_ui_ctrl")
+        g3d_idle_ui_ctrl.attr.add(("syn_preserve", 1))
+        g3d_idle_ui_q = [Signal(reset=1, name=f"g3d_idle_ui_q{k}") for k in range(8)]
+        for _s in g3d_idle_ui_q:
+            _s.attr.add(("syn_preserve", 1))
+        self.sync.ddr += [
+            g3d_idle_ui_ctrl.eq(~(g3d_engine.busy | g3d_done_pend)),
+            *[g3d_idle_ui_q[k].eq(~(g3d_engine.busy | g3d_done_pend)) for k in range(8)],
+        ]
 
+        # 1-entry registered DDR3UI request buffer in the ddr domain isolates
+        # Gfx2DEngine/Gfx3DEngine FSM & writeback cones from DDRMemoryArbiter.
+        int_cmd = Signal(3)
+        int_cmd_en = Signal()
+        int_addr = Signal(29)
+        int_wdata = Signal(256)
+        int_wmask = Signal(32)
+        ui_req_valid_arb = Signal(reset=0, name="gfx2d_ui_req_valid_arb")
+        ui_req_valid_ctrl = Signal(reset=0, name="gfx2d_ui_req_valid_ctrl")
+        ui_req_valid_g2d = Signal(reset=0, name="gfx2d_ui_req_valid_g2d")
+        ui_req_valid_g3d = Signal(reset=0, name="gfx2d_ui_req_valid_g3d")
+        ui_req_valid_g2d.attr.add(("syn_maxfan", 8))
+        ui_req_valid_g3d.attr.add(("syn_maxfan", 8))
+        ui_req_free_ctrl = Signal(reset=1, name="gfx2d_ui_req_free_ctrl")
+        ui_req_free_q = [Signal(reset=1, name=f"gfx2d_ui_req_free_q{k}") for k in range(8)]
+        for _s in (ui_req_valid_arb, ui_req_valid_ctrl, ui_req_valid_g2d,
+                   ui_req_valid_g3d, ui_req_free_ctrl, *ui_req_free_q):
+            _s.attr.add(("syn_preserve", 1))
+        ui_req_cmd_q = Signal(3, reset_less=True)
+        ui_req_is_wr_q = Signal(reset_less=True)
+        ui_req_addr_q = Signal(29, reset_less=True)
+        ui_req_wdata_q = Signal(256, reset_less=True)
+        ui_req_wmask_q = Signal(32, reset_less=True)
+        self.ui_req_valid = ui_req_valid_ctrl
+        self.ui_pending = Signal(reset=0, name="gfx2d_ui_pending_q")
+
+        ui_out_accept = Signal()
+        next_ui_req_valid = Signal()
         self.comb += [
-            engine.ui.cmd_ready.eq(self.ui.cmd_ready),
-            engine.ui.wr_data_rdy.eq(self.ui.wr_data_rdy),
+            ui_out_accept.eq(ui_req_valid_ctrl & self.ui.cmd_ready &
+                             ((ui_req_cmd_q == 1) | self.ui.wr_data_rdy)),
+            next_ui_req_valid.eq(Mux(ui_req_valid_ctrl, ~ui_out_accept, int_cmd_en)),
+            engine.ui.cmd_ready.eq(~ui_req_valid_g2d),
+            engine.ui.wr_data_rdy.eq(~ui_req_valid_g2d),
             engine.ui.rd_data.eq(rd_data_q),
             engine.ui.rd_data_valid.eq(rd_valid_q),
-            self.ui.cmd.eq(Mux(g3d_idle_ui, engine.ui.cmd, g3d_ui_cmd)),
-            self.ui.cmd_en.eq(Mux(g3d_idle_ui, engine.ui.cmd_en, g3d_ui_cmd_en)),
-            self.ui.addr.eq(Mux(g3d_idle_ui, engine.ui.addr,
-                                Cat(Constant(0, 3), g3d_req_blk))),
-            self.ui.burst.eq(Mux(g3d_idle_ui, engine.ui.burst, 0)),
-            self.ui.wr_data.eq(Mux(g3d_idle_ui, engine.ui.wr_data, g3d_wr_data)),
-            self.ui.wr_data_en.eq(Mux(g3d_idle_ui, engine.ui.wr_data_en,
-                                      g3d_ui_wr_en)),
-            self.ui.wr_data_end.eq(Mux(g3d_idle_ui, engine.ui.wr_data_end,
-                                       g3d_ui_wr_en)),
-            self.ui.wr_data_mask.eq(Mux(g3d_idle_ui, engine.ui.wr_data_mask,
-                                        g3d_wr_mask)),
+            engine.rd_vld_copy.eq(rd_valid_copy),
+            engine.rd_vld_blit.eq(rd_valid_blit),
+            engine.rd_vld_src_upk.eq(rd_valid_src_upk),
+            engine.rd_vld_pal_upk.eq(rd_valid_pal_upk),
+            engine.rd_vld_dst_upk.eq(rd_valid_dst_upk),
+            g3d_engine.ui_cmd_ready.eq(~ui_req_valid_g3d),
+            g3d_engine.ui_wr_data_rdy.eq(~ui_req_valid_g3d),
+            g3d_engine.ui_rd_data.eq(rd_data_q),
+            g3d_engine.ui_rd_valid.eq(rd_valid_g3d_fsm),
+            *[g3d_engine.ui_rd_valid_g[k].eq(rd_valid_g3d_g[k]) for k in range(8)],
+            int_cmd.eq(Mux(g3d_idle_ui_ctrl, engine.ui.cmd, g3d_engine.ui_cmd)),
+            int_cmd_en.eq(Mux(g3d_idle_ui_ctrl, engine.ui.cmd_en, g3d_engine.ui_cmd_en)),
+            int_addr.eq(Mux(g3d_idle_ui_ctrl, engine.ui.addr,
+                            Cat(Constant(0, 3), g3d_engine.ui_req_blk))),
+            *[
+                int_wdata[32 * k:32 * (k + 1)].eq(
+                    Mux(g3d_idle_ui_q[k],
+                        engine.ui.wr_data[32 * k:32 * (k + 1)],
+                        g3d_engine.ui_wr_data[32 * k:32 * (k + 1)])
+                )
+                for k in range(8)
+            ],
+            *[
+                int_wmask[4 * k:4 * (k + 1)].eq(
+                    Mux(g3d_idle_ui_q[k],
+                        engine.ui.wr_data_mask[4 * k:4 * (k + 1)],
+                        g3d_engine.ui_wr_mask[4 * k:4 * (k + 1)])
+                )
+                for k in range(8)
+            ],
+            self.ui.cmd.eq(ui_req_cmd_q),
+            self.ui.cmd_en.eq(ui_req_valid_arb),
+            self.ui.addr.eq(ui_req_addr_q),
+            self.ui.burst.eq(0),
+            self.ui.wr_data.eq(ui_req_wdata_q),
+            self.ui.wr_data_mask.eq(ui_req_wmask_q),
+            self.ui.wr_data_en.eq(ui_req_valid_arb & ui_req_is_wr_q),
+            self.ui.wr_data_end.eq(ui_req_valid_arb & ui_req_is_wr_q),
+        ]
+        self.sync.ddr += [
+            ui_req_valid_arb.eq(next_ui_req_valid),
+            ui_req_valid_ctrl.eq(next_ui_req_valid),
+            ui_req_valid_g2d.eq(next_ui_req_valid),
+            ui_req_valid_g3d.eq(next_ui_req_valid),
+            ui_req_free_ctrl.eq(~next_ui_req_valid),
+            *[ui_req_free_q[k].eq(~next_ui_req_valid) for k in range(8)],
+            If(ui_req_free_ctrl,
+                ui_req_cmd_q.eq(int_cmd),
+                ui_req_is_wr_q.eq(int_cmd == 0),
+                ui_req_addr_q.eq(int_addr),
+            ),
+            *[
+                If(ui_req_free_q[k],
+                    ui_req_wdata_q[32 * k:32 * (k + 1)].eq(int_wdata[32 * k:32 * (k + 1)]),
+                    ui_req_wmask_q[4 * k:4 * (k + 1)].eq(int_wmask[4 * k:4 * (k + 1)]),
+                )
+                for k in range(8)
+            ],
+            self.ui_pending.eq(engine.busy | g3d_engine.busy | g3d_done_pend | ui_req_valid_ctrl),
+        ]
+        g2d_ack_seen_ddr = Signal(reset=0)
+        g2d_ack_fenced = Signal(reset=0)
+        self.sync.ddr += [
+            If((engine.ack != g2d_ack_seen_ddr) & ~ui_req_valid_ctrl,
+                g2d_ack_seen_ddr.eq(engine.ack),
+                g2d_ack_fenced.eq(~g2d_ack_fenced),
+            ),
         ]
         self.req = Signal()
         self.comb += engine.req.eq(self.req)
         ack_sync = [Signal() for _ in range(2)]
-        self.sync += [ack_sync[0].eq(engine.ack), ack_sync[1].eq(ack_sync[0])]
+        self.sync += [ack_sync[0].eq(g2d_ack_fenced), ack_sync[1].eq(ack_sync[0])]
         ack_seen = Signal()
         complete = ack_sync[1] != ack_seen
 
@@ -2685,9 +3225,9 @@ class Gfx2D(LiteXModule):
         reg3d = amap.GFX3D_REGS
         rdata_2d = Signal(32)
         rdata_3d = Signal(32)
-        words3d = [Constant(0, 32) for _ in range(35)]
+        words3d = [Constant(0, 32) for _ in range(38)]
         words3d[25] = (self.g3d_busy | (self.g3d_done << 1) |
-                       (self.g3d_err_param << 2))
+                       (self.g3d_err_param << 2) | (2 << 8))
         words3d[26] = g3d_fb_addr
         words3d[27] = g3d_fb_stride
         words3d[28] = g3d_tex_cfg
@@ -2696,9 +3236,12 @@ class Gfx2D(LiteXModule):
         words3d[31] = g3d_zbuf_addr
         words3d[32] = g3d_tmem_addr
         words3d[34] = self.g3d_pixels_out
+        words3d[35] = g3d_cmd_addr
+        words3d[36] = g3d_cmd_bytes
+        words3d[37] = self.g3d_cycles
 
         rdata3d_cases = {i: rdata_3d.eq(words3d[i])
-                         for i in range(25, 35) if i != 33}
+                         for i in range(25, 38) if i != 33}
         rdata3d_cases["default"] = rdata_3d.eq(0)
 
         rdata_cases_2d = {i: rdata_2d.eq(words[i])
@@ -2725,9 +3268,9 @@ class Gfx2D(LiteXModule):
                             (widx != 18) & (widx != 19)),
             write_ok.eq(is_write_reg & ((widx != 3) | self.wdata[0])),
             read_ok_3d.eq((self.off[0:2] == 0) & (self.off[8:12] == 1) &
-                          (widx <= 34) & (widx != 24) & (widx != 33)),
+                          (widx >= 25) & (widx <= 37) & (widx != 33)),
             write_ok_3d.eq((self.off[0:2] == 0) & (self.off[8:12] == 1) &
-                           (widx <= 33) & (widx != 25) & (widx != 34) &
+                           (widx >= 24) & (widx <= 36) & (widx != 25) & (widx != 34) &
                            ((widx != 24) | self.wdata[0])),
             self.ok.eq(self.selected & Mux(
                 self.off[8],
@@ -2800,20 +3343,14 @@ class Gfx2D(LiteXModule):
             reg[name]: [If(~self.busy & ~self.g3d_busy, sig.eq(wdata_d))]
             for name, sig in desc.items()
         }
-        g3d_tri_cases = {
-            reg3d[f"TRI{i}"]: [If(~self.g3d_busy, g3d_tri[i].eq(wdata_d))]
-            for i in range(24)
-        }
 
         g3d_req = Signal()
         g3d_ack = Signal()
         g3d_ack_sync = [Signal() for _ in range(2)]
         g3d_ack_seen = Signal()
         g3d_err_ddr = Signal(reset_less=True)
-        g3d_pix_lo = Signal(16, reset_less=True)
-        g3d_pix_hi = Signal(16, reset_less=True)
-        g3d_pix_carry = Signal(reset_less=True)
-        g3d_pix_ddr = Cat(g3d_pix_lo, g3d_pix_hi)
+        g3d_pix_ddr_r = Signal(32, reset_less=True)
+        g3d_cyc_ddr_r = Signal(32, reset_less=True)
         g3d_complete = g3d_ack_sync[1] != g3d_ack_seen
         self.sync += [
             g3d_ack_sync[0].eq(g3d_ack),
@@ -2823,7 +3360,8 @@ class Gfx2D(LiteXModule):
                 self.g3d_busy.eq(0),
                 self.g3d_done.eq(1),
                 self.g3d_err_param.eq(g3d_err_ddr),
-                self.g3d_pixels_out.eq(g3d_pix_ddr),
+                self.g3d_pixels_out.eq(g3d_pix_ddr_r),
+                self.g3d_cycles.eq(g3d_cyc_ddr_r),
             ),
         ]
 
@@ -2866,21 +3404,45 @@ class Gfx2D(LiteXModule):
                    tmem_base_q.eq(g3d_tex_cfg[15:25]),
                    tmem_req.eq(~tmem_req),
                    g3d_tmem_addr.eq(g3d_tmem_addr + 1))],
-            **g3d_tri_cases,
+            reg3d['CMD_ADDR']: [If(~self.g3d_busy, g3d_cmd_addr.eq(wdata_d))],
+            reg3d['CMD_BYTES']: [If(~self.g3d_busy, g3d_cmd_bytes.eq(wdata_d))],
         }))
 
-        # --- GFX3D DDR-domain CDC + TMEM write + Pixel FIFO -> DDR3UI ---
+        # --- GFX3D v2 DDR-domain CDC + TMEM write + Gfx3DEngine ---
+        g3d_req_sync = [Signal() for _ in range(2)]
+        g3d_req_seen = Signal()
         tmem_sync = [Signal() for _ in range(2)]
         tmem_seen = Signal()
         tmem_wr_pulse = Signal()
         tmem_u = Signal(12)
         tmem_v = Signal(12)
         self.sync.ddr += [
+            g3d_req_sync[0].eq(g3d_req),
+            g3d_req_sync[1].eq(g3d_req_sync[0]),
+            If(g3d_req_sync[1] != g3d_req_seen, g3d_req_seen.eq(g3d_req_sync[1])),
+            If(g3d_engine.done,
+                g3d_done_pend.eq(1),
+                g3d_err_ddr.eq(g3d_engine.err_param),
+                g3d_pix_ddr_r.eq(g3d_engine.pixels_out),
+                g3d_cyc_ddr_r.eq(g3d_engine.cycles),
+            ).Elif(g3d_done_pend & ~ui_req_valid_ctrl,
+                g3d_done_pend.eq(0),
+                g3d_ack.eq(~g3d_ack),
+            ),
             tmem_sync[0].eq(tmem_req),
             tmem_sync[1].eq(tmem_sync[0]),
             If(tmem_sync[1] != tmem_seen, tmem_seen.eq(tmem_sync[1])),
         ]
         self.comb += [
+            g3d_engine.start.eq(g3d_req_sync[1] != g3d_req_seen),
+            g3d_engine.csr_cmd_addr.eq(g3d_cmd_addr),
+            g3d_engine.csr_cmd_bytes.eq(g3d_cmd_bytes),
+            g3d_engine.csr_fb_addr.eq(g3d_fb_addr),
+            g3d_engine.csr_fb_stride.eq(g3d_fb_stride),
+            g3d_engine.csr_tex_cfg.eq(g3d_tex_cfg),
+            g3d_engine.csr_bg_color.eq(g3d_bg_color),
+            g3d_engine.csr_z_cfg.eq(g3d_z_cfg),
+            g3d_engine.csr_zbuf_addr.eq(g3d_zbuf_addr),
             tmem_wr_pulse.eq(tmem_sync[1] != tmem_seen),
             Case(tmem_log2w_q, {
                 0: [tmem_u.eq(0), tmem_v.eq(tmem_adr_q)],
@@ -2888,413 +3450,10 @@ class Gfx2D(LiteXModule):
                    for k in range(1, 9)},
                 "default": [tmem_u.eq(tmem_adr_q[0:8]), tmem_v.eq(tmem_adr_q >> 8)],
             }),
-            g3d_pipe.tmem.wr_en.eq(tmem_wr_pulse),
-            g3d_pipe.tmem.wr_u.eq(tmem_u),
-            g3d_pipe.tmem.wr_v.eq(tmem_v),
-            g3d_pipe.tmem.wr_log2_w.eq(tmem_log2w_q),
-            g3d_pipe.tmem.wr_base.eq(tmem_base_q),
-            g3d_pipe.tmem.wr_dat.eq(tmem_dat_q),
+            g3d_engine.apb_tmem_wr_en.eq(tmem_wr_pulse),
+            g3d_engine.apb_tmem_wr_u.eq(tmem_u),
+            g3d_engine.apb_tmem_wr_v.eq(tmem_v),
+            g3d_engine.apb_tmem_wr_log2_w.eq(tmem_log2w_q),
+            g3d_engine.apb_tmem_wr_base.eq(tmem_base_q),
+            g3d_engine.apb_tmem_wr_dat.eq(tmem_dat_q),
         ]
-
-        # Static 3D pipeline configuration
-        self.comb += [
-            *[g3d_pipe.tri.words[i].eq(g3d_tri[i]) for i in range(24)],
-            g3d_pipe.sampler.tex_en.eq(g3d_tex_cfg[0]),
-            g3d_pipe.sampler.bilinear_en.eq(g3d_tex_cfg[1]),
-            g3d_pipe.sampler.wrap_u.eq(g3d_tex_cfg[2:4]),
-            g3d_pipe.sampler.wrap_v.eq(g3d_tex_cfg[4:6]),
-            g3d_pipe.sampler.border_kill_en.eq(g3d_tex_cfg[6]),
-            g3d_pipe.sampler.log2_tex_w.eq(g3d_tex_cfg[7:11]),
-            g3d_pipe.sampler.log2_tex_h.eq(g3d_tex_cfg[11:15]),
-            g3d_pipe.sampler.tmem_base.eq(g3d_tex_cfg[15:25]),
-            g3d_pipe.sampler.bg_color.eq(g3d_bg_color),
-            g3d_pipe.zbuf.z_test_en.eq(g3d_z_cfg[0]),
-            g3d_pipe.zbuf.z_write_en.eq(g3d_z_cfg[1]),
-            g3d_pipe.zbuf.z_func.eq(g3d_z_cfg[2:5]),
-            g3d_pipe.zbuf.color_write_en.eq(g3d_z_cfg[5]),
-            engine.frag3d.active.eq(g3d_active_ddr),
-            engine.frag3d.tex_en.eq(g3d_tex_cfg[0]),
-            # 3D destination line-buffer prefetch is not yet implemented;
-            # TEX_CFG[25] (uses_dst) is rejected at START with ERR_PARAM.
-            engine.frag3d.uses_dst.eq(0),
-        ]
-
-        # 64-entry 56-bit pixel output FIFO (decouples Frag3DPort from DDR3UI)
-        px_fifo = Memory(56, 64, name="g3d_px_fifo")
-        px_wr = px_fifo.get_port(write_capable=True, clock_domain="ddr")
-        px_rd = px_fifo.get_port(clock_domain="ddr")
-        self.specials += [px_fifo, px_wr, px_rd]
-
-        px_wr_ptr = Signal(6)
-        px_rd_ptr = Signal(6)
-        px_level = Signal(7)
-        px_push = Signal()
-        px_pop = Signal()
-        px_stall_r = Signal()
-
-        self.comb += [
-            px_push.eq(g3d_active_ddr & g3d_pipe.zbuf.we_color),
-            px_wr.we.eq(px_push),
-            px_wr.adr.eq(px_wr_ptr),
-            px_wr.dat_w.eq(Cat(engine.frag3d.out_x[0:12],
-                               engine.frag3d.out_y[0:12],
-                               engine.frag3d.out_rgba)),
-            px_rd.adr.eq(px_rd_ptr),
-            engine.frag3d.stall_in.eq(px_stall_r),
-        ]
-        self.sync.ddr += [
-            px_stall_r.eq(px_level >= 32),
-            If(px_push, px_wr_ptr.eq(px_wr_ptr + 1)),
-            If(px_pop, px_rd_ptr.eq(px_rd_ptr + 1)),
-            If(px_push & ~px_pop, px_level.eq(px_level + 1)),
-            If(~px_push & px_pop, px_level.eq(px_level - 1)),
-        ]
-
-        # DDR3UI single-beat pixel write & row-aware Z-buffer load/store FSM
-        px_x = Signal(12, reset_less=True)
-        px_y = Signal(12, reset_less=True)
-        px_rgba = Signal(32, reset_less=True)
-        px_y_mul = Signal(28, reset_less=True)
-        px_word_off = Signal(28, reset_less=True)
-        px_byte_addr = Signal(32)
-        px_lane = Signal(3)
-
-        g3d_wr_mask_r = Signal(32, reset_less=True)
-        g3d_wr_beat = Signal(256, reset_less=True)
-        z_wr_sel = Signal(reset=0)
-        wb_valid = Signal(reset=0)
-        wb_blk = Signal(26, reset_less=True)
-        wb_words = [Signal(32, reset_less=True) for _ in range(8)]
-        wb_word_en = [Signal(reset_less=True) for _ in range(8)]
-        px_blk_r = Signal(26, reset_less=True)
-        px_lane_r = Signal(3, reset_less=True)
-        px_lane_r.attr.add(("syn_maxfan", 16))
-        wb_miss_r = Signal(reset_less=True)
-        z_en = Signal()
-        z_row_valid = Signal()
-        z_row_dirty = Signal()
-        z_clear_valid = Signal()
-        z_set_valid = Signal()
-        z_clear_dirty = Signal()
-        z_cur_y = Signal(12, reset_less=True)
-        z_cur_blk_lo = Signal(7, reset_less=True)
-        z_cur_blk_hi = Signal(7, reset_less=True)
-        z_blk_idx = Signal(7, reset_less=True)
-        z_blk_idx.attr.add(("syn_maxfan", 16))
-        z_blk_done_r = Signal(reset_less=True)
-        z_blk_next_r = Signal(7, reset_less=True)
-        z_lane_idx = Signal(4, reset_less=True)
-        z_row_base_blk = Signal(26, reset_less=True)
-        z_flush_only = Signal()
-        z_flush_req = Signal()
-        z_sync_done = Signal()
-        g3d_ds_busy_r = Signal(reset=1)
-        g3d_pipe_busy_r = Signal(reset=1)
-        g3d_wr_drained_r = Signal(reset=1)
-
-        self.sync.ddr += [
-            g3d_ds_busy_r.eq(g3d_pipe.downstream_busy),
-            If(z_clear_valid, z_row_valid.eq(0))
-            .Elif(z_set_valid, z_row_valid.eq(1)),
-            If(z_clear_dirty, z_row_dirty.eq(0))
-            .Elif(g3d_active_ddr & g3d_pipe.zbuf.we_z, z_row_dirty.eq(1)),
-        ]
-        self.comb += [
-            z_en.eq(g3d_z_cfg[0] | g3d_z_cfg[1]),
-            px_byte_addr.eq(g3d_fb_addr + Cat(Constant(0, 2), px_word_off)),
-            px_lane.eq(px_byte_addr[2:5]),
-            g3d_wr_data.eq(Mux(z_wr_sel, g3d_wr_beat, Cat(*wb_words))),
-            g3d_wr_mask.eq(Mux(z_wr_sel, g3d_wr_mask_r,
-                               Cat(*[Replicate(~wb_word_en[i], 4) for i in range(8)]))),
-            g3d_pipe.tri.row_sync_ack.eq(Mux(z_en, z_sync_done & ~z_flush_only, 1)),
-        ]
-
-        wr_fsm = ClockDomainsRenamer("ddr")(OneHotFSM(reset_state="IDLE"))
-        self.submodules += wr_fsm
-        wr_fsm.act("IDLE",
-            g3d_ui_cmd.eq(0),
-            g3d_ui_cmd_en.eq(0),
-            g3d_ui_wr_en.eq(0),
-            px_pop.eq(0),
-            If(px_level != 0,
-                NextValue(z_wr_sel, 0),
-                NextState("CALC"),
-            ).Elif(wb_valid & (z_flush_req | (z_en & g3d_pipe.tri.row_sync_req & ~g3d_ds_busy_r) | ~g3d_pipe_busy_r),
-                NextValue(z_wr_sel, 0),
-                NextValue(g3d_req_blk, wb_blk),
-                NextValue(wb_valid, 0),
-                NextState("ISSUE"),
-            ).Elif(z_flush_req,
-                NextValue(z_wr_sel, 1),
-                NextValue(z_flush_only, 1),
-                NextValue(px_y_mul, z_cur_y * g3d_fb_stride),
-                NextValue(z_blk_idx, z_cur_blk_lo),
-                NextState("Z_WR_ADDR1"),
-            ).Elif(z_en & g3d_pipe.tri.row_sync_req & ~g3d_ds_busy_r,
-                NextValue(z_wr_sel, 1),
-                NextValue(z_flush_only, 0),
-                If(z_row_valid & z_row_dirty,
-                    NextValue(px_y_mul, z_cur_y * g3d_fb_stride),
-                    NextValue(z_blk_idx, z_cur_blk_lo),
-                    NextState("Z_WR_ADDR1"),
-                ).Else(
-                    NextState("Z_RD_ADDR0"),
-                ),
-            ),
-        )
-        wr_fsm.act("CALC",
-            g3d_ui_cmd.eq(0),
-            g3d_ui_cmd_en.eq(0),
-            g3d_ui_wr_en.eq(0),
-            px_pop.eq(0),
-            NextValue(px_x, px_rd.dat_r[0:12]),
-            NextValue(px_y, px_rd.dat_r[12:24]),
-            NextValue(px_rgba, px_rd.dat_r[24:56]),
-            NextValue(px_y_mul, px_rd.dat_r[12:24] * g3d_fb_stride),
-            NextValue(g3d_pix_carry, g3d_pix_lo == 0xFFFF),
-            NextState("CALC2"),
-        )
-        wr_fsm.act("CALC2",
-            g3d_ui_cmd.eq(0),
-            g3d_ui_cmd_en.eq(0),
-            g3d_ui_wr_en.eq(0),
-            px_pop.eq(0),
-            NextValue(px_word_off, px_y_mul + px_x),
-            NextState("CALC3"),
-        )
-        wr_fsm.act("CALC3",
-            g3d_ui_cmd.eq(0),
-            g3d_ui_cmd_en.eq(0),
-            g3d_ui_wr_en.eq(0),
-            px_pop.eq(0),
-            NextValue(px_blk_r, px_byte_addr[5:31]),
-            NextValue(px_lane_r, px_lane),
-            NextState("CALC3B"),
-        )
-        wr_fsm.act("CALC3B",
-            g3d_ui_cmd.eq(0),
-            g3d_ui_cmd_en.eq(0),
-            g3d_ui_wr_en.eq(0),
-            px_pop.eq(0),
-            NextValue(wb_miss_r, wb_valid & (px_blk_r != wb_blk)),
-            NextState("CALC4"),
-        )
-        wr_fsm.act("CALC4",
-            g3d_ui_cmd.eq(0),
-            g3d_ui_cmd_en.eq(0),
-            g3d_ui_wr_en.eq(0),
-            If(wb_miss_r,
-                px_pop.eq(0),
-                NextValue(z_wr_sel, 0),
-                NextValue(g3d_req_blk, wb_blk),
-                NextValue(wb_valid, 0),
-                NextState("ISSUE"),
-            ).Else(
-                px_pop.eq(1),
-                NextValue(g3d_pix_lo, g3d_pix_lo + 1),
-                If(g3d_pix_carry,
-                    NextValue(g3d_pix_hi, g3d_pix_hi + 1),
-                ),
-                If(~wb_valid,
-                    NextValue(wb_valid, 1),
-                    NextValue(wb_blk, px_blk_r),
-                    *[NextValue(wb_words[i], px_rgba) for i in range(8)],
-                    *[NextValue(wb_word_en[i], px_lane_r == i) for i in range(8)],
-                ).Else(
-                    *[If(px_lane_r == i,
-                         NextValue(wb_words[i], px_rgba),
-                         NextValue(wb_word_en[i], 1))
-                      for i in range(8)],
-                ),
-                NextState("IDLE"),
-            ),
-        )
-        wr_fsm.act("ISSUE",
-            g3d_ui_cmd.eq(0),
-            g3d_ui_cmd_en.eq(1),
-            g3d_ui_wr_en.eq(1),
-            px_pop.eq(0),
-            If(self.ui.cmd_ready & self.ui.wr_data_rdy,
-                NextState("IDLE"),
-            ),
-        )
-        # Z-buffer row writeback states
-        wr_fsm.act("Z_WR_ADDR1",
-            NextValue(z_row_base_blk,
-                      (g3d_zbuf_addr + Cat(Constant(0, 1), px_y_mul))[5:31]),
-            NextState("Z_WR_PACK_PREP"),
-        )
-        wr_fsm.act("Z_WR_PACK_PREP",
-            g3d_pipe.zbuf.ext_rd_en.eq(1),
-            g3d_pipe.zbuf.ext_rd_adr.eq(Cat(Constant(0, 4), z_blk_idx)),
-            NextValue(z_lane_idx, 0),
-            NextState("Z_WR_PACK"),
-        )
-        wr_fsm.act("Z_WR_PACK",
-            g3d_pipe.zbuf.ext_rd_en.eq(1),
-            g3d_pipe.zbuf.ext_rd_adr.eq(Cat((z_lane_idx + 1)[0:4], z_blk_idx)),
-            NextValue(g3d_wr_beat, Cat(g3d_wr_beat[16:256], g3d_pipe.zbuf.ext_rd_dat)),
-            If(z_lane_idx == 15,
-                NextState("Z_WR_CALC"),
-            ).Else(
-                NextValue(z_lane_idx, z_lane_idx + 1),
-            ),
-        )
-        wr_fsm.act("Z_WR_CALC",
-            NextValue(g3d_req_blk, z_row_base_blk + z_blk_idx),
-            NextValue(g3d_wr_mask_r, 0),
-            NextValue(z_blk_done_r, z_blk_idx == z_cur_blk_hi),
-            NextValue(z_blk_next_r, z_blk_idx + 1),
-            NextState("Z_WR_ISSUE"),
-        )
-        wr_fsm.act("Z_WR_ISSUE",
-            g3d_ui_cmd.eq(0),
-            g3d_ui_cmd_en.eq(1),
-            g3d_ui_wr_en.eq(1),
-            If(self.ui.cmd_ready & self.ui.wr_data_rdy,
-                If(z_blk_done_r,
-                    z_clear_dirty.eq(1),
-                    If(z_flush_only,
-                        NextState("Z_DONE"),
-                    ).Else(
-                        NextState("Z_RD_ADDR0"),
-                    ),
-                ).Else(
-                    NextValue(z_blk_idx, z_blk_next_r),
-                    NextState("Z_WR_PACK_PREP"),
-                ),
-            ),
-        )
-        # Z-buffer row prefetch states
-        wr_fsm.act("Z_RD_ADDR0",
-            NextValue(z_cur_y, g3d_pipe.tri.row_y),
-            NextValue(z_cur_blk_lo, g3d_pipe.tri.row_x0[4:11]),
-            NextValue(z_cur_blk_hi, g3d_pipe.tri.row_x1[4:11]),
-            NextValue(z_blk_idx, g3d_pipe.tri.row_x0[4:11]),
-            NextState("Z_RD_ADDR1"),
-        )
-        wr_fsm.act("Z_RD_ADDR1",
-            NextValue(px_y_mul, z_cur_y * g3d_fb_stride),
-            NextState("Z_RD_ADDR2"),
-        )
-        wr_fsm.act("Z_RD_ADDR2",
-            NextValue(z_row_base_blk,
-                      (g3d_zbuf_addr + Cat(Constant(0, 1), px_y_mul))[5:31]),
-            NextState("Z_RD_CALC"),
-        )
-        wr_fsm.act("Z_RD_CALC",
-            NextValue(g3d_req_blk, z_row_base_blk + z_blk_idx),
-            NextValue(z_blk_done_r, z_blk_idx == z_cur_blk_hi),
-            NextValue(z_blk_next_r, z_blk_idx + 1),
-            NextState("Z_RD_ISSUE"),
-        )
-        wr_fsm.act("Z_RD_ISSUE",
-            g3d_ui_cmd.eq(1),
-            g3d_ui_cmd_en.eq(1),
-            g3d_ui_wr_en.eq(0),
-            If(self.ui.cmd_ready,
-                NextState("Z_RD_WAIT"),
-            ),
-        )
-        wr_fsm.act("Z_RD_WAIT",
-            g3d_ui_cmd.eq(0),
-            g3d_ui_cmd_en.eq(0),
-            g3d_ui_wr_en.eq(0),
-            If(rd_valid_q,
-                NextValue(g3d_wr_beat, rd_data_q),
-                NextValue(z_lane_idx, 0),
-                NextState("Z_RD_UNPACK"),
-            ),
-        )
-        wr_fsm.act("Z_RD_UNPACK",
-            g3d_pipe.zbuf.ext_wr_en.eq(1),
-            g3d_pipe.zbuf.ext_wr_adr.eq(Cat(z_lane_idx, z_blk_idx)),
-            g3d_pipe.zbuf.ext_wr_dat.eq(g3d_wr_beat[0:16]),
-            NextValue(g3d_wr_beat, Cat(g3d_wr_beat[16:256], Constant(0, 16))),
-            If(z_lane_idx == 15,
-                If(z_blk_done_r,
-                    z_set_valid.eq(1),
-                    NextState("Z_DONE"),
-                ).Else(
-                    NextValue(z_blk_idx, z_blk_next_r),
-                    NextState("Z_RD_CALC"),
-                ),
-            ).Else(
-                NextValue(z_lane_idx, z_lane_idx + 1),
-            ),
-        )
-        wr_fsm.act("Z_DONE",
-            z_sync_done.eq(1),
-            NextState("IDLE"),
-        )
-
-        # Main GFX3D control FSM in DDR domain
-        g3d_req_sync = [Signal() for _ in range(2)]
-        g3d_req_seen = Signal()
-        self.sync.ddr += [
-            g3d_req_sync[0].eq(g3d_req),
-            g3d_req_sync[1].eq(g3d_req_sync[0]),
-        ]
-
-        g3d_fsm = ClockDomainsRenamer("ddr")(OneHotFSM(reset_state="IDLE"))
-        self.submodules += g3d_fsm
-        self.sync.ddr += [
-            g3d_pipe_busy_r.eq(g3d_pipe.pipe_busy | g3d_fsm.ongoing("START")),
-            g3d_wr_drained_r.eq((px_level == 0) & ~wb_valid & wr_fsm.ongoing("IDLE")),
-        ]
-        g3d_cfg_bad = Signal()
-        self.comb += g3d_cfg_bad.eq(
-            g3d_tex_cfg[25]
-            | (z_en & ((g3d_fb_stride[0:4] != 0) | (g3d_zbuf_addr[0:5] != 0)))
-        )
-        g3d_fsm.act("IDLE",
-            g3d_pipe.tri.start.eq(0),
-            If(g3d_req_sync[1] != g3d_req_seen,
-                NextValue(g3d_req_seen, g3d_req_sync[1]),
-                NextValue(g3d_active_ddr, 1),
-                NextValue(g3d_idle_ui, 0),
-                NextValue(g3d_pix_lo, 0),
-                NextValue(g3d_pix_hi, 0),
-                NextValue(g3d_err_ddr, 0),
-                z_clear_valid.eq(1),
-                z_clear_dirty.eq(1),
-                NextState("START"),
-            ),
-        )
-        g3d_fsm.act("START",
-            If(g3d_cfg_bad,
-                g3d_pipe.tri.start.eq(0),
-                NextValue(g3d_err_ddr, 1),
-                NextValue(g3d_active_ddr, 0),
-                NextValue(g3d_idle_ui, 1),
-                NextValue(g3d_ack, ~g3d_ack),
-                NextState("IDLE"),
-            ).Else(
-                g3d_pipe.tri.start.eq(1),
-                NextState("RUN"),
-            ),
-        )
-        g3d_fsm.act("RUN",
-            g3d_pipe.tri.start.eq(0),
-            If(g3d_pipe.tri.err_param, NextValue(g3d_err_ddr, 1)),
-            If(~g3d_pipe_busy_r & g3d_wr_drained_r,
-                If(z_en & z_row_valid & z_row_dirty,
-                    NextState("FLUSH_Z"),
-                ).Else(
-                    NextValue(g3d_active_ddr, 0),
-                    NextValue(g3d_idle_ui, 1),
-                    NextValue(g3d_ack, ~g3d_ack),
-                    NextState("IDLE"),
-                ),
-            ),
-        )
-        g3d_fsm.act("FLUSH_Z",
-            g3d_pipe.tri.start.eq(0),
-            z_flush_req.eq(1),
-            If(z_sync_done,
-                NextValue(g3d_active_ddr, 0),
-                NextValue(g3d_idle_ui, 1),
-                NextValue(g3d_ack, ~g3d_ack),
-                NextState("IDLE"),
-            ),
-        )

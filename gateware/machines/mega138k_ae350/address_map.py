@@ -148,7 +148,6 @@ GFX2D_REGS = dict(
     LUT_DATA=184,
 )
 GFX3D_REGS = {
-    **{f"TRI{i}": 0x100 + 4 * i for i in range(24)},
     "CTRL": 0x160,
     "STATUS": 0x164,
     "FB_ADDR": 0x168,
@@ -160,6 +159,9 @@ GFX3D_REGS = {
     "TMEM_ADDR": 0x180,
     "TMEM_DATA": 0x184,
     "PIXELS_OUT": 0x188,
+    "CMD_ADDR": 0x18C,
+    "CMD_BYTES": 0x190,
+    "CYCLES": 0x194,
 }
 EXT_INT_ETHERNET = 9
 

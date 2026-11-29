@@ -42,13 +42,15 @@ class DDRMemoryArbiter(LiteXModule):
         pend_q=[Signal() for _ in pending]
         self.sync += [q.eq(p | (port.cmd_en if port is gfx2d else 0)) for q,p,port in zip(pend_q,pending,ports)]
         pending=pend_q
-        choices = {}
-        for previous in range(len(ports)):
-            choice = previous
-            for step in range(len(ports)-1, 0, -1):
-                index = (previous + step) % len(ports)
-                choice = Mux(pending[index], index, choice)
-            choices[previous] = choice
+        def _choice_match(previous, target):
+            rank = (target - previous - 1) % len(ports)
+            higher = [(previous + 1 + r) % len(ports) for r in range(rank)]
+            expr = Constant(1, 1) if target == previous else pending[target]
+            for h in higher:
+                expr = expr & ~pending[h]
+            return expr
+        chosen_oh = [Signal() for _ in ports]
+        grant_next_oh = [Signal() for _ in ports]
         self.max_video_wait=Signal(32);self.unexpected_response=Signal()
         self.read_pending=busy=Signal()
         id_bits=(len(ports)-1).bit_length()
@@ -58,8 +60,15 @@ class DDRMemoryArbiter(LiteXModule):
         selected_pending=Array(pending)[grant]
         def select(field):return Array([getattr(p,field) for p in ports])[grant]
         read=Signal()
-        out_valid=Signal();out_read=Signal(reset_less=True);issued=Signal()
-        out_valid.attr.add(("syn_maxfan", 32))
+        out_valid_ctrl = Signal(reset=0, name="arb_out_valid_ctrl")
+        out_valid_rdy = [Signal(reset=0, name=f"arb_out_vld_rdy{i}") for i in range(len(ports))]
+        out_valid_mem = Signal(reset=0, name="arb_out_valid_mem")
+        out_free_ctrl = Signal(reset=1, name="arb_out_free_ctrl")
+        out_free_data = [Signal(reset=1, name=f"arb_out_free_d{k}") for k in range(8)]
+        for _s in (out_valid_ctrl, *out_valid_rdy, out_valid_mem,
+                   out_free_ctrl, *out_free_data):
+            _s.attr.add(("syn_preserve", 1))
+        out_read=Signal(reset_less=True);issued=Signal()
         out={field:Signal(len(getattr(memory,field)),reset_less=True)
              for field in ('addr','cmd','wr_data','wr_data_mask')}
         # Per-port readiness and response ownership are registered from the
@@ -67,6 +76,9 @@ class DDRMemoryArbiter(LiteXModule):
         # registers.
         ready=[Signal() for _ in ports];own=[Signal() for _ in ports]
         ready_q=[Signal() for _ in ports]
+        ready_q_rdy=[Signal() for _ in ports]
+        for s in ready_q_rdy:
+            s.attr.add(("syn_preserve", 1))
         hit=[Signal() for _ in ports]
         # One-hot copy of grant for the wide payload mux, so the binary
         # grant register does not fan out across every payload bit.
@@ -75,20 +87,36 @@ class DDRMemoryArbiter(LiteXModule):
             s.attr.add(("syn_maxfan", 32))
         valid_next=Signal();grant_next=Signal(id_bits)
         busy_next=Signal();out_valid_next=Signal()
+        raw_cmd = Signal(name="arb_raw_cmd")
+        out_vld_nxt_rdy = [Signal(name=f"arb_ov_nxt_rdy{i}") for i in range(len(ports))]
+        for s in out_vld_nxt_rdy:
+            s.attr.add(("syn_keep", 1))
         # Next state assuming no command this cycle. An accepted command
         # clears valid_next, so it only needs to gate readiness at the end.
         valid_idle=Signal();busy_idle=Signal()
+        self.comb += [
+            *[
+                Case(last, {prev: chosen_oh[i].eq(_choice_match(prev, i)) for prev in range(len(ports))})
+                for i in range(len(ports))
+            ],
+        ]
+        for bit in range(id_bits):
+            ones = [chosen_oh[i] for i in range(len(ports)) if (i >> bit) & 1]
+            expr = ones[0] if ones else Constant(0, 1)
+            for term in ones[1:]:
+                expr = expr | term
+            self.comb += chosen[bit].eq(expr)
         self.comb += [any_pending.eq(Cat(*pending)!=0),
-            Case(last,{i:chosen.eq(value) for i,value in choices.items()}),
             # The registered grant owns readiness. Pending selects the next
             # grant; cmd_en remains the validity qualifier for acceptance.
             active.eq(Cat(*ready)!=0),read.eq(select('cmd')==1),
             # Writers raise cmd_en together with their data only after seeing
             # ready, so readiness must not depend on either enable.
-            command.eq(Cat(*[r & p.cmd_en for r,p in zip(ready,ports)])!=0),
+            command.eq(raw_cmd & ~out_valid_ctrl),
             valid_idle.eq(valid),grant_next.eq(grant),
             If(~valid & any_pending,valid_idle.eq(1),grant_next.eq(chosen)),
             If(valid & ~selected_pending,valid_idle.eq(0)),
+            *[grant_next_oh[i].eq(Mux(~valid & any_pending, chosen_oh[i], grant == i)) for i in range(len(ports))],
             valid_next.eq(valid_idle & ~command),
             busy_idle.eq(busy & ~memory.rd_data_valid),
             busy_next.eq(busy),
@@ -96,14 +124,20 @@ class DDRMemoryArbiter(LiteXModule):
             If(busy & memory.rd_data_valid,busy_next.eq(0)),
             # A command is only possible with the slot empty, and the slot
             # can only issue when full, so each side needs one term only.
-            out_valid_next.eq(Mux(out_valid,~issued,
-                Cat(*[q & p.cmd_en for q,p in zip(ready_q,ports)])!=0)),
+            raw_cmd.eq(Cat(*[q & p.cmd_en for q,p in zip(ready_q,ports)])!=0),
+            out_valid_next.eq(Mux(out_valid_ctrl,~issued,raw_cmd)),
+            *[v.eq(Mux(out_valid_ctrl,~issued,Cat(*[q & p.cmd_en for q,p in zip(ready_q_rdy,ports)])!=0))
+              for v in out_vld_nxt_rdy],
             *[getattr(memory,field).eq(value) for field,value in out.items()],
             memory.burst.eq(0),
-            memory.cmd_en.eq(out_valid & (out_read | memory.wr_data_rdy)),
-            memory.wr_data_en.eq(out_valid & ~out_read & memory.cmd_ready & memory.wr_data_rdy),
+            # Gowin DDR3 gw_cmd0 registers cmd_en and accepts one extra cycle after
+            # cmd_ready (~full) falls (cmd_push = app_en & ~(full_r & full_rr)).
+            # Never assert cmd_en while cmd_ready is low, or phantom commands enter
+            # gw_cmd0 without matching wr_data_en or arbiter issue tracking.
+            memory.cmd_en.eq(out_valid_mem & memory.cmd_ready & (out_read | memory.wr_data_rdy)),
+            memory.wr_data_en.eq(out_valid_mem & ~out_read & memory.cmd_ready & memory.wr_data_rdy),
             memory.wr_data_end.eq(memory.wr_data_en),
-            issued.eq(memory.cmd_en & memory.cmd_ready)]
+            issued.eq(memory.cmd_en)]
         # The payload loads whenever the slot is free, so its enable is a
         # register and not the selected client's command decode.
         def select_onehot(field):
@@ -113,10 +147,23 @@ class DDRMemoryArbiter(LiteXModule):
                 value=value|t
             return value
         self.sync += [
-            *[s.eq(grant_next==i) for i,s in enumerate(grant_sel)],
-            If(~out_valid,*[value.eq(select_onehot(field)) for field,value in out.items()],
+            *[s.eq(grant_next_oh[i]) for i,s in enumerate(grant_sel)],
+            If(out_free_ctrl,
+               out['addr'].eq(select_onehot('addr')),
+               out['cmd'].eq(select_onehot('cmd')),
                out_read.eq(read)),
-            out_valid.eq(out_valid_next)]
+            *[
+                If(out_free_data[k],
+                   out['wr_data'][32 * k:32 * (k + 1)].eq(select_onehot('wr_data')[32 * k:32 * (k + 1)]),
+                   out['wr_data_mask'][4 * k:4 * (k + 1)].eq(select_onehot('wr_data_mask')[4 * k:4 * (k + 1)]),
+                )
+                for k in range(8)
+            ],
+            out_valid_ctrl.eq(out_valid_next),
+            *[r.eq(nxt) for r,nxt in zip(out_valid_rdy,out_vld_nxt_rdy)],
+            out_valid_mem.eq(out_valid_next),
+            out_free_ctrl.eq(~out_valid_next),
+            *[out_free_data[k].eq(~out_valid_next) for k in range(8)]]
         # Read responses are registered once beside the controller, one cycle
         # after the raw response; each port's valid is its own register.
         rd_data_q=Signal(len(memory.rd_data),reset_less=True)
@@ -129,15 +176,18 @@ class DDRMemoryArbiter(LiteXModule):
         # the same gate also covers a slot still waiting for the controller.
         for i,p in enumerate(ports):
             # Once granted, this port's command is the selected command.
-            self.comb += [ready[i].eq(ready_q[i] & ~out_valid),
+            port_fire = Signal()
+            self.comb += [ready[i].eq(ready_q[i] & ~out_valid_rdy[i]),
+                port_fire.eq(ready_q[i] & ~out_valid_ctrl & p.cmd_en),
                 p.cmd_ready.eq(ready[i]),p.wr_data_rdy.eq(ready[i]),
                 p.rd_data.eq(rd_data_q),p.rd_data_valid.eq(rd_valid_q[i])]
             self.sync += [
-                ready_q[i].eq(valid_idle & ~busy_idle & (grant_next==i)),
-                If(command & read & ready[i],own[i].eq(1))
+                ready_q[i].eq(valid_idle & ~busy_idle & grant_next_oh[i]),
+                ready_q_rdy[i].eq(valid_idle & ~busy_idle & grant_next_oh[i]),
+                If(port_fire & (p.cmd == 1), own[i].eq(1))
                 .Elif(memory.rd_data_valid,own[i].eq(0)),
                 rd_valid_q[i].eq(memory.rd_data_valid & own[i]),
-                hit[i].eq(command & ready[i]),
+                hit[i].eq(port_fire),
                 If(hit[i],counts[i].eq(counts[i]+1))]
         video_waiting = Signal()
         self.sync += video_waiting.eq(self.video_pending | own[1])
@@ -194,7 +244,7 @@ class VideoMemoryArbiter(LiteXModule):
                 Mux(choose_video,0 if video_read_only else video.wr_data_en & video.cmd_en,
                     cpu.wr_data_en & cpu.cmd_en) & memory.cmd_ready & memory.wr_data_rdy),
             memory.wr_data_end.eq(memory.wr_data_en),
-            memory.cmd_en.eq(active & Mux(choose_video, video.cmd_en if video_read_only else
+            memory.cmd_en.eq(active & memory.cmd_ready & Mux(choose_video, video.cmd_en if video_read_only else
                 video.cmd_en & ((video.cmd==1)|(video.wr_data_en & memory.wr_data_rdy)),
                 cpu.cmd_en & ((cpu.cmd == 1) | (cpu.wr_data_en & memory.wr_data_rdy)))),
             cpu.cmd_ready.eq(active & ~choose_video & memory.cmd_ready &

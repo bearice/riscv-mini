@@ -34,14 +34,20 @@ def _build_recip_lut_init():
 
 
 class PerspRecipUnit(Module):
-    """6-cycle II=1 perspective 1/Q Newton-Raphson + pipelined split hi/lo multiply."""
+    """7-stage II=1 perspective 1/Q Newton-Raphson + pipelined split hi/lo multiply."""
 
-    LATENCY = 10
+    LATENCY = 11
 
-    def __init__(self, clock_domain="ddr"):
+    def __init__(self, clock_domain="ddr", split_stall=False):
         self.valid_in = Signal()
         self.stall = Signal()
+        self.stall_b = Signal()
+        self.stall_c = Signal()
+        self.stall_d = Signal()
         self.persp_en = Signal()
+        stall_b_use = self.stall_b if split_stall else self.stall
+        stall_c_use = self.stall_c if split_stall else self.stall
+        stall_d_use = self.stall_d if split_stall else self.stall
 
         self.s_q12_20 = Signal((32, True))
         self.t_q12_20 = Signal((32, True))
@@ -51,7 +57,7 @@ class PerspRecipUnit(Module):
         self.u_q32_16 = Signal((48, True))
         self.v_q32_16 = Signal((48, True))
 
-        lut = Memory(17, 256, init=_build_recip_lut_init())
+        lut = Memory(17, 256, init=_build_recip_lut_init(), name="g3d_recip_lut")
         self.specials += lut
         lut_port = lut.get_port(has_re=True, clock_domain=clock_domain)
         self.specials += lut_port
@@ -77,35 +83,37 @@ class PerspRecipUnit(Module):
         # Pipeline registers through Cycles 1..4
         v1 = Signal()
         v2 = Signal()
+        v2b = Signal()
         v3 = Signal()
         v4 = Signal()
         v4b = Signal()
-        s1, s2, s3, s4, s4b = [Signal((32, True), reset_less=True) for _ in range(5)]
-        t1, t2, t3, t4, t4b = [Signal((32, True), reset_less=True) for _ in range(5)]
-        e1, e2, e3, e4, e4b = [Signal(4, reset_less=True) for _ in range(5)]
-        eo1, eo2, eo3, eo4 = [Signal(reset_less=True) for _ in range(4)]
-        pe1, pe2, pe3, pe4, pe4b = [Signal(reset_less=True) for _ in range(5)]
-        m1, m2 = [Signal(17, reset_less=True) for _ in range(2)]
+        s1, s2, s2b, s3, s4, s4b = [Signal((32, True), reset_less=True) for _ in range(6)]
+        t1, t2, t2b, t3, t4, t4b = [Signal((32, True), reset_less=True) for _ in range(6)]
+        e1, e2, e2b, e3, e4, e4b = [Signal(4, reset_less=True) for _ in range(6)]
+        eo1, eo2, eo2b, eo3, eo4 = [Signal(reset_less=True) for _ in range(5)]
+        pe1, pe2, pe2b, pe3, pe4, pe4b = [Signal(reset_less=True) for _ in range(6)]
+        m1, m2, m2b = [Signal(17, reset_less=True) for _ in range(3)]
         y0_2 = Signal(17)
+        y0_2r = Signal(17, reset_less=True)
         y0_3 = Signal(17, reset_less=True)
         r_3 = Signal(20, reset_less=True)
         pb_4_r = Signal(37, reset_less=True)
         y1_4 = Signal(20, reset_less=True)
 
         # Cycle 2 LUT address from m1[8:16]; freeze read under stall so dat_r
-        # stays aligned with m2.
+        # stays aligned with m2, then register y0_2 in Cycle 2b so BSRAM C2Q stays off DSP mult.
         self.comb += [
             lut_port.adr.eq(m1[8:16]),
             lut_port.re.eq(~self.stall),
             y0_2.eq(lut_port.dat_r),
         ]
 
-        # Cycle 3 NR mult 1 (DSP #0): Pa = y0_2 * m2
+        # Cycle 3 NR mult 1 (DSP #0): Pa = y0_2r * m2b
         pa_3 = Signal(34)
         r_full_3 = Signal(35)
         r_rnd_3 = Signal(20)
         self.comb += [
-            pa_3.eq(y0_2 * m2),
+            pa_3.eq(y0_2r * m2b),
             r_full_3.eq((2 << 33) - pa_3),
             r_rnd_3.eq((r_full_3 + (1 << 14)) >> 15),
         ]
@@ -162,8 +170,14 @@ class PerspRecipUnit(Module):
         u_shift_7 = Signal((62, True), reset_less=True)
         v_shift_7 = Signal((62, True), reset_less=True)
 
-        u_lo_sum = Signal(21)
-        v_lo_sum = Signal(21)
+        u_lo10_sum = Signal(11)
+        u_mid10_sum = Signal(11)
+        u_mid10_p1 = Signal(11)
+        u_lo10_c = Signal()
+        v_lo10_sum = Signal(11)
+        v_mid10_sum = Signal(11)
+        v_mid10_p1 = Signal(11)
+        v_lo10_c = Signal()
         u_hi_p1 = Signal((20, True))
         v_hi_p1 = Signal((20, True))
         u_mid_c = Signal()
@@ -173,8 +187,14 @@ class PerspRecipUnit(Module):
         s7_hi_s = Signal((28, True))
         t7_hi_s = Signal((28, True))
         self.comb += [
-            u_lo_sum.eq(u_shift_7[22:42] + u_shift_7[21]),
-            v_lo_sum.eq(v_shift_7[22:42] + v_shift_7[21]),
+            u_lo10_sum.eq(u_shift_7[22:32] + u_shift_7[21]),
+            u_lo10_c.eq(u_shift_7[21:32] == 0x7FF),
+            u_mid10_sum.eq(u_shift_7[32:42]),
+            u_mid10_p1.eq(u_shift_7[32:42] + 1),
+            v_lo10_sum.eq(v_shift_7[22:32] + v_shift_7[21]),
+            v_lo10_c.eq(v_shift_7[21:32] == 0x7FF),
+            v_mid10_sum.eq(v_shift_7[32:42]),
+            v_mid10_p1.eq(v_shift_7[32:42] + 1),
             u_hi_p1.eq(u_shift_7[42:62] + 1),
             v_hi_p1.eq(v_shift_7[42:62] + 1),
             u_mid_c.eq(u_shift_7[21:42] == 0x1FFFFF),
@@ -196,8 +216,16 @@ class PerspRecipUnit(Module):
             v_prod.eq((pv_hi_5 << 16) + pv_lo_5),
             u_shift.eq(u_prod_6 << e6),
             v_shift.eq(v_prod_6 << e6),
-            u_sum_40.eq(Cat(u_lo_sum[0:20], Mux(u_mid_c, u_hi_p1, u_shift_7[42:62]))),
-            v_sum_40.eq(Cat(v_lo_sum[0:20], Mux(v_mid_c, v_hi_p1, v_shift_7[42:62]))),
+            u_sum_40.eq(Cat(
+                u_lo10_sum[0:10],
+                Mux(u_lo10_c, u_mid10_p1[0:10], u_mid10_sum[0:10]),
+                Mux(u_mid_c, u_hi_p1, u_shift_7[42:62]),
+            )),
+            v_sum_40.eq(Cat(
+                v_lo10_sum[0:10],
+                Mux(v_lo10_c, v_mid10_p1[0:10], v_mid10_sum[0:10]),
+                Mux(v_mid_c, v_hi_p1, v_shift_7[42:62]),
+            )),
             u_out_c.eq(u_sum_40),
             v_out_c.eq(v_sum_40),
         ]
@@ -220,126 +248,156 @@ class PerspRecipUnit(Module):
             v_aff_c.eq(t7_hi_s + t6[3]),
         ]
 
-        self.sync += If(~self.stall,
-            # Cycle 1
-            v1.eq(self.valid_in),
-            s1.eq(self.s_q12_20),
-            t1.eq(self.t_q12_20),
-            e1.eq(e_c),
-            eo1.eq(exact_one_c),
-            pe1.eq(self.persp_en),
-            m1.eq(m_c),
+        self.sync += [
+            If(~self.stall,
+                # Cycle 1
+                v1.eq(self.valid_in),
+                s1.eq(self.s_q12_20),
+                t1.eq(self.t_q12_20),
+                e1.eq(e_c),
+                eo1.eq(exact_one_c),
+                pe1.eq(self.persp_en),
+                m1.eq(m_c),
 
-            # Cycle 2 (lut_port.dat_r updates on this edge alongside m2)
-            v2.eq(v1),
-            s2.eq(s1),
-            t2.eq(t1),
-            e2.eq(e1),
-            eo2.eq(eo1),
-            pe2.eq(pe1),
-            m2.eq(m1),
+                # Cycle 2 (lut_port.dat_r updates on this edge alongside m2)
+                v2.eq(v1),
+                s2.eq(s1),
+                t2.eq(t1),
+                e2.eq(e1),
+                eo2.eq(eo1),
+                pe2.eq(pe1),
+                m2.eq(m1),
 
-            # Cycle 3
-            v3.eq(v2),
-            s3.eq(s2),
-            t3.eq(t2),
-            e3.eq(e2),
-            eo3.eq(eo2),
-            pe3.eq(pe2),
-            y0_3.eq(y0_2),
-            r_3.eq(r_rnd_3),
+                # Cycle 2b (register BSRAM output y0_2 before DSP mult)
+                v2b.eq(v2),
+                s2b.eq(s2),
+                t2b.eq(t2),
+                e2b.eq(e2),
+                eo2b.eq(eo2),
+                pe2b.eq(pe2),
+                m2b.eq(m2),
+                y0_2r.eq(y0_2),
 
-            # Cycle 4 (register DSP product pb_4)
-            v4.eq(v3),
-            s4.eq(s3),
-            t4.eq(t3),
-            e4.eq(e3),
-            eo4.eq(eo3),
-            pe4.eq(pe3),
-            pb_4_r.eq(pb_4),
+                # Cycle 3
+                v3.eq(v2b),
+                s3.eq(s2b),
+                t3.eq(t2b),
+                e3.eq(e2b),
+                eo3.eq(eo2b),
+                pe3.eq(pe2b),
+                y0_3.eq(y0_2r),
+                r_3.eq(r_rnd_3),
+            ),
+            If(~stall_b_use,
+                # Cycle 4 (register DSP product pb_4)
+                v4.eq(v3),
+                s4.eq(s3),
+                t4.eq(t3),
+                e4.eq(e3),
+                eo4.eq(eo3),
+                pe4.eq(pe3),
+                pb_4_r.eq(pb_4),
 
-            # Cycle 4b (round pb_4_r)
-            v4b.eq(v4),
-            s4b.eq(s4),
-            t4b.eq(t4),
-            e4b.eq(e4),
-            pe4b.eq(pe4),
-            y1_4.eq(Mux(eo4, 0x40000, y1_rnd_4)),
+                # Cycle 4b (round pb_4_r)
+                v4b.eq(v4),
+                s4b.eq(s4),
+                t4b.eq(t4),
+                e4b.eq(e4),
+                pe4b.eq(pe4),
+                y1_4.eq(Mux(eo4, 0x40000, y1_rnd_4)),
 
-            # Cycle 5 (register DSP products)
-            v5.eq(v4b),
-            s5.eq(s4b),
-            t5.eq(t4b),
-            e5.eq(e4b),
-            pe5.eq(pe4b),
-            pu_hi_5.eq(pu_hi),
-            pu_lo_5.eq(pu_lo),
-            pv_hi_5.eq(pv_hi),
-            pv_lo_5.eq(pv_lo),
+                # Cycle 5 (register DSP products)
+                v5.eq(v4b),
+                s5.eq(s4b),
+                t5.eq(t4b),
+                e5.eq(e4b),
+                pe5.eq(pe4b),
+                pu_hi_5.eq(pu_hi),
+                pu_lo_5.eq(pu_lo),
+                pv_hi_5.eq(pv_hi),
+                pv_lo_5.eq(pv_lo),
+            ),
+            If(~stall_c_use,
+                # Cycle 6 (register 54-bit product sums before barrel shift)
+                v6.eq(v5),
+                s6.eq(s5),
+                t6.eq(t5),
+                e6.eq(e5),
+                pe6.eq(pe5),
+                u_prod_6.eq(u_prod),
+                v_prod_6.eq(v_prod),
 
-            # Cycle 6 (register 54-bit product sums before barrel shift)
-            v6.eq(v5),
-            s6.eq(s5),
-            t6.eq(t5),
-            e6.eq(e5),
-            pe6.eq(pe5),
-            u_prod_6.eq(u_prod),
-            v_prod_6.eq(v_prod),
+                # Cycle 7 (register barrel-shifted values before rounding add)
+                v7.eq(v6),
+                u_aff_7.eq(u_aff_c),
+                v_aff_7.eq(v_aff_c),
+                pe7.eq(pe6),
+                u_shift_7.eq(u_shift),
+                v_shift_7.eq(v_shift),
+            ),
+            If(~stall_d_use,
+                # Cycle 7b (register rounded 40-bit perspective values before final mux)
+                v7b.eq(v7),
+                pe7b.eq(pe7),
+                u_sum_7b.eq(u_out_c),
+                v_sum_7b.eq(v_out_c),
+                u_aff_7b.eq(u_aff_7),
+                v_aff_7b.eq(v_aff_7),
 
-            # Cycle 7 (register barrel-shifted values before rounding add)
-            v7.eq(v6),
-            u_aff_7.eq(u_aff_c),
-            v_aff_7.eq(v_aff_c),
-            pe7.eq(pe6),
-            u_shift_7.eq(u_shift),
-            v_shift_7.eq(v_shift),
-
-            # Cycle 7b (register rounded 40-bit perspective values before final mux)
-            v7b.eq(v7),
-            pe7b.eq(pe7),
-            u_sum_7b.eq(u_out_c),
-            v_sum_7b.eq(v_out_c),
-            u_aff_7b.eq(u_aff_7),
-            v_aff_7b.eq(v_aff_7),
-
-            # Cycle 8
-            self.valid_out.eq(v7b),
-            self.u_q32_16.eq(Mux(pe7b, u_sum_7b, u_aff_7b)),
-            self.v_q32_16.eq(Mux(pe7b, v_sum_7b, v_aff_7b)),
-        )
+                # Cycle 8
+                self.valid_out.eq(v7b),
+                self.u_q32_16.eq(Mux(pe7b, u_sum_7b, u_aff_7b)),
+                self.v_q32_16.eq(Mux(pe7b, v_sum_7b, v_aff_7b)),
+            ),
+        ]
 
         self.busy = Signal()
         self.comb += self.busy.eq(
-            v1 | v2 | v3 | v4 | v4b | v5 | v6 | v7 | v7b | self.valid_out
+            v1 | v2 | v2b | v3 | v4 | v4b | v5 | v6 | v7 | v7b | self.valid_out
         )
 
 
 def eval_z_func(z_new, z_old, z_func, z_test_en):
     """Combinational Z_FUNC evaluation (§4.2 / §4.4)."""
     res = Signal()
+    lt = Signal()
+    eq = Signal()
+    gt = Signal()
     cmp_res = Signal()
-    cases = {
-        Z_NEVER: cmp_res.eq(0),
-        Z_LESS: cmp_res.eq(z_new < z_old),
-        Z_EQUAL: cmp_res.eq(z_new == z_old),
-        Z_LEQUAL: cmp_res.eq(z_new <= z_old),
-        Z_GREATER: cmp_res.eq(z_new > z_old),
-        Z_NOTEQUAL: cmp_res.eq(z_new != z_old),
-        Z_GEQUAL: cmp_res.eq(z_new >= z_old),
-        Z_ALWAYS: cmp_res.eq(1),
-    }
-    return res, [Case(z_func, cases), res.eq(Mux(z_test_en, cmp_res, 1))]
+    stmts = [
+        lt.eq(z_new < z_old),
+        eq.eq(z_new == z_old),
+        gt.eq((lt == 0) & (eq == 0)),
+        cmp_res.eq((z_func[0] & lt) | (z_func[1] & eq) | (z_func[2] & gt)),
+        res.eq(Mux(z_test_en, cmp_res, 1)),
+    ]
+    return res, stmts
 
 
 class ZBufferUnit(Module):
-    """16-bit Z_LB line depth buffer with Early-Z compare and Late-Z writeback."""
+    """2-bank 32-bit Z_LB line depth buffer with Early-Z compare and Late-Z writeback.
+
+    Normal fragment reads/writes address a single bank via x[0] at II=1.
+    External DDR3 load/store accesses 2 banks in parallel (32 bits = 2 x 16-bit
+    pixels per cycle, taking 8 cycles per 256-bit DDR beat via ext_word=0..7).
+    """
 
     def __init__(self, max_width=2048, clock_domain="ddr"):
-        self.z_lb = Memory(16, max_width)
-        self.specials += self.z_lb
-        self.rd_port = self.z_lb.get_port(has_re=True, clock_domain=clock_domain)
-        self.wr_port = self.z_lb.get_port(write_capable=True, clock_domain=clock_domain)
-        self.specials += [self.rd_port, self.wr_port]
+        assert max_width >= 16 and max_width % 16 == 0
+        self.max_width = max_width
+        self.bank_depth = max_width // 2
+        self.adr_bits = (self.bank_depth - 1).bit_length()
+        self.blk_bits = (max_width // 16 - 1).bit_length()
+
+        self.banks = [Memory(16, self.bank_depth) for _ in range(2)]
+        self.specials += self.banks
+        self.rd_ports = [
+            m.get_port(has_re=True, clock_domain=clock_domain) for m in self.banks
+        ]
+        self.wr_ports = [
+            m.get_port(write_capable=True, clock_domain=clock_domain) for m in self.banks
+        ]
+        self.specials += self.rd_ports + self.wr_ports
 
         # Config
         self.stall = Signal()
@@ -348,7 +406,7 @@ class ZBufferUnit(Module):
         self.z_func = Signal(3)
         self.color_write_en = Signal()
 
-        # Early-Z read (1 cycle before Frag3DPort injection)
+        # Early-Z read (2 cycles before Frag3DPort injection)
         self.rd_x = Signal(12)
         self.z_new_in = Signal(16)
         self.z_pass_out = Signal()
@@ -363,34 +421,70 @@ class ZBufferUnit(Module):
         self.we_color = Signal()
         self.we_z = Signal()
 
-        # External Z line-buffer load/store port (active only when pipeline is drained)
+        # 2-bank 32-bit external Z line-buffer load/store port (8 cycles per 256b beat)
         self.ext_rd_en = Signal()
-        self.ext_rd_adr = Signal(12)
-        self.ext_rd_dat = Signal(16)
+        self.ext_rd_blk = Signal(self.blk_bits)
+        self.ext_rd_word = Signal(3)
+        self.ext_rd_dat32 = Signal(32)
         self.ext_wr_en = Signal()
-        self.ext_wr_adr = Signal(12)
-        self.ext_wr_dat = Signal(16)
+        self.ext_wr_en.attr.add(("syn_maxfan", 32))
+        self.ext_wr_blk = Signal(self.blk_bits)
+        self.ext_wr_word = Signal(3)
+        self.ext_wr_dat32 = Signal(32)
 
-        # Synchronous read of Z_LB[rd_x]; z_new_q aligns with rd_port.dat_r
-        z_new_q = Signal(16)
-        self.sync += If(~self.stall, z_new_q.eq(self.z_new_in))
+        # Synchronous single-bank Early-Z read vs 2-bank ext_rd
+        rd_bank = Signal()
+        rd_bank_q = Signal(reset_less=True)
+        z_new_q = Signal(16, reset_less=True)
+        self.comb += rd_bank.eq(self.rd_x[0])
+        self.sync += If(~self.stall,
+            z_new_q.eq(self.z_new_in),
+            rd_bank_q.eq(rd_bank),
+        )
+
+        ext_rd_bank_adr = Signal(self.adr_bits)
+        ext_wr_bank_adr = Signal(self.adr_bits)
+        pipe_rd_adr = Signal(self.adr_bits)
+        pipe_wr_adr = Signal(self.adr_bits)
         self.comb += [
-            self.rd_port.adr.eq(Mux(self.ext_rd_en, self.ext_rd_adr, self.rd_x)),
-            self.rd_port.re.eq(Mux(self.ext_rd_en, 1, ~self.stall)),
-            self.ext_rd_dat.eq(self.rd_port.dat_r),
+            ext_rd_bank_adr.eq(Cat(self.ext_rd_word, self.ext_rd_blk)),
+            ext_wr_bank_adr.eq(Cat(self.ext_wr_word, self.ext_wr_blk)),
+            pipe_rd_adr.eq(self.rd_x[1:1 + self.adr_bits]),
+            pipe_wr_adr.eq(self.out_x[1:1 + self.adr_bits]),
         ]
 
-        z_pass_sig, z_comb_stmts = eval_z_func(
-            z_new_q, self.rd_port.dat_r, self.z_func, self.z_test_en
-        )
-        self.comb += z_comb_stmts
-        self.comb += self.z_pass_out.eq(z_pass_sig)
-
         # Late-Z atomic writeback gating
+        wr_bank = Signal()
         self.comb += [
             self.we_color.eq(self.out_valid & self.color_write_en & self.out_we_color_raw),
             self.we_z.eq(self.out_valid & self.z_write_en & self.out_we_z_raw),
-            self.wr_port.adr.eq(Mux(self.ext_wr_en, self.ext_wr_adr, self.out_x)),
-            self.wr_port.dat_w.eq(Mux(self.ext_wr_en, self.ext_wr_dat, self.out_z_new)),
-            self.wr_port.we.eq(Mux(self.ext_wr_en, 1, self.we_z)),
+            wr_bank.eq(self.out_x[0]),
         ]
+
+        for b in range(2):
+            self.comb += [
+                self.rd_ports[b].adr.eq(Mux(self.ext_rd_en, ext_rd_bank_adr, pipe_rd_adr)),
+                self.rd_ports[b].re.eq(Mux(self.ext_rd_en, 1, ~self.stall)),
+                self.ext_rd_dat32[16 * b:16 * (b + 1)].eq(self.rd_ports[b].dat_r),
+                self.wr_ports[b].adr.eq(Mux(self.ext_wr_en, ext_wr_bank_adr, pipe_wr_adr)),
+                self.wr_ports[b].dat_w.eq(
+                    Mux(self.ext_wr_en, self.ext_wr_dat32[16 * b:16 * (b + 1)], self.out_z_new)
+                ),
+                self.wr_ports[b].we.eq(
+                    Mux(self.ext_wr_en, 1, self.we_z & (wr_bank == b))
+                ),
+            ]
+
+        z_old_c = Signal(16)
+        z_old_r = Signal(16, reset_less=True)
+        z_new_q2 = Signal(16, reset_less=True)
+        self.comb += z_old_c.eq(Mux(rd_bank_q, self.rd_ports[1].dat_r, self.rd_ports[0].dat_r))
+        self.sync += If(~self.stall,
+            z_old_r.eq(z_old_c),
+            z_new_q2.eq(z_new_q),
+        )
+        z_pass_sig, z_comb_stmts = eval_z_func(
+            z_new_q2, z_old_r, self.z_func, self.z_test_en
+        )
+        self.comb += z_comb_stmts
+        self.comb += self.z_pass_out.eq(z_pass_sig)

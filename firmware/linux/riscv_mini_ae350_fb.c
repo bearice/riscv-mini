@@ -11,13 +11,16 @@
 #include <linux/dma-map-ops.h>
 #include <linux/fb.h>
 #include <linux/io.h>
+#include <linux/jiffies.h>
 #include <linux/log2.h>
 #include <linux/math64.h>
 #include <linux/miscdevice.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
@@ -25,7 +28,12 @@
 #include "riscv_mini_ae350_regs.h"
 #include "ae350_gfx3d_uapi.h"
 
+#define AE350_GFX3D_MAX_CLIENTS		8u
+
+struct ae350_gfx3d_ctx;
+
 struct ae350_fb {
+	struct device *dev;
 	void __iomem *csr;	/* video engine */
 	void __iomem *gfx;	/* gfx2d accelerator (may be NULL) */
 	struct fb_info *info;
@@ -47,18 +55,17 @@ struct ae350_fb {
 	dma_addr_t scratch_dma;
 	size_t scratch_size;
 	spinlock_t gfx_lock;
-	/* GFX3D offscreen render target + Z-buffer exposed via /dev/ae350-gfx3d. */
+	/* GFX3D v2 kernel-private DMA command ring & per-fd client tracking. */
 	struct mutex gfx3d_lock;
 	atomic_t gfx3d_active;
 	struct miscdevice gfx3d_misc;
 	bool gfx3d_registered;
-	void *gfx3d_color_cpu;
-	dma_addr_t gfx3d_color_dma;
-	size_t gfx3d_color_bytes;
-	void *gfx3d_z_cpu;
-	dma_addr_t gfx3d_z_dma;
-	size_t gfx3d_z_bytes;
-	u32 gfx3d_stride_px;
+	u32 gfx3d_hw_version;
+	void *gfx3d_cmd_cpu;
+	dma_addr_t gfx3d_cmd_dma;
+	size_t gfx3d_cmd_bytes;
+	u32 gfx3d_clients;
+	struct ae350_gfx3d_ctx *tmem_owner;
 };
 
 static void ae350_fb_clean(struct ae350_fb *fb, u32 slot)
@@ -237,16 +244,9 @@ static void ae350_fb_cctl_rect(struct ae350_fb *fb, u32 x, u32 y,
 
 	for (r = 0; r < height; r++) {
 		u32 addr = (u32)(uintptr_t)ae350_cpu_addr(fb, x, y + r);
-		u32 end = addr + bytes;
 
-		addr &= ~31u;
-		while (addr < end) {
-			asm volatile("csrw 0x80b, %0" :: "r"(addr));
-			asm volatile("csrw 0x80c, %0" :: "r"(cmd));
-			addr += 32u;
-		}
+		ae350_cache_cctl_range(addr, bytes, cmd);
 	}
-	asm volatile("fence" ::: "memory");
 }
 
 static inline void ae350_fb_clean_rect(struct ae350_fb *fb, u32 x, u32 y,
@@ -595,46 +595,250 @@ static const struct fb_ops ae350_fb_ops = {
 	.fb_write = ae350_fb_write,
 };
 
-static void ae350_gfx3d_acquire(struct ae350_fb *fb)
-{
-	unsigned long flags;
+struct ae350_gfx3d_ctx {
+	struct ae350_fb *fb;
+	void *color_cpu;
+	dma_addr_t color_dma;
+	size_t color_bytes;
+	void *z_cpu;
+	dma_addr_t z_dma;
+	size_t z_bytes;
+	u32 tmem_shadow[AE350_GFX3D_TMEM_MAX_TEXELS];
+	u32 tex_cfg;
+	u32 tex_count;
+	bool tex_valid;
+};
 
-	mutex_lock(&fb->gfx3d_lock);
-	spin_lock_irqsave(&fb->gfx_lock, flags);
-	atomic_set(&fb->gfx3d_active, 1);
-	spin_unlock_irqrestore(&fb->gfx_lock, flags);
+static int ae350_gfx3d_validate_user_cmdlist(const u32 *cmd, u32 cmd_bytes,
+					     u32 width, u32 height,
+					     u32 *end_off_out)
+{
+	u32 off = 32u;
+	u32 limit = 32u + cmd_bytes;
+	u32 end_off = limit;
+
+	while (off < limit) {
+		const u32 *w = cmd + (off >> 2);
+		u32 w0 = w[0];
+		u32 op = w0 & 0xFu;
+
+		if (op == 0u) {
+			/* CMD_END: reject nonzero reserved bits, truncate prefix at off. */
+			if (w0 != 0u)
+				return -EINVAL;
+			end_off = off;
+			break;
+		} else if (op == 2u) {
+			/* CMD_CLEAR (32 B): check reserved bits and overflow-safe bounds. */
+			u32 x = w[1] & 0xFFFu;
+			u32 y = (w[1] >> 16) & 0xFFFu;
+			u32 cw = w[2] & 0xFFFu;
+			u32 ch = (w[2] >> 16) & 0xFFFu;
+
+			if ((w0 & ~0x3Fu) || (w[1] & 0xF000F000u) ||
+			    (w[2] & 0xF000F000u) || (w[4] & 0xFFFF0000u) ||
+			    w[5] || w[6] || w[7])
+				return -EINVAL;
+			if (x > width || cw > width - x ||
+			    y > height || ch > height - y)
+				return -EINVAL;
+			off += 32u;
+		} else if (op == 3u) {
+			/* CMD_TRAP_RGB (64 B): forbid persp/ov_tex, reserved bits, OOB y. */
+			u32 flags = (w0 >> 4) & 0xFu;
+			u32 y_start = (w0 >> 8) & 0xFFFu;
+			u32 y_count = (w0 >> 20) & 0xFFFu;
+
+			if (limit - off < 64u)
+				return -EINVAL;
+			if ((flags & ((1u << 1) | (1u << 3))) ||
+			    (w[14] & 0x00FFFFC0u) || w[15] != 0u)
+				return -EINVAL;
+			if (y_start > height || y_count > height - y_start)
+				return -EINVAL;
+			off += 64u;
+		} else if (op == 4u) {
+			/* CMD_TRAP_TEX (128 B): check reserved bits and y bounds. */
+			u32 y_start = (w0 >> 8) & 0xFFFu;
+			u32 y_count = (w0 >> 20) & 0xFFFu;
+			u32 i;
+
+			if (limit - off < 128u)
+				return -EINVAL;
+			if ((w[14] & 0x00FFFFC0u) || (w[15] & ~0x01FFFFFFu))
+				return -EINVAL;
+			for (i = 25u; i < 32u; i++) {
+				if (w[i] != 0u)
+					return -EINVAL;
+			}
+			if (y_start > height || y_count > height - y_start)
+				return -EINVAL;
+			off += 128u;
+		} else {
+			/* Reject CMD_SET_TARGET, CMD_BLIT_RGB565, CMD_LOAD_TMEM, unknown. */
+			return -EINVAL;
+		}
+	}
+
+	*end_off_out = end_off;
+	return 0;
 }
 
-static int ae350_gfx3d_release(struct ae350_fb *fb)
+static void ae350_gfx3d_load_tmem(struct ae350_fb *fb,
+				  struct ae350_gfx3d_ctx *ctx)
 {
-	unsigned long flags;
-	int rc;
+	u32 i;
 
-	rc = ae350_gfx3d_wait(fb->gfx, 0x200000u);
-	spin_lock_irqsave(&fb->gfx_lock, flags);
-	atomic_set(&fb->gfx3d_active, 0);
-	spin_unlock_irqrestore(&fb->gfx_lock, flags);
+	if (fb->tmem_owner == ctx)
+		return;
+	if (ctx->tex_valid && ctx->tex_count) {
+		writel(ctx->tex_cfg & 0x01FFFFFFu, fb->gfx + AE350_G3D_TEX_CFG);
+		writel(0u, fb->gfx + AE350_G3D_TMEM_ADDR);
+		for (i = 0; i < ctx->tex_count; i++)
+			writel(ctx->tmem_shadow[i], fb->gfx + AE350_G3D_TMEM_DATA);
+	} else {
+		writel(0u, fb->gfx + AE350_G3D_TEX_CFG);
+	}
+	fb->tmem_owner = ctx;
+}
+
+static int ae350_gfx3d_open(struct inode *inode, struct file *filp)
+{
+	struct ae350_fb *fb = container_of(filp->private_data, struct ae350_fb,
+					   gfx3d_misc);
+	struct ae350_gfx3d_ctx *ctx;
+	int ret;
+
+	mutex_lock(&fb->gfx3d_lock);
+	if (fb->gfx3d_clients >= AE350_GFX3D_MAX_CLIENTS) {
+		mutex_unlock(&fb->gfx3d_lock);
+		return -EBUSY;
+	}
+	fb->gfx3d_clients++;
 	mutex_unlock(&fb->gfx3d_lock);
-	return rc;
+
+	ctx = kvzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx) {
+		ret = -ENOMEM;
+		goto err_slot;
+	}
+	ctx->fb = fb;
+	ctx->color_bytes = PAGE_ALIGN(AE350_GFX3D_MAX_W * AE350_GFX3D_MAX_H * 2u);
+	ctx->z_bytes = PAGE_ALIGN(AE350_GFX3D_MAX_W * AE350_GFX3D_MAX_H * 2u);
+	ctx->color_cpu = dma_alloc_coherent(fb->dev, ctx->color_bytes,
+					    &ctx->color_dma, GFP_KERNEL);
+	ctx->z_cpu = dma_alloc_coherent(fb->dev, ctx->z_bytes,
+					&ctx->z_dma, GFP_KERNEL);
+	if (!ctx->color_cpu || !ctx->z_cpu ||
+	    ctx->color_dma < 4096 || (ctx->color_dma & 31u) ||
+	    ctx->color_dma > 0x40000000u - ctx->color_bytes ||
+	    ctx->z_dma < 4096 || (ctx->z_dma & 31u) ||
+	    ctx->z_dma > 0x40000000u - ctx->z_bytes) {
+		ret = (!ctx->color_cpu || !ctx->z_cpu) ? -ENOMEM : -EINVAL;
+		goto err_bufs;
+	}
+
+	memset(ctx->color_cpu, 0, ctx->color_bytes);
+	memset(ctx->z_cpu, 0xFF, ctx->z_bytes);
+	ae350_cache_clean_range((u32)(uintptr_t)ctx->color_cpu, ctx->color_bytes);
+	ae350_cache_inval_range((u32)(uintptr_t)ctx->color_cpu, ctx->color_bytes);
+	ae350_cache_clean_range((u32)(uintptr_t)ctx->z_cpu, ctx->z_bytes);
+	ae350_cache_inval_range((u32)(uintptr_t)ctx->z_cpu, ctx->z_bytes);
+
+	filp->private_data = ctx;
+	return 0;
+
+err_bufs:
+	if (ctx->z_cpu)
+		dma_free_coherent(fb->dev, ctx->z_bytes, ctx->z_cpu, ctx->z_dma);
+	if (ctx->color_cpu)
+		dma_free_coherent(fb->dev, ctx->color_bytes, ctx->color_cpu,
+				  ctx->color_dma);
+	kvfree(ctx);
+err_slot:
+	mutex_lock(&fb->gfx3d_lock);
+	fb->gfx3d_clients--;
+	mutex_unlock(&fb->gfx3d_lock);
+	return ret;
+}
+
+static int ae350_gfx3d_release(struct inode *inode, struct file *filp)
+{
+	struct ae350_gfx3d_ctx *ctx = filp->private_data;
+	struct ae350_fb *fb;
+
+	if (!ctx)
+		return 0;
+	fb = ctx->fb;
+	if (!fb) {
+		kvfree(ctx);
+		filp->private_data = NULL;
+		return 0;
+	}
+
+	mutex_lock(&fb->gfx3d_lock);
+	if (fb->gfx)
+		ae350_gfx3d_wait_idle(fb->gfx, 0x200000u);
+	if (fb->tmem_owner == ctx)
+		fb->tmem_owner = NULL;
+	if (fb->gfx3d_clients)
+		fb->gfx3d_clients--;
+	mutex_unlock(&fb->gfx3d_lock);
+
+	if (ctx->z_cpu)
+		dma_free_coherent(fb->dev, ctx->z_bytes, ctx->z_cpu, ctx->z_dma);
+	if (ctx->color_cpu)
+		dma_free_coherent(fb->dev, ctx->color_bytes, ctx->color_cpu,
+				  ctx->color_dma);
+	kvfree(ctx);
+	filp->private_data = NULL;
+	return 0;
+}
+
+static int ae350_gfx3d_mmap(struct file *filp, struct vm_area_struct *vma)
+{
+	struct ae350_gfx3d_ctx *ctx = filp->private_data;
+	struct ae350_fb *fb;
+	unsigned long size;
+
+	if (!ctx || !ctx->color_cpu)
+		return -ENODEV;
+	fb = ctx->fb;
+	if (vma->vm_flags & VM_WRITE)
+		return -EACCES;
+	vm_flags_clear(vma, VM_MAYWRITE);
+	if (vma->vm_pgoff != 0)
+		return -EINVAL;
+	size = vma->vm_end - vma->vm_start;
+	if (!size || size > ctx->color_bytes)
+		return -EINVAL;
+
+	return dma_mmap_coherent(fb->dev, vma, ctx->color_cpu, ctx->color_dma,
+				 ctx->color_bytes);
 }
 
 static long ae350_gfx3d_ioctl(struct file *filp, unsigned int cmd,
 			      unsigned long arg)
 {
-	struct ae350_fb *fb = container_of(filp->private_data, struct ae350_fb,
-					   gfx3d_misc);
+	struct ae350_gfx3d_ctx *ctx = filp->private_data;
+	struct ae350_fb *fb;
 	void __user *argp = (void __user *)arg;
 
-	if (!fb->gfx || !fb->gfx3d_color_cpu || !fb->gfx3d_z_cpu)
+	if (!ctx)
+		return -ENODEV;
+	fb = ctx->fb;
+	if (!fb->gfx || !fb->gfx3d_cmd_cpu)
 		return -ENODEV;
 
 	switch (cmd) {
 	case AE350_GFX3D_IOC_INFO: {
 		struct ae350_gfx3d_info info = {
 			.version = AE350_GFX3D_ABI_VERSION,
+			.hw_version = fb->gfx3d_hw_version,
 			.max_width = AE350_GFX3D_MAX_W,
 			.max_height = AE350_GFX3D_MAX_H,
-			.max_batch = AE350_GFX3D_MAX_BATCH,
+			.cmd_max_bytes = AE350_GFX3D_USER_CMD_MAX_BYTES,
+			.color_mmap_bytes = (u32)ctx->color_bytes,
 			.tmem_texels = AE350_GFX3D_TMEM_MAX_TEXELS,
 			.fb_width = fb->width,
 			.fb_height = fb->height,
@@ -645,63 +849,23 @@ static long ae350_gfx3d_ioctl(struct file *filp, unsigned int cmd,
 			return -EFAULT;
 		return 0;
 	}
-	case AE350_GFX3D_IOC_CLEAR: {
-		struct ae350_gfx3d_clear req;
-		u32 stride_px;
-		int rc = 0, rel_rc;
-
-		if (copy_from_user(&req, argp, sizeof(req)))
-			return -EFAULT;
-		if (!req.width || !req.height ||
-		    req.width > AE350_GFX3D_MAX_W ||
-		    req.height > AE350_GFX3D_MAX_H)
-			return -EINVAL;
-		stride_px = ALIGN(req.width, 16u);
-		ae350_gfx3d_acquire(fb);
-		rc = ae350_gfx3d_wait(fb->gfx, 0x200000u);
-		if (!rc && req.clear_color) {
-			u32 *dst = (u32 *)fb->gfx3d_color_cpu;
-			u32 y, x;
-			for (y = 0; y < req.height; y++) {
-				u32 *row = dst + y * stride_px;
-				for (x = 0; x < req.width; x++)
-					row[x] = req.color_xrgb8888;
-			}
-			ae350_cache_clean_range((u32)(uintptr_t)fb->gfx3d_color_cpu,
-						stride_px * req.height * 4u);
-		}
-		if (!rc && req.clear_z) {
-			u16 *dst = (u16 *)fb->gfx3d_z_cpu;
-			u16 zv = (u16)(req.z_val & 0xFFFFu);
-			u32 y, x;
-			for (y = 0; y < req.height; y++) {
-				u16 *row = dst + y * stride_px;
-				for (x = 0; x < req.width; x++)
-					row[x] = zv;
-			}
-			ae350_cache_clean_range((u32)(uintptr_t)fb->gfx3d_z_cpu,
-						stride_px * req.height * 2u);
-		}
-		fb->gfx3d_stride_px = stride_px;
-		rel_rc = ae350_gfx3d_release(fb);
-		return rc ? rc : rel_rc;
-	}
 	case AE350_GFX3D_IOC_UPLOAD_TEX: {
 		struct ae350_gfx3d_tex req;
 		u16 *buf = NULL;
 		u32 count = 0;
-		u32 lw, lh, i;
-		int rc, rel_rc;
+		u32 lw, lh, i, cfg;
 
 		if (copy_from_user(&req, argp, sizeof(req)))
 			return -EFAULT;
 		if (req.width == 0 || req.height == 0 || req.rgb565_ptr == 0) {
-			ae350_gfx3d_acquire(fb);
-			rc = ae350_gfx3d_wait(fb->gfx, 0x200000u);
-			if (!rc)
-				writel(0u, fb->gfx + AE350_G3D_TEX_CFG);
-			rel_rc = ae350_gfx3d_release(fb);
-			return rc ? rc : rel_rc;
+			mutex_lock(&fb->gfx3d_lock);
+			ctx->tex_valid = false;
+			ctx->tex_cfg = 0u;
+			ctx->tex_count = 0u;
+			if (fb->tmem_owner == ctx)
+				fb->tmem_owner = NULL;
+			mutex_unlock(&fb->gfx3d_lock);
+			return 0;
 		}
 		if ((req.rgb565_ptr >> 32) != 0)
 			return -EFAULT;
@@ -722,127 +886,43 @@ static long ae350_gfx3d_ioctl(struct file *filp, unsigned int cmd,
 		}
 		lw = ilog2(req.width);
 		lh = ilog2(req.height);
-		ae350_gfx3d_acquire(fb);
-		rc = ae350_gfx3d_wait(fb->gfx, 0x200000u);
-		if (!rc) {
-			u32 cfg = AE350_G3D_TEX_EN |
-				  (req.bilinear ? AE350_G3D_BILINEAR_EN : 0u) |
-				  ((req.wrap_u & 3u) << 2) |
-				  ((req.wrap_v & 3u) << 4) |
-				  ((lw & 0xFu) << 7) |
-				  ((lh & 0xFu) << 11);
-			writel(cfg, fb->gfx + AE350_G3D_TEX_CFG);
-			writel(0u, fb->gfx + AE350_G3D_TMEM_ADDR);
-			for (i = 0; i < count; i++) {
-				u16 p = buf[i];
-				u32 r5 = (p >> 11) & 0x1Fu;
-				u32 g6 = (p >> 5) & 0x3Fu;
-				u32 b5 = p & 0x1Fu;
-				u32 r8 = (r5 << 3) | (r5 >> 2);
-				u32 g8 = (g6 << 2) | (g6 >> 4);
-				u32 b8 = (b5 << 3) | (b5 >> 2);
-				writel(0xFF000000u | (r8 << 16) | (g8 << 8) | b8,
-				       fb->gfx + AE350_G3D_TMEM_DATA);
-			}
+		cfg = AE350_G3D_TEX_EN |
+		      (req.bilinear ? AE350_G3D_BILINEAR_EN : 0u) |
+		      ((req.wrap_u & 3u) << 2) |
+		      ((req.wrap_v & 3u) << 4) |
+		      ((lw & 0xFu) << 7) |
+		      ((lh & 0xFu) << 11);
+
+		mutex_lock(&fb->gfx3d_lock);
+		for (i = 0; i < count; i++) {
+			u16 p = buf[i];
+			u32 r5 = (p >> 11) & 0x1Fu;
+			u32 g6 = (p >> 5) & 0x3Fu;
+			u32 b5 = p & 0x1Fu;
+			u32 r8 = (r5 << 3) | (r5 >> 2);
+			u32 g8 = (g6 << 2) | (g6 >> 4);
+			u32 b8 = (b5 << 3) | (b5 >> 2);
+			ctx->tmem_shadow[i] = 0xFF000000u | (r8 << 16) | (g8 << 8) | b8;
 		}
-		rel_rc = ae350_gfx3d_release(fb);
+		ctx->tex_count = count;
+		ctx->tex_cfg = cfg;
+		ctx->tex_valid = true;
+		if (fb->tmem_owner == ctx)
+			fb->tmem_owner = NULL;
+		mutex_unlock(&fb->gfx3d_lock);
 		kfree(buf);
-		return rc ? rc : rel_rc;
-	}
-	case AE350_GFX3D_IOC_SUBMIT: {
-		struct ae350_gfx3d_submit req;
-		struct ae350_gfx3d_tri *chunk;
-		const struct ae350_gfx3d_tri __user *user_tris;
-		u32 stride_px, done = 0, submitted = 0;
-		u32 last_z_cfg = 0xFFFFFFFFu, last_tex_cfg = 0xFFFFFFFFu;
-		int rc = 0, rel_rc;
-
-		if (copy_from_user(&req, argp, sizeof(req)))
-			return -EFAULT;
-		if (!req.width || !req.height ||
-		    req.width > AE350_GFX3D_MAX_W ||
-		    req.height > AE350_GFX3D_MAX_H ||
-		    req.count > AE350_GFX3D_MAX_BATCH)
-			return -EINVAL;
-		if (req.count == 0) {
-			req.pixels_out = readl(fb->gfx + AE350_G3D_PIXELS_OUT);
-			if (copy_to_user(argp, &req, sizeof(req)))
-				return -EFAULT;
-			return 0;
-		}
-		if (!req.tris_ptr || (req.tris_ptr >> 32) != 0)
-			return -EFAULT;
-		user_tris = u64_to_user_ptr(req.tris_ptr);
-		chunk = kmalloc_array(64u, sizeof(*chunk), GFP_KERNEL);
-		if (!chunk)
-			return -ENOMEM;
-
-		stride_px = ALIGN(req.width, 16u);
-		ae350_gfx3d_acquire(fb);
-		rc = ae350_gfx3d_wait(fb->gfx, 0x200000u);
-		if (rc)
-			goto out_submit_release;
-
-		ae350_gfx3d_init_shader(fb->gfx);
-		writel((u32)fb->gfx3d_color_dma, fb->gfx + AE350_G3D_FB_ADDR);
-		writel(stride_px, fb->gfx + AE350_G3D_FB_STRIDE);
-		writel((u32)fb->gfx3d_z_dma, fb->gfx + AE350_G3D_ZBUF_ADDR);
-		fb->gfx3d_stride_px = stride_px;
-
-		while (done < req.count) {
-			u32 n = min_t(u32, req.count - done, 64u);
-			u32 i, j;
-
-			if (copy_from_user(chunk, user_tris + done,
-					   n * sizeof(*chunk))) {
-				rc = -EFAULT;
-				goto out_submit_release;
-			}
-			for (i = 0; i < n; i++) {
-				rc = ae350_gfx3d_wait(fb->gfx, 0x200000u);
-				if (rc)
-					goto out_submit_release;
-				if (chunk[i].z_cfg != last_z_cfg) {
-					writel(chunk[i].z_cfg,
-					       fb->gfx + AE350_G3D_Z_CFG);
-					last_z_cfg = chunk[i].z_cfg;
-				}
-				if (chunk[i].tex_cfg != last_tex_cfg) {
-					writel(chunk[i].tex_cfg,
-					       fb->gfx + AE350_G3D_TEX_CFG);
-					last_tex_cfg = chunk[i].tex_cfg;
-				}
-				for (j = 0; j < 24u; j++)
-					writel(chunk[i].words[j],
-					       fb->gfx + AE350_G3D_TRI_BASE + 4u * j);
-				writel(1u, fb->gfx + AE350_G3D_CTRL);
-				submitted++;
-				if ((submitted & 31u) == 0u)
-					cond_resched();
-			}
-			done += n;
-		}
-		rc = ae350_gfx3d_wait(fb->gfx, 0x200000u);
-		if (!rc)
-			req.pixels_out = readl(fb->gfx + AE350_G3D_PIXELS_OUT);
-
-out_submit_release:
-		rel_rc = ae350_gfx3d_release(fb);
-		kfree(chunk);
-		if (rc)
-			return rc;
-		if (rel_rc)
-			return rel_rc;
-		if (copy_to_user(argp, &req, sizeof(req)))
-			return -EFAULT;
 		return 0;
 	}
-	case AE350_GFX3D_IOC_READBACK: {
-		struct ae350_gfx3d_readback req;
-		u8 __user *dst_user;
-		u16 *row565 = NULL;
-		u32 stride_px, y, x;
-		int rc;
+	case AE350_GFX3D_IOC_SUBMIT_CMDLIST: {
+		struct ae350_gfx3d_submit_cmdlist req;
+		void __iomem *gfx;
+		u32 *cmd_ring;
+		u32 *tail;
+		u32 end_off = 0, total_bytes = 0, stride_bytes;
+		u32 slot = READ_ONCE(fb->active_slot);
+		u32 st = 0, polls = 0;
+		unsigned long irq_flags, deadline;
+		int rc = 0;
 
 		if (copy_from_user(&req, argp, sizeof(req)))
 			return -EFAULT;
@@ -850,54 +930,160 @@ out_submit_release:
 		    req.width > AE350_GFX3D_MAX_W ||
 		    req.height > AE350_GFX3D_MAX_H)
 			return -EINVAL;
-		if (req.fmt != AE350_GFX3D_READBACK_RGB565 &&
-		    req.fmt != AE350_GFX3D_READBACK_XRGB8888)
+		if (!req.cmd_bytes || (req.cmd_bytes & 31u) ||
+		    req.cmd_bytes > AE350_GFX3D_USER_CMD_MAX_BYTES)
 			return -EINVAL;
-		if (req.dst_stride < req.width * (req.fmt == AE350_GFX3D_READBACK_RGB565 ? 2u : 4u))
+		if ((req.flags & ~AE350_GFX3D_SUBMIT_DIRECT_EXCLUSIVE) ||
+		    req.present_en > 1u || req.reserved != 0u)
 			return -EINVAL;
-		if (!req.dst_ptr || (req.dst_ptr >> 32) != 0)
+		if (!req.cmd_ptr || (req.cmd_ptr >> 32) != 0)
 			return -EFAULT;
-		dst_user = u64_to_user_ptr(req.dst_ptr);
-		if (req.fmt == AE350_GFX3D_READBACK_RGB565) {
-			row565 = kmalloc_array(req.width, sizeof(u16), GFP_KERNEL);
-			if (!row565)
-				return -ENOMEM;
+		if (req.present_en == 1u) {
+			if (!(req.flags & AE350_GFX3D_SUBMIT_DIRECT_EXCLUSIVE))
+				return -EACCES;
+			if (fb->format != AE350_FMT_RGB565 ||
+			    !req.present_w || !req.present_h)
+				return -EINVAL;
+			if (req.present_src_x > req.width ||
+			    req.present_w > req.width - req.present_src_x ||
+			    req.present_src_y > req.height ||
+			    req.present_h > req.height - req.present_src_y)
+				return -EINVAL;
+			if (req.present_dst_x > fb->width ||
+			    req.present_w > fb->width - req.present_dst_x ||
+			    req.present_dst_y > fb->height ||
+			    req.present_h > fb->height - req.present_dst_y)
+				return -EINVAL;
 		}
 
-		stride_px = ALIGN(req.width, 16u);
+		stride_bytes = ALIGN(req.width, 16u) * 2u;
+		cmd_ring = (u32 *)fb->gfx3d_cmd_cpu;
+
+		/* Hold gfx3d_lock from copy_from_user through completion (no TOCTOU). */
 		mutex_lock(&fb->gfx3d_lock);
-		rc = ae350_gfx3d_wait(fb->gfx, 0x200000u);
-		if (!rc) {
-			const u32 *src = (const u32 *)fb->gfx3d_color_cpu;
-
-			ae350_cache_inval_range((u32)(uintptr_t)fb->gfx3d_color_cpu,
-						stride_px * req.height * 4u);
-			for (y = 0; y < req.height; y++) {
-				const u32 *src_row = src + y * stride_px;
-				u8 __user *dst_row = dst_user + (size_t)y * req.dst_stride;
-
-				if (req.fmt == AE350_GFX3D_READBACK_XRGB8888) {
-					if (copy_to_user(dst_row, src_row, req.width * 4u)) {
-						rc = -EFAULT;
-						break;
-					}
-				} else {
-					for (x = 0; x < req.width; x++) {
-						u32 p = src_row[x];
-						row565[x] = (u16)(((p >> 8) & 0xF800u) |
-								  ((p >> 5) & 0x07E0u) |
-								  ((p >> 3) & 0x001Fu));
-					}
-					if (copy_to_user(dst_row, row565, req.width * 2u)) {
-						rc = -EFAULT;
-						break;
-					}
-				}
-			}
+		gfx = READ_ONCE(fb->gfx);
+		if (copy_from_user((u8 *)cmd_ring + 32u,
+				   u64_to_user_ptr(req.cmd_ptr),
+				   req.cmd_bytes)) {
+			rc = -EFAULT;
+			goto out_unlock;
 		}
+		rc = ae350_gfx3d_validate_user_cmdlist(cmd_ring, req.cmd_bytes,
+						       req.width, req.height,
+						       &end_off);
+		if (rc)
+			goto out_unlock;
+
+		/* Kernel-owned prefix: CMD_SET_TARGET targeting this fd's private buffers. */
+		cmd_ring[0] = 1u | ((req.width & 0xFFFu) << 8) |
+			      ((req.height & 0xFFFu) << 20);
+		cmd_ring[1] = (u32)ctx->color_dma;
+		cmd_ring[2] = stride_bytes;
+		cmd_ring[3] = (u32)ctx->z_dma;
+		cmd_ring[4] = stride_bytes;
+		cmd_ring[5] = 0x27u; /* Z_TEST | Z_WRITE | LESS | COLOR_WR */
+		cmd_ring[6] = ctx->tex_valid ? (ctx->tex_cfg & 0x01FFFFFFu) : 0u;
+		cmd_ring[7] = 0xFF000000u;
+
+		/* Kernel-owned tail starting at end_off (overwrites any user CMD_END). */
+		tail = cmd_ring + (end_off >> 2);
+		if (req.present_en == 1u) {
+			slot = READ_ONCE(fb->active_slot);
+			tail[0] = 5u; /* CMD_BLIT_RGB565 */
+			tail[1] = (u32)ctx->color_dma;
+			tail[2] = stride_bytes;
+			tail[3] = (u32)fb->dma[slot];
+			tail[4] = fb->stride;
+			tail[5] = (req.present_dst_x & 0xFFFFu) |
+				  ((req.present_dst_y & 0xFFFFu) << 16);
+			tail[6] = (req.present_w & 0xFFFFu) |
+				  ((req.present_h & 0xFFFFu) << 16);
+			tail[7] = (req.present_src_x & 0xFFFFu) |
+				  ((req.present_src_y & 0xFFFFu) << 16);
+			memset(tail + 8, 0, 32u);
+			total_bytes = end_off + 64u;
+		} else {
+			memset(tail, 0, 32u);
+			total_bytes = end_off + 32u;
+		}
+
+		ae350_cache_clean_range((u32)(uintptr_t)cmd_ring, total_bytes);
+		if (req.present_en == 1u)
+			ae350_fb_clean_rect(fb, req.present_dst_x,
+					    req.present_dst_y + slot * fb->height,
+					    req.present_w, req.present_h);
+
+		spin_lock_irqsave(&fb->gfx_lock, irq_flags);
+		atomic_set(&fb->gfx3d_active, 1);
+		spin_unlock_irqrestore(&fb->gfx_lock, irq_flags);
+
+		rc = ae350_gfx2d_wait_idle(gfx, 0x200000u);
+		if (!rc)
+			rc = ae350_gfx3d_wait_idle(gfx, 0x200000u);
+		if (rc) {
+			dev_err_ratelimited(fb->dev,
+				"gfx3d pre-launch idle err rc=%d g2d_st=%08x g3d_st=%08x\n",
+				rc, readl(gfx + AE350_G_STATUS),
+				readl(gfx + AE350_G3D_STATUS));
+			goto out_resume_2d;
+		}
+
+		ae350_gfx3d_load_tmem(fb, ctx);
+
+		writel((u32)fb->gfx3d_cmd_dma, gfx + AE350_G3D_CMD_ADDR);
+		writel(total_bytes, gfx + AE350_G3D_CMD_BYTES);
+		writel(1u, gfx + AE350_G3D_CTRL);
+
+		deadline = jiffies + msecs_to_jiffies(2000u);
+		for (;;) {
+			st = readl(gfx + AE350_G3D_STATUS);
+			if (!(st & AE350_G3D_STATUS_BUSY))
+				break;
+			if (time_after(jiffies, deadline)) {
+				rc = -ETIMEDOUT;
+				break;
+			}
+			cpu_relax();
+			if ((++polls & 1023u) == 0u)
+				cond_resched();
+		}
+		if (!rc && (st & AE350_G3D_STATUS_ERR_PARAM))
+			rc = -EIO;
+		if (rc) {
+			dev_err_ratelimited(fb->dev,
+				"gfx3d submit err rc=%d st=%08x cmd_dma=%08x total=%u end_off=%u user_bytes=%u wh=%ux%u col=%08x z=%08x hw_cmd=%08x/%u px=%u cyc=%u w0=%08x w1=%08x w8=%08x w16=%08x\n",
+				rc, st, (u32)fb->gfx3d_cmd_dma, total_bytes, end_off,
+				req.cmd_bytes, req.width, req.height,
+				(u32)ctx->color_dma, (u32)ctx->z_dma,
+				readl(gfx + AE350_G3D_CMD_ADDR),
+				readl(gfx + AE350_G3D_CMD_BYTES),
+				readl(gfx + AE350_G3D_PIXELS_OUT),
+				readl(gfx + AE350_G3D_CYCLES),
+				cmd_ring[0], cmd_ring[1], cmd_ring[8], cmd_ring[16]);
+			goto out_resume_2d;
+		}
+
+		req.pixels_out = readl(gfx + AE350_G3D_PIXELS_OUT);
+		req.hw_cycles = readl(gfx + AE350_G3D_CYCLES);
+
+		ae350_cache_inval_range((u32)(uintptr_t)ctx->color_cpu,
+					stride_bytes * req.height);
+		if (req.present_en == 1u)
+			ae350_fb_inval_rect(fb, req.present_dst_x,
+					    req.present_dst_y + slot * fb->height,
+					    req.present_w, req.present_h);
+
+out_resume_2d:
+		spin_lock_irqsave(&fb->gfx_lock, irq_flags);
+		atomic_set(&fb->gfx3d_active, 0);
+		spin_unlock_irqrestore(&fb->gfx_lock, irq_flags);
+out_unlock:
 		mutex_unlock(&fb->gfx3d_lock);
-		kfree(row565);
-		return rc;
+		if (rc)
+			return rc;
+		if (copy_to_user(argp, &req, sizeof(req)))
+			return -EFAULT;
+		return 0;
 	}
 	default:
 		return -ENOTTY;
@@ -906,6 +1092,9 @@ out_submit_release:
 
 static const struct file_operations ae350_gfx3d_fops = {
 	.owner = THIS_MODULE,
+	.open = ae350_gfx3d_open,
+	.release = ae350_gfx3d_release,
+	.mmap = ae350_gfx3d_mmap,
 	.unlocked_ioctl = ae350_gfx3d_ioctl,
 	.llseek = noop_llseek,
 };
@@ -955,6 +1144,7 @@ static int ae350_fb_probe(struct platform_device *pdev)
 	if (!info)
 		return -ENOMEM;
 	fb = info->par;
+	fb->dev = dev;
 	fb->info = info;
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	fb->csr = devm_ioremap_resource(dev, res);
@@ -1094,35 +1284,37 @@ static int ae350_fb_probe(struct platform_device *pdev)
 			fb->gfx = NULL;
 	}
 	if (fb->gfx) {
-		fb->gfx3d_color_bytes = PAGE_ALIGN(AE350_GFX3D_MAX_W * AE350_GFX3D_MAX_H * 4u);
-		fb->gfx3d_z_bytes = PAGE_ALIGN(AE350_GFX3D_MAX_W * AE350_GFX3D_MAX_H * 2u);
-		fb->gfx3d_color_cpu = dma_alloc_coherent(dev, fb->gfx3d_color_bytes,
-							 &fb->gfx3d_color_dma, GFP_KERNEL);
-		fb->gfx3d_z_cpu = dma_alloc_coherent(dev, fb->gfx3d_z_bytes,
-						     &fb->gfx3d_z_dma, GFP_KERNEL);
-		if (!fb->gfx3d_color_cpu || !fb->gfx3d_z_cpu ||
-		    fb->gfx3d_color_dma < 4096 || (fb->gfx3d_color_dma & 31u) ||
-		    fb->gfx3d_color_dma > 0x40000000u - fb->gfx3d_color_bytes ||
-		    fb->gfx3d_z_dma < 4096 || (fb->gfx3d_z_dma & 31u) ||
-		    fb->gfx3d_z_dma > 0x40000000u - fb->gfx3d_z_bytes) {
-			ret = (!fb->gfx3d_color_cpu || !fb->gfx3d_z_cpu) ? -ENOMEM : -EINVAL;
-			goto free1;
+		u32 g3d_st = readl(fb->gfx + AE350_G3D_STATUS);
+
+		fb->gfx3d_hw_version = AE350_G3D_STATUS_VERSION(g3d_st);
+		if (fb->gfx3d_hw_version != AE350_G3D_ABI_VERSION_HW) {
+			dev_warn(dev,
+				 "unexpected GFX3D HW version %u (expected %u); skipping /dev/ae350-gfx3d\n",
+				 fb->gfx3d_hw_version, AE350_G3D_ABI_VERSION_HW);
+		} else {
+			fb->gfx3d_cmd_bytes = PAGE_ALIGN(AE350_GFX3D_CMD_MAX_BYTES);
+			fb->gfx3d_cmd_cpu = dma_alloc_coherent(dev, fb->gfx3d_cmd_bytes,
+							       &fb->gfx3d_cmd_dma,
+							       GFP_KERNEL);
+			if (!fb->gfx3d_cmd_cpu ||
+			    fb->gfx3d_cmd_dma < 4096 || (fb->gfx3d_cmd_dma & 31u) ||
+			    fb->gfx3d_cmd_dma > 0x40000000u - fb->gfx3d_cmd_bytes) {
+				ret = !fb->gfx3d_cmd_cpu ? -ENOMEM : -EINVAL;
+				goto free1;
+			}
+			memset(fb->gfx3d_cmd_cpu, 0, fb->gfx3d_cmd_bytes);
+			ae350_cache_clean_range((u32)(uintptr_t)fb->gfx3d_cmd_cpu,
+						fb->gfx3d_cmd_bytes);
+			fb->gfx3d_misc.minor = MISC_DYNAMIC_MINOR;
+			fb->gfx3d_misc.name = "ae350-gfx3d";
+			fb->gfx3d_misc.fops = &ae350_gfx3d_fops;
+			fb->gfx3d_misc.parent = dev;
+			fb->gfx3d_misc.mode = 0666;
+			ret = misc_register(&fb->gfx3d_misc);
+			if (ret)
+				goto free1;
+			fb->gfx3d_registered = true;
 		}
-		memset(fb->gfx3d_color_cpu, 0, fb->gfx3d_color_bytes);
-		memset(fb->gfx3d_z_cpu, 0xff, fb->gfx3d_z_bytes);
-		ae350_cache_clean_range((u32)(uintptr_t)fb->gfx3d_color_cpu,
-					fb->gfx3d_color_bytes);
-		ae350_cache_clean_range((u32)(uintptr_t)fb->gfx3d_z_cpu,
-					fb->gfx3d_z_bytes);
-		fb->gfx3d_misc.minor = MISC_DYNAMIC_MINOR;
-		fb->gfx3d_misc.name = "ae350-gfx3d";
-		fb->gfx3d_misc.fops = &ae350_gfx3d_fops;
-		fb->gfx3d_misc.parent = dev;
-		fb->gfx3d_misc.mode = 0666;
-		ret = misc_register(&fb->gfx3d_misc);
-		if (ret)
-			goto free1;
-		fb->gfx3d_registered = true;
 	}
 	info->screen_buffer = fb->cpu[0];
 	info->screen_size = fb->frame_bytes * 2;
@@ -1183,18 +1375,15 @@ static int ae350_fb_probe(struct platform_device *pdev)
 		  (fb->format == AE350_FMT_RGB888 ? "RGB888" :
 		   (fb->format == AE350_FMT_XRGB1555 ? "XRGB1555" : "RGB565"))),
 		 (u32)fb->dma[0], fb->gfx ? " (gfx2d accel)" : "",
-		 fb->gfx3d_registered ? " (/dev/ae350-gfx3d)" : "");
+		 fb->gfx3d_registered ? " (/dev/ae350-gfx3d v2)" : "");
 	return 0;
 
 free1:
 	if (fb->gfx3d_registered)
 		misc_deregister(&fb->gfx3d_misc);
-	if (fb->gfx3d_z_cpu)
-		dma_free_coherent(dev, fb->gfx3d_z_bytes, fb->gfx3d_z_cpu,
-				  fb->gfx3d_z_dma);
-	if (fb->gfx3d_color_cpu)
-		dma_free_coherent(dev, fb->gfx3d_color_bytes,
-				  fb->gfx3d_color_cpu, fb->gfx3d_color_dma);
+	if (fb->gfx3d_cmd_cpu)
+		dma_free_coherent(dev, fb->gfx3d_cmd_bytes,
+				  fb->gfx3d_cmd_cpu, fb->gfx3d_cmd_dma);
 	if (fb->scratch)
 		dma_free_coherent(dev, fb->scratch_size, fb->scratch,
 				  fb->scratch_dma);

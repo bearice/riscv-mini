@@ -267,6 +267,7 @@ class AE350Fabric(LiteXModule):
         gfx2d_ok = gfx2d.ok if gfx2d is not None else 0
         gfx2d_rdata = gfx2d.rdata if gfx2d is not None else 0
         qspi_page = Signal()
+        addr_q.attr.add(("syn_maxfan", 16))
         self.comb += qspi_page.eq(addr_q[12:] == (amap.SPI_BASE >> 12))
         sd_ok = sd.ok if sd is not None else 0
         sd_rdata = sd.rdata if sd is not None else 0
@@ -328,6 +329,10 @@ class AE350Fabric(LiteXModule):
         diag_off = Signal(12)
         diag_off.attr.update({('syn_keep', 1), ('syn_preserve', 1)})
         self.sync += If(cpu.apb_select & ~cpu.apb_enable, diag_off.eq(cpu.apb_addr[:12]))
+        if gfx2d is not None:
+            gfx2d_off = Signal(12, name="gfx2d_apb_off")
+            gfx2d_off.attr.update({('syn_keep', 1), ('syn_preserve', 1)})
+            self.sync += If(cpu.apb_select & ~cpu.apb_enable, gfx2d_off.eq(cpu.apb_addr[:12]))
         self.comb += [
             sys_data.eq(0), irq_data.eq(0), dma_data.eq(0), ddr_data.eq(0),
             Case(off, {
@@ -431,7 +436,10 @@ class AE350Fabric(LiteXModule):
             self.audio.tx_selected.eq(legal & audio),
             self.audio.rx_selected.eq(legal & mic),
         ]
-        self.comb += [self.qspi.off.eq(off), self.qspi.write.eq(write_q),
+        qspi_off = Signal(12, name="qspi_apb_off")
+        qspi_off.attr.update({('syn_keep', 1), ('syn_preserve', 1)})
+        self.sync += If(cpu.apb_select & ~cpu.apb_enable, qspi_off.eq(cpu.apb_addr[:12]))
+        self.comb += [self.qspi.off.eq(qspi_off), self.qspi.write.eq(write_q),
                       self.qspi.wdata.eq(wdata_q), self.qspi.commit.eq(commit),
                       self.qspi.selected.eq(legal & qspi_page)]
         if sd is not None:
@@ -441,7 +449,7 @@ class AE350Fabric(LiteXModule):
             self.comb += [video.off.eq(off), video.write.eq(write_q), video.wdata.eq(wdata_q),
                           video.commit.eq(commit), video.selected.eq(legal & video_page)]
         if gfx2d is not None:
-            self.comb += [gfx2d.off.eq(off), gfx2d.write.eq(write_q), gfx2d.wdata.eq(wdata_q),
+            self.comb += [gfx2d.off.eq(gfx2d_off), gfx2d.write.eq(write_q), gfx2d.wdata.eq(wdata_q),
                           gfx2d.commit.eq(commit), gfx2d.selected.eq(legal & gfx2d_page)]
         self.sync += [
             If(~cpu.apb_select,

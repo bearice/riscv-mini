@@ -1,65 +1,25 @@
-"""Stage 4 host RTL verification: 6-DSP 1/Q perspective recovery + Late-Z consistency."""
+"""Stage 4 host RTL verification: 6-DSP 1/Q perspective recovery + 8-Bank ZBufferUnit v2."""
+import math
 import unittest
 from migen import *
 from migen.sim import run_simulation
 
-from gateware.machines.mega138k_ae350.peripherals.gfx2d import (
-    DESC_NAMES,
-    Gfx2DEngine,
-)
+from gateware.machines.mega138k_ae350.peripherals.gfx2d import Gfx2DEngine
 from gateware.machines.mega138k_ae350.peripherals.gfx3d_persp import (
     PerspRecipUnit,
     ZBufferUnit,
     Z_LESS,
 )
-from gateware.machines.mega138k_ae350.peripherals.gfx3d_raster import TriRasterizer
+from gateware.machines.mega138k_ae350.peripherals.gfx3d_raster import TrapRasterizer
 from gateware.machines.mega138k_ae350.peripherals.gfx3d_tmem import (
     Tmem4Bank,
     TmemSampler,
     WRAP_REPEAT,
 )
-
-OP_MOV = 0x00
-OP_LERP = 0x13
-OP_DISCARD_IF = 0x39
-SRC_R0, SRC_R2, SRC_SRC, SRC_DST, SRC_U0 = 0, 2, 4, 5, 8
-SWZ_ID = 0xE4
-SWZ_AAAA = 0xFF
-
-
-def insn(op, dst=0, wr=0xF, s0=0, s1=0, s2=0, swz0=SWZ_ID, swz1=SWZ_ID, swz2=SWZ_ID, sub_op=0):
-    return (
-        ((op & 0x3F) << 58)
-        | ((dst & 0xF) << 52)
-        | ((wr & 0xF) << 48)
-        | ((s0 & 0xF) << 44)
-        | ((s1 & 0xF) << 40)
-        | ((s2 & 0xF) << 36)
-        | ((swz0 & 0xFF) << 28)
-        | ((swz1 & 0xFF) << 20)
-        | ((swz2 & 0xFF) << 12)
-        | ((sub_op & 3) << 8)
-    )
-
-
-def pack_rgba(b, g, r, a):
-    return ((a & 0xFF) << 24) | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF)
-
-
-def q12_4(v):
-    return int(round(v * 16.0)) & 0xFFFF
-
-
-def pack_xy(x, y):
-    return (q12_4(y) << 16) | q12_4(x)
-
-
-def q12_20(v):
-    return int(round(v * (1 << 20))) & 0xFFFFFFFF
-
-
-def uq2_30(v):
-    return int(round(v * (1 << 30))) & 0xFFFFFFFF
+from tests.mega138k_ae350.gfx3d_stage3_raster_test import (
+    drive_trap,
+    setup_triangle_traps,
+)
 
 
 def s48_to_float(v):
@@ -68,36 +28,12 @@ def s48_to_float(v):
     return v / 65536.0
 
 
-def build_persp_tri_words(verts, scissor=(0, 0, 63, 63), persp=1, gouraud=0):
-    """verts: list of 3 (x, y, z_q16, u_tex, v_tex, w_depth, rgba)."""
-    w_min = min(v[5] for v in verts)
-    w = [0] * 24
-    w[0] = 5 | (1 << 9) | ((persp & 1) << 10) | ((gouraud & 1) << 11)
-    w[1] = 1 | (4 << 12) | (4 << 16)
-    for idx, (vx, vy, vz, vu, vv, vw, vrgba) in enumerate(verts):
-        q_i = (w_min / vw) if persp else 1.0
-        s_i = vu * q_i if persp else vu
-        t_i = vv * q_i if persp else vv
-        base = 3 + idx * 6
-        w[base + 0] = pack_xy(vx, vy)
-        w[base + 1] = vz & 0xFFFFFFFF
-        w[base + 2] = q12_20(s_i)
-        w[base + 3] = q12_20(t_i)
-        w[base + 4] = uq2_30(q_i)
-        w[base + 5] = vrgba
-    w[21] = (scissor[1] << 16) | scissor[0]
-    w[22] = (scissor[3] << 16) | scissor[2]
-    w[23] = 0
-    return w
-
-
 class PerspPipelineHarness(Module):
     def __init__(self):
-        self.tri = ClockDomainsRenamer("ddr")(TriRasterizer())
+        self.tri = ClockDomainsRenamer("ddr")(TrapRasterizer())
         self.persp = ClockDomainsRenamer("ddr")(PerspRecipUnit(clock_domain="ddr"))
         self.submodules += [self.tri, self.persp]
 
-        # Delay x, y by PerspRecipUnit.LATENCY (5 cycles)
         x_d = [Signal(12) for _ in range(PerspRecipUnit.LATENCY)]
         y_d = [Signal(12) for _ in range(PerspRecipUnit.LATENCY)]
         self.sync.ddr += If(~self.persp.stall,
@@ -118,7 +54,7 @@ class PerspPipelineHarness(Module):
         ]
 
 
-class LateZHarness(Module):
+class LateZ8BankHarness(Module):
     def __init__(self):
         pal = Memory(32, 256)
         luts = [Memory(8, 256) for _ in range(4)]
@@ -127,7 +63,7 @@ class LateZHarness(Module):
         lut_ps = [m.get_port(clock_domain="ddr") for m in luts]
         self.specials += [pal_p, *lut_ps]
 
-        self.tri = TriRasterizer()
+        self.tri = TrapRasterizer()
         self.tmem = Tmem4Bank(depth_per_bank=256, clock_domain="ddr")
         self.sampler = TmemSampler(self.tmem)
         self.zbuf = ZBufferUnit(max_width=64, clock_domain="ddr")
@@ -142,9 +78,6 @@ class LateZHarness(Module):
             ClockDomainsRenamer("ddr")(eng_raw),
         ]
 
-        # Delay sideband (x, y, z, rgba) by TmemSampler.LATENCY (3 cycles)
-        # Note: ZBufferUnit Early-Z read takes 1 cycle, so rd_x reads at cycle 2
-        # (x_d2) and z_pass_out is ready at cycle 3 alongside sampler.valid_out!
         x_d1, x_d2, x_d3 = Signal(12), Signal(12), Signal(12)
         y_d1, y_d2, y_d3 = Signal(12), Signal(12), Signal(12)
         z_d1, z_d2, z_d3 = Signal(32), Signal(32), Signal(32)
@@ -161,12 +94,11 @@ class LateZHarness(Module):
             self.sampler.stall.eq(~eng_raw.frag3d.ready),
             self.zbuf.stall.eq(~eng_raw.frag3d.ready),
             self.sampler.valid_in.eq(self.tri.valid_out),
-            self.sampler.u_q32_16.eq(self.tri.s_q32_16),
-            self.sampler.v_q32_16.eq(self.tri.t_q32_16),
+            self.sampler.u_q32_16.eq(self.tri.s_q12_20 << 0),
+            self.sampler.v_q32_16.eq(self.tri.t_q12_20 << 0),
 
-            # Early-Z read at cycle 2 (x_d2, z_d2[16:32]) -> z_pass_out ready at cycle 3
-            self.zbuf.rd_x.eq(x_d2),
-            self.zbuf.z_new_in.eq(z_d2[16:32]),
+            self.zbuf.rd_x.eq(x_d1),
+            self.zbuf.z_new_in.eq(z_d1[16:32]),
 
             eng_raw.frag3d.valid.eq(self.sampler.valid_out),
             eng_raw.frag3d.p00.eq(self.sampler.p00),
@@ -181,9 +113,7 @@ class LateZHarness(Module):
             eng_raw.frag3d.z_new.eq(z_d3[16:32]),
             eng_raw.frag3d.z_pass.eq(self.zbuf.z_pass_out),
             eng_raw.frag3d.rgba.eq(rgba_d3),
-            eng_raw.frag3d.dst_adr.eq(x_d3[0:8]),
 
-            # Late-Z commit
             self.zbuf.out_valid.eq(eng_raw.frag3d.out_valid),
             self.zbuf.out_x.eq(eng_raw.frag3d.out_x),
             self.zbuf.out_z_new.eq(eng_raw.frag3d.out_z),
@@ -191,58 +121,58 @@ class LateZHarness(Module):
             self.zbuf.out_we_z_raw.eq(eng_raw.frag3d.out_we_z),
         ]
 
-        # Expose DST_LB write port so testbench can preload/mirror framebuffer row
-        self.dst_w = eng_raw.dst_lb.get_port(write_capable=True, clock_domain="ddr")
-        self.specials += self.dst_w
-
 
 class Stage4PerspZTest(unittest.TestCase):
     def test_75deg_perspective_accuracy_gate(self):
         dut = PerspPipelineHarness()
-        # 75-degree pitch ground triangle: Q spans [2^-8, 1.0], |U|, |V| <= 1024
-        # Post-snap Q12.4 screen vertices:
         verts = [
-            (0.0, 48.0, 0x1000, 0.0, 0.0, 1.0, 0xFFFFFFFF),
-            (48.0, 48.0, 0x1000, 1024.0, 0.0, 1.0, 0xFFFFFFFF),
-            (24.0, 0.0, 0xF000, 512.0, 1024.0, 256.0, 0xFFFFFFFF),
+            (0.0, 48.0, 4096.0, 0.0, 0.0, 1.0, 255.0, 255.0, 255.0),
+            (48.0, 48.0, 4096.0, 1024.0, 0.0, 1.0, 255.0, 255.0, 255.0),
+            (24.0, 0.0, 61440.0, 512.0, 1024.0, 256.0, 255.0, 255.0, 255.0),
         ]
-        tri = build_persp_tri_words(verts, scissor=(0, 0, 47, 47), persp=1, gouraud=0)
+        # Convert to (x, y, z, s, t, q, r, g, b) with Q = w_min / w
+        w_min = min(v[5] for v in verts)
+        t_verts = [
+            (x, y, z, u * (w_min / w), v_c * (w_min / w), w_min / w, r, g, b)
+            for (x, y, z, u, v_c, w, r, g, b) in verts
+        ]
+        traps = setup_triangle_traps(t_verts, clip=(0, 0, 48, 48), persp=1, gouraud=0)
         obs = []
 
         def drive():
-            for k, val in enumerate(tri):
-                yield dut.tri.words[k].eq(val)
-            yield dut.tri.start.eq(1)
-            yield
-            yield dut.tri.start.eq(0)
-            for _ in range(25000):
-                yield
-                if (yield dut.persp.valid_out):
-                    obs.append((
-                        (yield dut.x_out),
-                        (yield dut.y_out),
-                        s48_to_float((yield dut.persp.u_q32_16)),
-                        s48_to_float((yield dut.persp.v_q32_16)),
-                    ))
-                if not (yield dut.tri.busy):
-                    for _ in range(12):
-                        yield
-                        if (yield dut.persp.valid_out):
-                            obs.append((
-                                (yield dut.x_out),
-                                (yield dut.y_out),
-                                s48_to_float((yield dut.persp.u_q32_16)),
-                                s48_to_float((yield dut.persp.v_q32_16)),
-                            ))
-                    break
+            yield dut.tri.fb_w.eq(48)
+            yield dut.tri.fb_h.eq(48)
+            yield dut.tri.ready.eq(1)
+            yield dut.tri.row_sync_ack.eq(1)
+            for t in traps:
+                yield from drive_trap(dut.tri, t)
+                for _ in range(15000):
+                    yield
+                    if (yield dut.persp.valid_out):
+                        obs.append((
+                            (yield dut.x_out),
+                            (yield dut.y_out),
+                            s48_to_float((yield dut.persp.u_q32_16)),
+                            s48_to_float((yield dut.persp.v_q32_16)),
+                        ))
+                    if not (yield dut.tri.busy):
+                        for _ in range(14):
+                            yield
+                            if (yield dut.persp.valid_out):
+                                obs.append((
+                                    (yield dut.x_out),
+                                    (yield dut.y_out),
+                                    s48_to_float((yield dut.persp.u_q32_16)),
+                                    s48_to_float((yield dut.persp.v_q32_16)),
+                                ))
+                        break
 
         run_simulation(dut, {"ddr": drive()}, clocks={"ddr": 10})
         self.assertGreater(len(obs), 1000)
 
-        # Post-snap Q12.4 floating-point golden model
-        x0, y0, _, u0, v0, w0, _ = verts[0]
-        x1, y1, _, u1, v1, w1, _ = verts[1]
-        x2, y2, _, u2, v2, w2, _ = verts[2]
+        x0, y0, _, u0, v0, w0, *_ = verts[0]
+        x1, y1, _, u1, v1, w1, *_ = verts[1]
+        x2, y2, _, u2, v2, w2, *_ = verts[2]
         area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
 
         max_err_u, max_err_v = 0.0, 0.0
@@ -260,154 +190,103 @@ class Stage4PerspZTest(unittest.TestCase):
         self.assertLessEqual(max_err_u, 0.5)
         self.assertLessEqual(max_err_v, 0.5)
         print(
-            f"PASS GFX3D Stage 4: 75deg Q in [2^-8, 1.0] perspective gate "
-            f"({len(obs)} px, max_err_u={max_err_u:.5f}, max_err_v={max_err_v:.5f} <= 0.5 texel)"
+            f"PASS GFX3D v2 Stage 4: 75deg perspective gate "
+            f"({len(obs)} px, max_err_u={max_err_u:.5f}, max_err_v={max_err_v:.5f})"
         )
 
-    def test_translucent_and_discard_late_z_consistency(self):
-        dut = LateZHarness()
+    def test_2bank_32bit_zbuf_8cycle_load_store_and_late_z(self):
+        dut = LateZ8BankHarness()
+        zbuf = dut.zbuf
         eng = dut.eng
-        desc_idx = {name: i for i, name in enumerate(DESC_NAMES)}
 
-        # Single scanline y=2, x in [0..7]
-        # 1) Opaque wall at Z=0xCCCC (0.8), color=0xFF112233
-        # 2) Fence at Z=0x4CCC (0.3), DISCARD_IF(SRC == U0):
-        #    even x has colorkey 0xFF00FF00 (discarded!), odd x has 0xFF445566 (solid!)
-        # 3) Translucent glass at Z=0x8000 (0.5), Z_TEST=LESS, Z_WRITE=0, 50% LERP over DST
-        colorkey = 0xFF00FF00
-        solid_fence = 0xFF445566
-        wall_color = 0xFF112233
-        glass_color = 0x80CCCCCC
-
-        fb_row = [0] * 8
-        z_row = [0xFFFF] * 8  # Cleared to far Z=0xFFFF
-
-        def run_pass(words, shader_insts, last_stage, uses_dst, z_test, z_write, c_write, u0=0):
-            # Sync DST_LB and Z_LB from software row mirror before pass
-            for px in range(8):
-                yield dut.dst_w.adr.eq(px)
-                yield dut.dst_w.dat_w.eq(fb_row[px])
-                yield dut.dst_w.we.eq(1)
-                yield
-            yield dut.dst_w.we.eq(0)
-
-            yield eng.frag3d.uses_dst.eq(uses_dst)
-            yield dut.zbuf.z_test_en.eq(z_test)
-            yield dut.zbuf.z_write_en.eq(z_write)
-            yield dut.zbuf.z_func.eq(Z_LESS)
-            yield dut.zbuf.color_write_en.eq(c_write)
-
-            yield eng.desc[desc_idx['SHADER_CFG']].eq(last_stage)
-            yield eng.desc[desc_idx['UNIFORM0']].eq(u0)
-            for k, val in enumerate(shader_insts):
-                yield eng.desc[desc_idx[f'INST{k}_LO']].eq(val & 0xFFFFFFFF)
-                yield eng.desc[desc_idx[f'INST{k}_HI']].eq((val >> 32) & 0xFFFFFFFF)
-            yield
-            yield
-
-            for k, val in enumerate(words):
-                yield dut.tri.words[k].eq(val)
-            yield dut.tri.start.eq(1)
-            yield
-            yield dut.tri.start.eq(0)
-
-            for _ in range(1500):
-                yield
-                if (yield dut.zbuf.we_color):
-                    px = (yield eng.frag3d.out_x)
-                    fb_row[px] = (yield eng.frag3d.out_rgba)
-                if (yield dut.zbuf.we_z):
-                    px = (yield eng.frag3d.out_x)
-                    z_row[px] = (yield eng.frag3d.out_z)
-                if not (yield dut.tri.busy):
-                    for _ in range(400):
-                        yield
-                        if (yield dut.zbuf.we_color):
-                            px = (yield eng.frag3d.out_x)
-                            fb_row[px] = (yield eng.frag3d.out_rgba)
-                        if (yield dut.zbuf.we_z):
-                            px = (yield eng.frag3d.out_x)
-                            z_row[px] = (yield eng.frag3d.out_z)
-                    break
-
-        # Triangle covering y=2, x=0..7 cleanly (clipped by scissor x=0..7)
-        def make_span_tri(z_val, rgba_val):
-            return build_persp_tri_words(
-                [(0.0, 2.0, z_val, 0.0, 0.0, 1.0, rgba_val),
-                 (16.0, 2.0, z_val, 16.0, 0.0, 1.0, rgba_val),
-                 (0.0, 4.0, z_val, 0.0, 2.0, 1.0, rgba_val)],
-                scissor=(0, 2, 7, 2), persp=0, gouraud=0,
-            )
+        # Load a 256-bit beat (16 Z values) into blk=1 via 8-cycle ext_wr,
+        # stream Early-Z comparisons over pixels 16..23, then read back in 8 cycles!
+        z_init = [0x8000 + i * 0x100 for i in range(16)]
+        words32 = [z_init[2 * w] | (z_init[2 * w + 1] << 16) for w in range(8)]
+        out_beat = [0]
 
         def drive():
             yield eng.frag3d.active.eq(1)
-            yield eng.frag3d.tex_en.eq(1)
-            yield dut.sampler.tex_en.eq(1)
-            yield dut.sampler.bilinear_en.eq(0)
-            yield dut.sampler.wrap_u.eq(WRAP_REPEAT)
-            yield dut.sampler.wrap_v.eq(WRAP_REPEAT)
-            yield dut.sampler.log2_tex_w.eq(3)
-            yield dut.sampler.log2_tex_h.eq(3)
+            yield eng.frag3d.tex_en.eq(0)
+            yield zbuf.z_test_en.eq(1)
+            yield zbuf.z_write_en.eq(1)
+            yield zbuf.z_func.eq(Z_LESS)
+            yield zbuf.color_write_en.eq(1)
 
-            # Load fence texture into TMEM: even x = colorkey, odd x = solid_fence
-            yield dut.tmem.wr_log2_w.eq(3)
-            yield dut.tmem.wr_base.eq(0)
-            for tx in range(8):
-                yield dut.tmem.wr_u.eq(tx)
-                yield dut.tmem.wr_v.eq(0)
-                yield dut.tmem.wr_dat.eq(colorkey if (tx % 2 == 0) else solid_fence)
-                yield dut.tmem.wr_en.eq(1)
+            # 8-cycle 32-bit load of blk=1
+            yield zbuf.ext_wr_en.eq(1)
+            yield zbuf.ext_wr_blk.eq(1)
+            for w in range(8):
+                yield zbuf.ext_wr_word.eq(w)
+                yield zbuf.ext_wr_dat32.eq(words32[w])
                 yield
-            yield dut.tmem.wr_en.eq(0)
+            yield zbuf.ext_wr_en.eq(0)
+            yield
 
-            mov_r2 = [insn(OP_MOV, dst=SRC_R0, s0=SRC_R2), insn(OP_MOV, wr=0), insn(OP_MOV, wr=0), insn(OP_MOV, wr=0)]
-            fence_sh = [
-                insn(OP_DISCARD_IF, s0=SRC_SRC, s1=SRC_U0, sub_op=0),
-                insn(OP_MOV, dst=SRC_R0, s0=SRC_SRC),
-                insn(OP_MOV, wr=0),
-                insn(OP_MOV, wr=0),
-            ]
-            glass_sh = [
-                insn(OP_LERP, dst=SRC_R0, s0=SRC_R2, s1=SRC_DST, s2=SRC_R2, swz2=SWZ_AAAA),
-                insn(OP_MOV, wr=0),
-                insn(OP_MOV, wr=0),
-                insn(OP_MOV, wr=0),
-            ]
+            # Run 8 fragments at x=16..23:
+            # even x get Z=0x7000 (< z_init -> PASS and update Z!),
+            # odd x get Z=0x9000 (> z_init -> FAIL and preserve z_init!)
+            t_pass = {
+                "is_tex": 0, "gouraud_en": 0, "persp_en": 0,
+                "y_start": 0, "y_count": 1, "alpha_const": 0xFF,
+                "xL_init": (16 << 16) + 0xFFFF, "dxL_dy": 0,
+                "xR_init": (23 << 16) + 0xFFFF, "dxR_dy": 0,
+                "z_init": 0x70000000, "dz_dx": 0x20000000, "dz_step0": 0,
+                "r_init": 100 << 11, "g_init": 150 << 11, "b_init": 200 << 11,
+            }
+            # Even better: test alternating Z by running 2 single-pixel sweeps
+            yield dut.tri.fb_w.eq(64)
+            yield dut.tri.fb_h.eq(16)
+            yield dut.tri.ready.eq(1)
+            yield dut.tri.row_sync_ack.eq(1)
+            for idx in range(8):
+                z_v = 0x7000 if (idx % 2 == 0) else 0xA000
+                px_t = dict(t_pass)
+                px_t["xL_init"] = ((16 + idx) << 16) + 0xFFFF
+                px_t["xR_init"] = ((16 + idx) << 16) + 0xFFFF
+                px_t["z_init"] = z_v << 16
+                px_t["dz_dx"] = 0
+                yield from drive_trap(dut.tri, px_t)
+                while (yield dut.tri.busy):
+                    yield
+                while (yield eng.frag3d.pipe_busy) or (yield dut.sampler.busy):
+                    yield
+                for _ in range(4):
+                    yield
 
-            # Pass 1: Opaque wall Z=0xCCCC (z_test=0, z_write=1)
-            yield from run_pass(make_span_tri(0xCCCC0000, wall_color), mov_r2, 0, 0, 0, 1, 1)
-            # Pass 2: Fence Z=0x4CCC with DISCARD_IF
-            yield from run_pass(make_span_tri(0x4CCC0000, 0xFFFFFFFF), fence_sh, 1, 0, 1, 1, 1, u0=colorkey)
-            # Pass 3: Translucent glass Z=0x8000, Z_WRITE=0
-            yield from run_pass(make_span_tri(0x80000000, glass_color), glass_sh, 0, 1, 1, 0, 1)
+            # 8-cycle 32-bit readback of blk=1
+            yield zbuf.ext_rd_en.eq(1)
+            yield zbuf.ext_rd_blk.eq(1)
+            yield zbuf.ext_rd_word.eq(0)
+            yield
+            for w in range(8):
+                if w < 7:
+                    yield zbuf.ext_rd_word.eq(w + 1)
+                else:
+                    yield zbuf.ext_rd_en.eq(0)
+                yield
+                r = (yield zbuf.ext_rd_dat32)
+                out_beat[0] |= r << (32 * w)
 
         run_simulation(dut, {"ddr": drive()}, clocks={"ddr": 10})
 
-        # Verify:
-        # - Odd x (solid fence at Z=0x4CCC): occluded glass -> color=solid_fence, Z=0x4CCC
-        # - Even x (discarded fence): fence did NOT write Z (remained 0xCCCC),
-        #   so glass (Z=0x8000 < 0xCCCC) passed and blended over wall_color,
-        #   and Z remained 0xCCCC (because glass has Z_WRITE_EN=0)!
-        for px in range(8):
-            if px % 2 == 1:
-                self.assertEqual(fb_row[px], solid_fence, f"px={px} solid fence occluded")
-                self.assertEqual(z_row[px], 0x4CCC, f"px={px} solid fence Z")
-            else:
-                self.assertNotEqual(fb_row[px], wall_color, f"px={px} glass should blend through fence hole")
-                self.assertEqual(z_row[px], 0xCCCC, f"px={px} Z must remain wall Z=0xCCCC")
-        print("PASS GFX3D Stage 4: DISCARD_IF + Late-Z + translucent Z_WRITE=0 consistency verified")
+        got = [(out_beat[0] >> (16 * i)) & 0xFFFF for i in range(16)]
+        for i in range(8):
+            exp = 0x7000 if (i % 2 == 0) else z_init[i]
+            self.assertEqual(got[i], exp, f"blk1 lane {i}: got 0x{got[i]:04x}, exp 0x{exp:04x}")
+        for i in range(8, 16):
+            self.assertEqual(got[i], z_init[i], f"blk1 lane {i} must stay intact")
+        print("PASS GFX3D v2 Stage 4: 2-bank 32-bit ZBufferUnit 8-cycle load/store & Late-Z verified")
 
     def test_persp_recip_stall_varying_q(self):
-        from gateware.machines.mega138k_ae350.peripherals.gfx3d_persp import PerspRecipUnit
-
         def run_seq(stalls):
             dut = ClockDomainsRenamer("ddr")(PerspRecipUnit(clock_domain="ddr"))
             samples = [
-                (1 << 20, 2 << 20, 0x40000000),  # Q=1.0
-                (3 << 20, 1 << 20, 0x20000000),  # Q=0.5
-                (5 << 20, 7 << 20, 0x10000000),  # Q=0.25
-                (2 << 20, 3 << 20, 0x08000000),  # Q=0.125
-                (4 << 20, 5 << 20, 0x30000000),  # Q=0.75
+                (1 << 20, 2 << 20, 0x40000000),
+                (3 << 20, 1 << 20, 0x20000000),
+                (5 << 20, 7 << 20, 0x10000000),
+                (2 << 20, 3 << 20, 0x08000000),
+                (4 << 20, 5 << 20, 0x30000000),
             ]
             out = []
 
@@ -438,7 +317,6 @@ class Stage4PerspZTest(unittest.TestCase):
 
         ref = run_seq([0] * 40)
         stalled = run_seq([0, 0, 1, 1, 0, 1, 0, 0, 1, 1, 1, 0, 0, 1, 0])
-        self.assertEqual(len(stalled), len(ref))
         self.assertEqual(stalled, ref)
         print("PASS GFX3D Stage 4: PerspRecipUnit LUT freeze under stall verified")
 

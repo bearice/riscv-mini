@@ -224,11 +224,14 @@ def add_mac_timing_buffers(mac, platform=None):
         #125MHz read clock, reintroducing the BSRAM minimum-pulse failure.
         from migen.fhdl.structure import _Assign
         from migen.fhdl.specials import Memory
-        from migen.genlib.cdc import MultiReg
+        from migen.genlib.cdc import GrayCounter, MultiReg
         from functools import reduce
         from operator import or_
         queues=[module for _,module in cdc._submodules if isinstance(module,stream.AsyncFIFO)]
         if len(queues)!=1:raise ValueError('Unsupported TX asynchronous FIFO layout')
+        gray_counters=[sub for _,sub in queues[0].fifo._submodules if isinstance(sub,GrayCounter)]
+        if len(gray_counters)!=2:raise ValueError('Unsupported TX FIFO gray counter layout')
+        gray_counters[1].q_next_binary.attr.add(('syn_maxfan',16))
         memories=[special for special in queues[0].fifo._fragment.specials if isinstance(special,Memory)]
         if len(memories)!=1:raise ValueError('Unsupported TX FIFO storage layout')
         memories[0].name_override='ae350_eth_tx_cdc_ram'

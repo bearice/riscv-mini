@@ -50,8 +50,10 @@ class UserQSPI(LiteXModule):
                 0x1c: self.rdata.eq(result), 0x20: self.rdata.eq(clock_hz),
                 0x24: self.rdata.eq(size_bytes)}),
         ]
+        admitted = Signal()
         self.sync += [
-            If(self.commit & self.ok & self.write,
+            admitted.eq(self.selected & self.ok & self.write),
+            If(self.commit & admitted,
                 Case(self.off, {
                     0xc: control.eq(self.wdata),
                     0x14: divider.eq(self.wdata),

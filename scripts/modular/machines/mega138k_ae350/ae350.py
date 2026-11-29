@@ -81,6 +81,7 @@ AE350_CLOSURE = (
     'gateware/machines/mega138k_ae350/peripherals/gfx3d_pipeline.py',
     'gateware/machines/mega138k_ae350/peripherals/gfx3d_raster.py',
     'gateware/machines/mega138k_ae350/peripherals/gfx3d_tmem.py',
+    'gateware/machines/mega138k_ae350/peripherals/gfx3d_cmd.py',
     'gateware/machines/mega138k_ae350/fabric.py',
     'gateware/machines/mega138k_ae350/soc.py',
     'gateware/machines/mega138k_ae350/ports.py',

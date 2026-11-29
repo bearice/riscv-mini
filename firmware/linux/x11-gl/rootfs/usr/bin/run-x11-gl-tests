@@ -19,17 +19,26 @@ pgrep -x ae350_wm >/dev/null || { echo "FAIL: ae350_wm not running"; exit 1; }
 echo "--- xinfo ---"
 DISPLAY=:0 xinfo
 
+echo "--- gfx3d v2 security / isolation / overlap / direct ---"
+DISPLAY=:0 gfx3d_v2_test
+
 echo "--- glxgears SW (TinyGL) ---"
 DISPLAY=:0 AE350_GFX3D=0 glxgears --frames 20
 
-echo "--- glxgears HW (AE350 GFX3D) ---"
-DISPLAY=:0 AE350_GFX3D=1 glxgears --frames 30
+echo "--- glxgears HW x11 (AE350 GFX3D v2) ---"
+DISPLAY=:0 AE350_GFX3D=1 AE350_GL_PRESENT=x11 glxgears --frames 30
+
+echo "--- glxgears HW direct (AE350 GFX3D v2) ---"
+DISPLAY=:0 AE350_GFX3D=1 AE350_GL_PRESENT=direct glxgears --frames 30
 
 echo "--- glxmesh SW (TinyGL 1000 tris) ---"
 DISPLAY=:0 AE350_GFX3D=0 glxmesh --frames 10
 
-echo "--- glxmesh HW (AE350 GFX3D 1000 tris) ---"
-DISPLAY=:0 AE350_GFX3D=1 glxmesh --frames 20
+echo "--- glxmesh HW x11 (AE350 GFX3D v2 1000 tris) ---"
+DISPLAY=:0 AE350_GFX3D=1 AE350_GL_PRESENT=x11 glxmesh --frames 20
+
+echo "--- glxmesh HW direct (AE350 GFX3D v2 1000 tris) ---"
+DISPLAY=:0 AE350_GFX3D=1 AE350_GL_PRESENT=direct glxmesh --frames 20
 
 echo "--- video dma_status ---"
 DMA_STATUS=$(cat /sys/class/graphics/fb0/device/dma_status)

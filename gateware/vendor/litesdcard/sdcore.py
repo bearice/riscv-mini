@@ -123,13 +123,33 @@ class SDCore(LiteXModule):
 
         # Block delimiter for DATA-WRITE
         count = Signal(9)
-        self.sync += [
-            If(self.sink.valid & self.sink.ready,
-                count.eq(count + 1),
-                If(self.sink.last, count.eq(0))
-            )
+        penult_wr_cnt = Signal(9, reset_less=True)
+        wr_is_1byte = Signal(reset_less=True)
+        sink_last_r = Signal(reset=0)
+        block_count_m1 = Signal(len(block_count), reset_less=True)
+        is_long_resp_r = Signal(reset_less=True)
+        in_cmd_resp_g = [Signal(reset=0, name=f"sdcore_in_cmdr_g{k}") for k in range(4)]
+        for _s in in_cmd_resp_g:
+            _s.attr.add(("syn_preserve", 1))
+
+        cmd_resp_byte_ok = Signal()
+        cmd_resp_ce_g = [Signal(name=f"sdcore_resp_ce_g{k}") for k in range(4)]
+        for _s in cmd_resp_ce_g:
+            _s.attr.add(("syn_keep", 1))
+        self.comb += [
+            cmd_resp_byte_ok.eq(
+                phy.cmdr.source.valid &
+                (phy.cmdr.source.status != SDCARD_STREAM_STATUS_TIMEOUT) &
+                (~phy.cmdr.source.last | is_long_resp_r)
+            ),
+            *[cmd_resp_ce_g[k].eq(in_cmd_resp_g[k] & cmd_resp_byte_ok) for k in range(4)],
         ]
-        self.comb += If(count == (block_length - 1), self.sink.last.eq(1))
+        self.sync += [
+            If(cmd_resp_ce_g[0], cmd_response[0:32].eq(Cat(phy.cmdr.source.data, cmd_response[0:24]))),
+            If(cmd_resp_ce_g[1], cmd_response[32:64].eq(cmd_response[24:56])),
+            If(cmd_resp_ce_g[2], cmd_response[64:96].eq(cmd_response[56:88])),
+            If(cmd_resp_ce_g[3], cmd_response[96:128].eq(cmd_response[88:120])),
+        ]
 
         # IRQ / Generate IRQ on CMD done rising edge
         done_d     = Signal()
@@ -137,7 +157,7 @@ class SDCore(LiteXModule):
         self.sync += self.irq.eq(cmd_done & ~done_d)
 
         # Main FSM ---------------------------------------------------------------------------------
-        self.fsm = fsm = FSM()
+        self.fsm = fsm = FSM(reset_state="IDLE")
         fsm.act("IDLE",
             # Set Cmd/Data Done and clear Count.
             NextValue(cmd_done,   1),
@@ -145,6 +165,7 @@ class SDCore(LiteXModule):
             NextValue(cmd_count,  0),
             NextValue(data_count, 0),
             NextValue(data_read_count, 0),
+            *[NextValue(s, 0) for s in in_cmd_resp_g],
             data_read_fifo.reset.eq(1),
             crc7_inserter.reset.eq(1),
             # Wait for a valid Cmd.
@@ -189,6 +210,7 @@ class SDCore(LiteXModule):
                     # Else get the CMD Response.
                     ).Else(
                         NextValue(cmd_count,  0),
+                        *[NextValue(s, 1) for s in in_cmd_resp_g],
                         NextState("CMD-RESPONSE"),
                     )
                 ).Else(
@@ -213,7 +235,7 @@ class SDCore(LiteXModule):
             # can drive DAT before the CMD response has fully completed.
             If(data_type == SDCARD_CTRL_DATA_TRANSFER_READ,
                 phy.datar.sink.valid.eq(data_read_count != block_count),
-                phy.datar.sink.last.eq(data_read_count == (block_count - 1)),
+                phy.datar.sink.last.eq(data_read_count == block_count_m1),
                 If(phy.datar.sink.valid & phy.datar.sink.ready,
                     NextValue(data_read_count, data_read_count + 1),
                 ),
@@ -226,9 +248,11 @@ class SDCore(LiteXModule):
                 # On Timeout: set Cmd Timeout and return to Idle.
                 If(phy.cmdr.source.status == SDCARD_STREAM_STATUS_TIMEOUT,
                     NextValue(cmd_timeout, 1),
+                    *[NextValue(s, 0) for s in in_cmd_resp_g],
                     NextState("IDLE")
                 # On last Cmd byte:
                 ).Elif(phy.cmdr.source.last,
+                    *[NextValue(s, 0) for s in in_cmd_resp_g],
                     # Send/Receive Data for Data Cmds.
                     If(data_type == SDCARD_CTRL_DATA_TRANSFER_WRITE,
                         NextState("DATA-WRITE")
@@ -239,10 +263,6 @@ class SDCore(LiteXModule):
                         NextState("IDLE")
                     ),
                     NextValue(cmd_done, 1),
-                    If(cmd_type == SDCARD_CTRL_RESPONSE_LONG,
-                        # 8-bit shift to expose expected 128-bit window to software.
-                        NextValue(cmd_response, Cat(phy.cmdr.source.data, cmd_response)),
-                    ),
                     If(cmd_crc_en & (crc7_inserter.crc != phy.cmdr.source.data[1:]),
                         # If CRC check enabled and CRC bad, set Cmd Error/CRC and return to Idle
                         NextValue(cmd_crc, 1),
@@ -256,14 +276,13 @@ class SDCore(LiteXModule):
                     ),
                     # Skip first byte for long response. Forlong response, we check 120 bits only (without CRC).
                     crc7_inserter.enable.eq(Mux(cmd_type == SDCARD_CTRL_RESPONSE_LONG, cmd_count > 0, 1)),
-                    NextValue(cmd_response, Cat(phy.cmdr.source.data, cmd_response))
                 )
             )
         )
         fsm.act("DATA-WRITE",
             # Send Data to the PHY.
             self.sink.connect(phy.dataw.sink),
-            phy.dataw.sink.last_block.eq(data_count == (block_count - 1)),
+            phy.dataw.sink.last_block.eq(data_count == block_count_m1),
             # On last PHY Data cycle:
             If(phy.dataw.sink.valid & phy.dataw.sink.ready & phy.dataw.sink.last,
                 # Incremennt Data Count.
@@ -288,7 +307,7 @@ class SDCore(LiteXModule):
         fsm.act("DATA-READ",
             # Send Data Response information to the PHY.
             phy.datar.sink.valid.eq(data_read_count != block_count),
-            phy.datar.sink.last.eq(data_read_count == (block_count - 1)),
+            phy.datar.sink.last.eq(data_read_count == block_count_m1),
             If(phy.datar.sink.valid & phy.datar.sink.ready,
                 NextValue(data_read_count, data_read_count + 1),
             ),
@@ -309,7 +328,7 @@ class SDCore(LiteXModule):
                         # Increment Data Count.
                         NextValue(data_count, data_count + 1),
                         # Transfer is Done when Data Count reaches Block Count.
-                        If(data_count == (block_count - 1),
+                        If(data_count == block_count_m1,
                             NextState("IDLE")
                         )
                     ),
@@ -324,3 +343,22 @@ class SDCore(LiteXModule):
                 )
             )
         )
+        self.sync += [
+            penult_wr_cnt.eq(block_length - 2),
+            wr_is_1byte.eq(block_length == 1),
+            block_count_m1.eq(block_count - 1),
+            is_long_resp_r.eq(cmd_type == SDCARD_CTRL_RESPONSE_LONG),
+            If(~fsm.ongoing("DATA-WRITE"),
+                count.eq(0),
+                sink_last_r.eq(wr_is_1byte),
+            ).Elif(self.sink.valid & self.sink.ready,
+                If(self.sink.last,
+                    count.eq(0),
+                    sink_last_r.eq(wr_is_1byte),
+                ).Else(
+                    count.eq(count + 1),
+                    sink_last_r.eq(count == penult_wr_cnt),
+                ),
+            ),
+        ]
+        self.comb += If(sink_last_r, self.sink.last.eq(1))

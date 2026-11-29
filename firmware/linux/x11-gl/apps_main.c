@@ -5,11 +5,16 @@
  *   glxgears   - 3-gear OpenGL/GLX benchmark with SW-TinyGL and HW-GFX3D support
  *   glxmesh    - 1,000-triangle textured Gouraud 3D mesh OpenGL/GLX benchmark
  */
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -19,6 +24,8 @@
 
 #include "GL/gl.h"
 #include "GL/glx.h"
+#include "ae350_gfx3d_setup.h"
+#include "ae350_gfx3d_uapi.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -550,8 +557,9 @@ static int run_glxgears(int argc, char **argv)
 			colors, crc);
 		return 1;
 	}
-	printf("GLXGEARS PASS backend=%s frames=%d elapsed_ms=%llu fps=%.2f crc=%08x colors=%d hw_pixels=%lu\n",
-	       backend, f, (unsigned long long)dt, fps, crc, colors, hw_px);
+	printf("GLXGEARS PASS backend=%s frames=%d elapsed_ms=%llu fps=%.2f crc=%08x colors=%d hw_pixels=%lu hw_cycles=%lu\n",
+	       backend, f, (unsigned long long)dt, fps, crc, colors, hw_px,
+	       ae350_glx_last_hw_cycles());
 	return 0;
 }
 
@@ -725,8 +733,836 @@ static int run_glxmesh(int argc, char **argv)
 			colors, crc);
 		return 1;
 	}
-	printf("GLXMESH PASS backend=%s tris=1000 frames=%d elapsed_ms=%llu fps=%.2f crc=%08x colors=%d hw_pixels=%lu\n",
-	       backend, f, (unsigned long long)dt, fps, crc, colors, hw_px);
+	printf("GLXMESH PASS backend=%s tris=1000 frames=%d elapsed_ms=%llu fps=%.2f crc=%08x colors=%d hw_pixels=%lu hw_cycles=%lu\n",
+	       backend, f, (unsigned long long)dt, fps, crc, colors, hw_px,
+	       ae350_glx_last_hw_cycles());
+	return 0;
+}
+
+/* =========================== gfx3d_v2_test =========================== */
+
+static int v2_submit_raw(int fd, uint32_t w, uint32_t h, const void *buf,
+			 uint32_t bytes, uint32_t flags, uint32_t present_en,
+			 uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy,
+			 uint32_t pw, uint32_t ph,
+			 struct ae350_gfx3d_submit_cmdlist *out)
+{
+	struct ae350_gfx3d_submit_cmdlist req;
+
+	memset(&req, 0, sizeof(req));
+	req.width = w;
+	req.height = h;
+	req.cmd_bytes = bytes;
+	req.flags = flags;
+	req.cmd_ptr = (uint64_t)(uintptr_t)buf;
+	req.present_en = present_en;
+	req.present_src_x = sx;
+	req.present_src_y = sy;
+	req.present_dst_x = dx;
+	req.present_dst_y = dy;
+	req.present_w = pw;
+	req.present_h = ph;
+	if (ioctl(fd, AE350_GFX3D_IOC_SUBMIT_CMDLIST, &req) != 0)
+		return -errno;
+	if (out)
+		*out = req;
+	return 0;
+}
+
+static uint32_t v2_crc_rect_rgb565(const uint16_t *base, uint32_t w, uint32_t h,
+				     uint32_t stride_px, uint16_t *min_px,
+				     uint16_t *max_px)
+{
+	uint32_t hval = 2166136261u;
+	uint16_t lo = 0xFFFFu, hi = 0u;
+	uint32_t y, x;
+
+	for (y = 0; y < h; y++) {
+		const uint16_t *row = base + y * stride_px;
+		for (x = 0; x < w; x++) {
+			uint16_t px = row[x];
+			if (px < lo) lo = px;
+			if (px > hi) hi = px;
+			hval ^= (uint32_t)px;
+			hval *= 16777619u;
+		}
+	}
+	if (min_px) *min_px = lo;
+	if (max_px) *max_px = hi;
+	return hval;
+}
+
+static void v2_wait_mapped(Display *dpy, Window root, Window win)
+{
+	uint64_t deadline = now_ms() + 1000ULL;
+
+	while (now_ms() < deadline) {
+		XWindowAttributes attr;
+		Window r = None, parent = None, *children = NULL;
+		unsigned int nchild = 0u;
+
+		XSync(dpy, False);
+		if (XQueryTree(dpy, win, &r, &parent, &children, &nchild)) {
+			if (children)
+				XFree(children);
+			if (parent != None && parent != root &&
+			    XGetWindowAttributes(dpy, win, &attr) &&
+			    attr.map_state == IsViewable) {
+				usleep(40000);
+				XSync(dpy, False);
+				return;
+			}
+		}
+		usleep(10000);
+	}
+	XSync(dpy, False);
+}
+
+static int v2_verify_rect_pixels(Display *dpy, Drawable d, int rx, int ry,
+				 int w, int h, uint32_t *out_crc)
+{
+	XImage *img = XGetImage(dpy, d, rx, ry, (unsigned)w, (unsigned)h,
+				AllPlanes, ZPixmap);
+	unsigned long seen[64];
+	int nseen = 0;
+	uint32_t hval = 2166136261u;
+	int y, x;
+
+	if (!img) {
+		*out_crc = 0u;
+		return 0;
+	}
+	for (y = 0; y < h; y += 2) {
+		for (x = 0; x < w; x += 2) {
+			unsigned long px = XGetPixel(img, x, y);
+			int i, found = 0;
+
+			hval ^= (uint32_t)px;
+			hval *= 16777619u;
+			for (i = 0; i < nseen; i++) {
+				if (seen[i] == px) {
+					found = 1;
+					break;
+				}
+			}
+			if (!found && nseen < 64)
+				seen[nseen++] = px;
+		}
+	}
+	XDestroyImage(img);
+	*out_crc = hval;
+	return nseen;
+}
+
+static int test_v2_security(void)
+{
+	int fd, fb_fd, i, rc;
+	struct ae350_gfx3d_info info;
+	void *m0 = MAP_FAILED, *m1 = MAP_FAILED;
+	uint8_t *probe = MAP_FAILED;
+	size_t shift = 0;
+	uint32_t cmd[256];
+	Ae350G3dCmdBuf cb;
+	uint16_t lo = 0, hi = 0;
+	int extra_fds[8];
+
+	fd = open("/dev/ae350-gfx3d", O_RDWR);
+	if (fd < 0) {
+		fprintf(stderr, "SEC FAIL: open failed (%d)\n", errno);
+		return 1;
+	}
+	if (ioctl(fd, AE350_GFX3D_IOC_INFO, &info) != 0 ||
+	    info.version != AE350_GFX3D_ABI_VERSION ||
+	    info.hw_version != 2u ||
+	    info.max_width != 640u || info.max_height != 480u ||
+	    info.cmd_max_bytes != AE350_GFX3D_USER_CMD_MAX_BYTES ||
+	    info.color_mmap_bytes < 640u * 480u * 2u) {
+		fprintf(stderr, "SEC FAIL: invalid IOC_INFO ver=%u hw=%u cmd=%u mmap=%u\n",
+			info.version, info.hw_version, info.cmd_max_bytes,
+			info.color_mmap_bytes);
+		close(fd);
+		return 1;
+	}
+
+	/* mmap negative checks */
+	if (mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) != MAP_FAILED ||
+	    errno != EACCES) {
+		fprintf(stderr, "SEC FAIL: writable mmap was not rejected EACCES\n");
+		close(fd);
+		return 1;
+	}
+	if (mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 4096) != MAP_FAILED ||
+	    errno != EINVAL) {
+		fprintf(stderr, "SEC FAIL: nonzero offset mmap not rejected EINVAL\n");
+		close(fd);
+		return 1;
+	}
+	if (mmap(NULL, info.color_mmap_bytes + 4096u, PROT_READ, MAP_SHARED, fd, 0) != MAP_FAILED ||
+	    errno != EINVAL) {
+		fprintf(stderr, "SEC FAIL: oversized mmap not rejected EINVAL\n");
+		close(fd);
+		return 1;
+	}
+
+	m0 = mmap(NULL, info.color_mmap_bytes, PROT_READ, MAP_SHARED, fd, 0);
+	if (m0 == MAP_FAILED) {
+		fprintf(stderr, "SEC FAIL: read-only mmap failed (%d)\n", errno);
+		close(fd);
+		return 1;
+	}
+	if (mprotect(m0, 4096, PROT_READ | PROT_WRITE) == 0 || errno != EACCES) {
+		fprintf(stderr, "SEC FAIL: mprotect RW succeeded or wrong errno (%d)\n", errno);
+		munmap(m0, info.color_mmap_bytes);
+		close(fd);
+		return 1;
+	}
+
+	/* Create opposite bit-12 4K-aligned mapping to test L1D invalidation cleanly. */
+	probe = (uint8_t *)mmap(NULL, info.color_mmap_bytes + 4096u,
+				PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (probe == MAP_FAILED) {
+		fprintf(stderr, "SEC FAIL: probe mmap failed\n");
+		munmap(m0, info.color_mmap_bytes);
+		close(fd);
+		return 1;
+	}
+	shift = ((((uintptr_t)probe ^ (uintptr_t)m0) >> 12) & 1u) ? 0u : 4096u;
+	m1 = mmap(probe + shift, info.color_mmap_bytes, PROT_READ,
+		  MAP_SHARED | MAP_FIXED, fd, 0);
+	if (m1 == MAP_FAILED) {
+		fprintf(stderr, "SEC FAIL: fixed opposite-parity mmap failed (%d)\n", errno);
+		munmap(probe, info.color_mmap_bytes + 4096u);
+		munmap(m0, info.color_mmap_bytes);
+		close(fd);
+		return 1;
+	}
+	if (shift == 0u)
+		munmap(probe + info.color_mmap_bytes, 4096u);
+	else
+		munmap(probe, 4096u);
+
+	/* Frame 1: Red 0xF800 -> check both m0 and m1 */
+	ae350_g3d_cmdbuf_init(&cb, cmd, sizeof(cmd));
+	ae350_g3d_emit_clear(&cb, 0, 0, 32, 32, 0xF800u, 0xFFFFu, 1, 1);
+	if (v2_submit_raw(fd, 32, 32, cmd, ae350_g3d_cmdbuf_bytes(&cb),
+			  0, 0, 0, 0, 0, 0, 0, 0, NULL) != 0) {
+		fprintf(stderr, "SEC FAIL: Frame 1 Red submit failed\n");
+		goto sec_err;
+	}
+	v2_crc_rect_rgb565((const uint16_t *)m0, 32, 32, 32, &lo, &hi);
+	if (lo != 0xF800u || hi != 0xF800u) {
+		fprintf(stderr, "SEC FAIL: Frame 1 m0 stale lo=%04x hi=%04x\n", lo, hi);
+		goto sec_err;
+	}
+	v2_crc_rect_rgb565((const uint16_t *)m1, 32, 32, 32, &lo, &hi);
+	if (lo != 0xF800u || hi != 0xF800u) {
+		fprintf(stderr, "SEC FAIL: Frame 1 m1 stale lo=%04x hi=%04x\n", lo, hi);
+		goto sec_err;
+	}
+
+	/* Frame 2: Green 0x07E0 -> check both m0 and m1 (catches VIPT alias) */
+	ae350_g3d_cmdbuf_init(&cb, cmd, sizeof(cmd));
+	ae350_g3d_emit_clear(&cb, 0, 0, 32, 32, 0x07E0u, 0xFFFFu, 1, 1);
+	if (v2_submit_raw(fd, 32, 32, cmd, ae350_g3d_cmdbuf_bytes(&cb),
+			  0, 0, 0, 0, 0, 0, 0, 0, NULL) != 0) {
+		fprintf(stderr, "SEC FAIL: Frame 2 Green submit failed\n");
+		goto sec_err;
+	}
+	v2_crc_rect_rgb565((const uint16_t *)m0, 32, 32, 32, &lo, &hi);
+	if (lo != 0x07E0u || hi != 0x07E0u) {
+		fprintf(stderr, "SEC FAIL: Frame 2 m0 stale lo=%04x hi=%04x\n", lo, hi);
+		goto sec_err;
+	}
+	v2_crc_rect_rgb565((const uint16_t *)m1, 32, 32, 32, &lo, &hi);
+	if (lo != 0x07E0u || hi != 0x07E0u) {
+		fprintf(stderr, "SEC FAIL: Frame 2 m1 stale lo=%04x hi=%04x\n", lo, hi);
+		goto sec_err;
+	}
+
+	/* Negative opcode, length, truncation, reserved bit, bounds checks */
+	{
+		static const uint32_t bad_ops[4] = { 1u, 5u, 6u, 7u };
+		for (i = 0; i < 4; i++) {
+			memset(cmd, 0, 64);
+			cmd[0] = bad_ops[i];
+			if (v2_submit_raw(fd, 32, 32, cmd, 32, 0, 0, 0, 0, 0, 0, 0, 0, NULL) != -EINVAL) {
+				fprintf(stderr, "SEC FAIL: opcode %u not rejected\n", bad_ops[i]);
+				goto sec_err;
+			}
+		}
+	}
+	if (v2_submit_raw(fd, 32, 32, cmd, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL) != -EINVAL ||
+	    v2_submit_raw(fd, 32, 32, cmd, 16, 0, 0, 0, 0, 0, 0, 0, 0, NULL) != -EINVAL ||
+	    v2_submit_raw(fd, 32, 32, cmd, info.cmd_max_bytes + 32u,
+			  0, 0, 0, 0, 0, 0, 0, 0, NULL) != -EINVAL) {
+		fprintf(stderr, "SEC FAIL: cmd_bytes validation failed\n");
+		goto sec_err;
+	}
+
+	/* Truncated CMD_TRAP_RGB (32B) and CMD_TRAP_TEX (64B) */
+	memset(cmd, 0, 128);
+	cmd[0] = AE350_G3D_CMD_TRAP_RGB | (4u << 20);
+	if (v2_submit_raw(fd, 32, 32, cmd, 32, 0, 0, 0, 0, 0, 0, 0, 0, NULL) != -EINVAL) {
+		fprintf(stderr, "SEC FAIL: truncated TRAP_RGB not rejected\n");
+		goto sec_err;
+	}
+	cmd[0] = AE350_G3D_CMD_TRAP_TEX | (4u << 20);
+	if (v2_submit_raw(fd, 32, 32, cmd, 64, 0, 0, 0, 0, 0, 0, 0, 0, NULL) != -EINVAL) {
+		fprintf(stderr, "SEC FAIL: truncated TRAP_TEX not rejected\n");
+		goto sec_err;
+	}
+
+	/* TRAP_RGB forbidden persp/ov_tex/w15/OOB y */
+	memset(cmd, 0, 64);
+	cmd[0] = AE350_G3D_CMD_TRAP_RGB | ((AE350_G3D_TRAP_PERSP) << 4) | (1u << 20);
+	if (v2_submit_raw(fd, 32, 32, cmd, 64, 0, 0, 0, 0, 0, 0, 0, 0, NULL) != -EINVAL) {
+		fprintf(stderr, "SEC FAIL: TRAP_RGB persp_en not rejected\n");
+		goto sec_err;
+	}
+	cmd[0] = AE350_G3D_CMD_TRAP_RGB | (1u << 20);
+	cmd[15] = 1u;
+	if (v2_submit_raw(fd, 32, 32, cmd, 64, 0, 0, 0, 0, 0, 0, 0, 0, NULL) != -EINVAL) {
+		fprintf(stderr, "SEC FAIL: TRAP_RGB W15!=0 not rejected\n");
+		goto sec_err;
+	}
+	cmd[15] = 0u;
+	cmd[0] = AE350_G3D_CMD_TRAP_RGB | (30u << 8) | (4u << 20);
+	if (v2_submit_raw(fd, 32, 32, cmd, 64, 0, 0, 0, 0, 0, 0, 0, 0, NULL) != -EINVAL) {
+		fprintf(stderr, "SEC FAIL: TRAP_RGB y_start+y_count OOB not rejected\n");
+		goto sec_err;
+	}
+
+	/* OOB CMD_CLEAR and reserved bits */
+	ae350_g3d_cmdbuf_init(&cb, cmd, sizeof(cmd));
+	ae350_g3d_emit_clear(&cb, 24, 0, 16, 16, 0xFFFFu, 0xFFFFu, 1, 0);
+	if (v2_submit_raw(fd, 32, 32, cmd, 32, 0, 0, 0, 0, 0, 0, 0, 0, NULL) != -EINVAL) {
+		fprintf(stderr, "SEC FAIL: OOB CMD_CLEAR not rejected\n");
+		goto sec_err;
+	}
+	cmd[0] = AE350_G3D_CMD_CLEAR | (1u << 6);
+	cmd[1] = 0; cmd[2] = (1u << 16) | 1u;
+	if (v2_submit_raw(fd, 32, 32, cmd, 32, 0, 0, 0, 0, 0, 0, 0, 0, NULL) != -EINVAL) {
+		fprintf(stderr, "SEC FAIL: CMD_CLEAR reserved bit not rejected\n");
+		goto sec_err;
+	}
+
+	/* Direct BLIT auth, src/dst bounds & overflow checks */
+	ae350_g3d_cmdbuf_init(&cb, cmd, sizeof(cmd));
+	ae350_g3d_emit_clear(&cb, 0, 0, 32, 32, 0x001Fu, 0xFFFFu, 1, 1);
+	if (v2_submit_raw(fd, 32, 32, cmd, 32, 0, 1, 0, 0, 0, 0, 32, 32, NULL) != -EACCES) {
+		fprintf(stderr, "SEC FAIL: unflagged present_en not rejected EACCES\n");
+		goto sec_err;
+	}
+	if (v2_submit_raw(fd, 32, 32, cmd, 32, AE350_GFX3D_SUBMIT_DIRECT_EXCLUSIVE,
+			  1, 0, 0, 0, 0, 0, 32, NULL) != -EINVAL ||
+	    v2_submit_raw(fd, 32, 32, cmd, 32, AE350_GFX3D_SUBMIT_DIRECT_EXCLUSIVE,
+			  1, 16, 0, 0, 0, 32, 32, NULL) != -EINVAL ||
+	    v2_submit_raw(fd, 32, 32, cmd, 32, AE350_GFX3D_SUBMIT_DIRECT_EXCLUSIVE,
+			  1, 0xFFFFFFFFu, 0, 0, 0, 16, 16, NULL) != -EINVAL ||
+	    v2_submit_raw(fd, 32, 32, cmd, 32, AE350_GFX3D_SUBMIT_DIRECT_EXCLUSIVE,
+			  1, 0, 0, info.fb_width - 8u, 0, 16, 16, NULL) != -EINVAL ||
+	    v2_submit_raw(fd, 32, 32, cmd, 32, AE350_GFX3D_SUBMIT_DIRECT_EXCLUSIVE,
+			  1, 0, 0, 0, 0xFFFFFFFFu, 16, 16, NULL) != -EINVAL) {
+		fprintf(stderr, "SEC FAIL: direct BLIT bounds/overflow not rejected EINVAL\n");
+		goto sec_err;
+	}
+
+	/* Early user CMD_END truncation (offscreen): blue before END, red & illegal_op after */
+	ae350_g3d_cmdbuf_init(&cb, cmd, sizeof(cmd));
+	ae350_g3d_emit_clear(&cb, 0, 0, 32, 32, 0x001Fu, 0xFFFFu, 1, 1);
+	ae350_g3d_emit_end(&cb);
+	ae350_g3d_emit_clear(&cb, 0, 0, 32, 32, 0xF800u, 0xFFFFu, 1, 1);
+	cmd[24] = 7u; /* illegal op after END */
+	if (v2_submit_raw(fd, 32, 32, cmd, 128, 0, 0, 0, 0, 0, 0, 0, 0, NULL) != 0) {
+		fprintf(stderr, "SEC FAIL: early CMD_END truncation submit failed\n");
+		goto sec_err;
+	}
+	v2_crc_rect_rgb565((const uint16_t *)m0, 32, 32, 32, &lo, &hi);
+	if (lo != 0x001Fu || hi != 0x001Fu) {
+		fprintf(stderr, "SEC FAIL: early CMD_END did not truncate trailing red clear\n");
+		goto sec_err;
+	}
+
+	/* Early user CMD_END + kernel BLIT tail verification on /dev/fb0 */
+	if (info.fb_format == 0u && info.fb_width >= 64u && info.fb_height >= 48u) {
+		uint32_t dx = (info.fb_width - 48u) & ~15u;
+		uint32_t dy = info.fb_height - 40u;
+
+		ae350_g3d_cmdbuf_init(&cb, cmd, sizeof(cmd));
+		ae350_g3d_emit_clear(&cb, 0, 0, 32, 32, 0xFFE0u, 0xFFFFu, 1, 1);
+		ae350_g3d_emit_end(&cb);
+		cmd[16] = 7u; /* illegal op after END */
+		if (v2_submit_raw(fd, 32, 32, cmd, 96, AE350_GFX3D_SUBMIT_DIRECT_EXCLUSIVE,
+				  1, 0, 0, dx, dy, 32, 32, NULL) != 0) {
+			fprintf(stderr, "SEC FAIL: early CMD_END + BLIT tail failed\n");
+			goto sec_err;
+		}
+		fb_fd = open("/dev/fb0", O_RDONLY);
+		if (fb_fd >= 0) {
+			uint16_t rowbuf[32];
+			for (uint32_t r = 0; r < 32u; r++) {
+				off_t off = (off_t)(((dy + r) * info.fb_width + dx) * 2u);
+				if (pread(fb_fd, rowbuf, sizeof(rowbuf), off) != (ssize_t)sizeof(rowbuf)) {
+					fprintf(stderr, "SEC FAIL: /dev/fb0 pread failed\n");
+					close(fb_fd);
+					goto sec_err;
+				}
+				for (uint32_t c = 0; c < 32u; c++) {
+					if (rowbuf[c] != 0xFFE0u) {
+						fprintf(stderr, "SEC FAIL: BLIT tail mismatch got=%04x exp=FFE0\n",
+							rowbuf[c]);
+						close(fb_fd);
+						goto sec_err;
+					}
+				}
+			}
+			close(fb_fd);
+		}
+	}
+
+	/* Zero-TOCTOU shared-page race check */
+	{
+		volatile uint32_t *sh = (volatile uint32_t *)mmap(
+			NULL, 4096, PROT_READ | PROT_WRITE,
+			MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+		uint32_t w0_good, w0_bad;
+		pid_t pid;
+
+		if (sh == MAP_FAILED) {
+			fprintf(stderr, "SEC FAIL: TOCTOU shared mmap failed\n");
+			goto sec_err;
+		}
+		ae350_g3d_cmdbuf_init(&cb, (void *)(uintptr_t)sh, 4096);
+		ae350_g3d_emit_clear(&cb, 0, 0, 32, 32, 0x07FFu, 0xFFFFu, 1, 1);
+		w0_good = sh[0];
+		w0_bad = (w0_good & ~0xFu) | 1u;
+		sh[16] = 0u;
+		pid = fork();
+		if (pid < 0) {
+			munmap((void *)sh, 4096);
+			goto sec_err;
+		}
+		if (pid == 0) {
+			uint32_t iter = 0u;
+			while (!sh[16]) {
+				sh[0] = (iter & 1u) ? w0_bad : w0_good;
+				__asm__ volatile("" ::: "memory");
+				iter++;
+			}
+			_exit(0);
+		}
+		for (i = 0; i < 60; i++) {
+			rc = v2_submit_raw(fd, 32, 32, (const void *)(uintptr_t)sh,
+					   32, 0, 0, 0, 0, 0, 0, 0, 0, NULL);
+			if (rc != 0 && rc != -EINVAL) {
+				uint32_t sh0 = sh[0];
+				sh[16] = 1u;
+				waitpid(pid, NULL, 0);
+				munmap((void *)sh, 4096);
+				fprintf(stderr, "SEC FAIL: TOCTOU unexpected rc=%d iter=%d sh0=%08x\n", rc, i, sh0);
+				goto sec_err;
+			}
+		}
+		sh[16] = 1u;
+		waitpid(pid, NULL, 0);
+		sh[0] = w0_good;
+		if (v2_submit_raw(fd, 32, 32, (const void *)(uintptr_t)sh,
+				  32, 0, 0, 0, 0, 0, 0, 0, 0, NULL) != 0) {
+			munmap((void *)sh, 4096);
+			fprintf(stderr, "SEC FAIL: post-TOCTOU submit failed\n");
+			goto sec_err;
+		}
+		v2_crc_rect_rgb565((const uint16_t *)m0, 32, 32, 32, &lo, &hi);
+		munmap((void *)sh, 4096);
+		if (lo != 0x07FFu || hi != 0x07FFu) {
+			fprintf(stderr, "SEC FAIL: post-TOCTOU pixel mismatch lo=%04x hi=%04x\n", lo, hi);
+			goto sec_err;
+		}
+	}
+
+	/* Client cap check (1 already open + 7 more = 8; 9th -> -EBUSY) */
+	for (i = 0; i < 8; i++) extra_fds[i] = -1;
+	for (i = 0; i < 7; i++) {
+		extra_fds[i] = open("/dev/ae350-gfx3d", O_RDWR);
+		if (extra_fds[i] < 0) {
+			fprintf(stderr, "SEC FAIL: client %d open failed (%d)\n", i + 2, errno);
+			for (int j = 0; j < i; j++) close(extra_fds[j]);
+			goto sec_err;
+		}
+	}
+	extra_fds[7] = open("/dev/ae350-gfx3d", O_RDWR);
+	if (extra_fds[7] >= 0 || errno != EBUSY) {
+		fprintf(stderr, "SEC FAIL: 9th client not rejected EBUSY (fd=%d err=%d)\n",
+			extra_fds[7], errno);
+		if (extra_fds[7] >= 0) close(extra_fds[7]);
+		for (int j = 0; j < 7; j++) close(extra_fds[j]);
+		goto sec_err;
+	}
+	for (i = 0; i < 7; i++) close(extra_fds[i]);
+
+	munmap(m1, info.color_mmap_bytes);
+	munmap(m0, info.color_mmap_bytes);
+	close(fd);
+	printf("GFX3D_V2_SEC PASS\n");
+	return 0;
+
+sec_err:
+	if (m1 != MAP_FAILED) munmap(m1, info.color_mmap_bytes);
+	if (m0 != MAP_FAILED) munmap(m0, info.color_mmap_bytes);
+	close(fd);
+	return 1;
+}
+
+static uint32_t v2_build_tex_quad_cmd(uint32_t *buf, uint32_t cap_bytes,
+				      uint32_t clear_rgb565, uint32_t tex_cfg)
+{
+	Ae350G3dCmdBuf cb;
+	Ae350G3dVert v0 = { -2.0f,  -2.0f, 0.5f, 255.0f, 255.0f, 255.0f, 0.0f, 0.0f, 1.0f, 0xFFu };
+	Ae350G3dVert v1 = { 140.0f, -2.0f, 0.5f, 255.0f, 255.0f, 255.0f, 1.0f, 0.0f, 1.0f, 0xFFu };
+	Ae350G3dVert v2 = { -2.0f, 140.0f, 0.5f, 255.0f, 255.0f, 255.0f, 0.0f, 1.0f, 1.0f, 0xFFu };
+
+	ae350_g3d_cmdbuf_init(&cb, buf, cap_bytes);
+	ae350_g3d_emit_clear(&cb, 0, 0, 64, 64, clear_rgb565, 0xFFFFu, 1, 1);
+	ae350_g3d_emit_triangle(
+		&cb, &v0, &v1, &v2, 0, 0, 64, 64, 16, 16,
+		1, 0, 0,
+		1, AE350_G3D_Z_FUNC_ALWAYS | AE350_G3D_COLOR_WRITE_EN,
+		1, tex_cfg);
+	return ae350_g3d_cmdbuf_bytes(&cb);
+}
+
+static int v2_setup_solid_tex_client(int fd, uint16_t color565, uint32_t *tex_cfg_out)
+{
+	uint16_t tex[16 * 16];
+	struct ae350_gfx3d_tex req;
+
+	for (int i = 0; i < 16 * 16; i++) tex[i] = color565;
+	memset(&req, 0, sizeof(req));
+	req.width = 16u;
+	req.height = 16u;
+	req.bilinear = 0u;
+	req.wrap_u = AE350_G3D_WRAP_REPEAT;
+	req.wrap_v = AE350_G3D_WRAP_REPEAT;
+	req.rgb565_ptr = (uint64_t)(uintptr_t)tex;
+	if (ioctl(fd, AE350_GFX3D_IOC_UPLOAD_TEX, &req) != 0)
+		return -1;
+	*tex_cfg_out = ae350_g3d_make_tex_cfg(
+		1u, 0u, AE350_G3D_WRAP_REPEAT, AE350_G3D_WRAP_REPEAT, 0u, 4u, 4u, 0u);
+	return 0;
+}
+
+static int test_v2_isolation(void)
+{
+	int fd_a = -1, fd_b = -1, status = 0;
+	struct ae350_gfx3d_info info_a, info_b;
+	const uint16_t *map_a = MAP_FAILED, *map_b = MAP_FAILED;
+	uint32_t cmd_a[512], cmd_b[512], bytes_a, bytes_b, tcfg_a, tcfg_b;
+	uint32_t exp_crc_a = 0u, exp_crc_b = 0u;
+	pid_t pid;
+
+	fd_a = open("/dev/ae350-gfx3d", O_RDWR);
+	fd_b = open("/dev/ae350-gfx3d", O_RDWR);
+	if (fd_a < 0 || fd_b < 0 ||
+	    ioctl(fd_a, AE350_GFX3D_IOC_INFO, &info_a) != 0 ||
+	    ioctl(fd_b, AE350_GFX3D_IOC_INFO, &info_b) != 0) {
+		fprintf(stderr, "ISOLATION FAIL: open/info\n");
+		goto err;
+	}
+	map_a = (const uint16_t *)mmap(NULL, info_a.color_mmap_bytes, PROT_READ,
+				       MAP_SHARED, fd_a, 0);
+	map_b = (const uint16_t *)mmap(NULL, info_b.color_mmap_bytes, PROT_READ,
+				       MAP_SHARED, fd_b, 0);
+	if (map_a == MAP_FAILED || map_b == MAP_FAILED) {
+		fprintf(stderr, "ISOLATION FAIL: mmap\n");
+		goto err;
+	}
+	if (v2_setup_solid_tex_client(fd_a, 0xF800u, &tcfg_a) != 0 ||
+	    v2_setup_solid_tex_client(fd_b, 0x07FFu, &tcfg_b) != 0) {
+		fprintf(stderr, "ISOLATION FAIL: upload_tex\n");
+		goto err;
+	}
+	bytes_a = v2_build_tex_quad_cmd(cmd_a, sizeof(cmd_a), 0x0000u, tcfg_a);
+	bytes_b = v2_build_tex_quad_cmd(cmd_b, sizeof(cmd_b), 0x0000u, tcfg_b);
+
+	for (int r = 0; r < 8; r++) {
+		uint16_t lo, hi;
+		uint32_t crc;
+		if (v2_submit_raw(fd_a, 64, 64, cmd_a, bytes_a, 0, 0, 0, 0, 0, 0, 0, 0, NULL) != 0 ||
+		    v2_submit_raw(fd_b, 64, 64, cmd_b, bytes_b, 0, 0, 0, 0, 0, 0, 0, 0, NULL) != 0) {
+			fprintf(stderr, "ISOLATION FAIL: submit round %d\n", r);
+			goto err;
+		}
+		/* Read A AFTER B completed: B must never touch A's color or TMEM. */
+		crc = v2_crc_rect_rgb565(map_a, 64, 64, 64, &lo, &hi);
+		if (lo != 0xF800u || hi != 0xF800u || (exp_crc_a && crc != exp_crc_a)) {
+			fprintf(stderr, "ISOLATION FAIL: A clobbered r=%d lo=%04x hi=%04x\n", r, lo, hi);
+			goto err;
+		}
+		exp_crc_a = crc;
+		crc = v2_crc_rect_rgb565(map_b, 64, 64, 64, &lo, &hi);
+		if (lo != 0x07FFu || hi != 0x07FFu || (exp_crc_b && crc != exp_crc_b)) {
+			fprintf(stderr, "ISOLATION FAIL: B clobbered r=%d lo=%04x hi=%04x\n", r, lo, hi);
+			goto err;
+		}
+		exp_crc_b = crc;
+	}
+	munmap((void *)map_b, info_b.color_mmap_bytes);
+	close(fd_b);
+	fd_b = -1;
+	map_b = MAP_FAILED;
+
+	/* Two-process concurrent isolation */
+	pid = fork();
+	if (pid < 0)
+		goto err;
+	if (pid == 0) {
+		int cfd = open("/dev/ae350-gfx3d", O_RDWR);
+		struct ae350_gfx3d_info cinfo;
+		const uint16_t *cmap;
+		uint32_t ccmd[512], cbytes, ctcfg;
+
+		if (cfd < 0 || ioctl(cfd, AE350_GFX3D_IOC_INFO, &cinfo) != 0)
+			_exit(1);
+		cmap = (const uint16_t *)mmap(NULL, cinfo.color_mmap_bytes, PROT_READ,
+					      MAP_SHARED, cfd, 0);
+		if (cmap == MAP_FAILED)
+			_exit(2);
+		if (v2_setup_solid_tex_client(cfd, 0x07E0u, &ctcfg) != 0)
+			_exit(3);
+		cbytes = v2_build_tex_quad_cmd(ccmd, sizeof(ccmd), 0x001Fu, ctcfg);
+		for (int r = 0; r < 16; r++) {
+			uint16_t lo, hi;
+			if (v2_submit_raw(cfd, 64, 64, ccmd, cbytes, 0, 0, 0, 0, 0, 0, 0, 0, NULL) != 0)
+				_exit(4);
+			v2_crc_rect_rgb565(cmap, 64, 64, 64, &lo, &hi);
+			if (lo != 0x07E0u || hi != 0x07E0u)
+				_exit(5);
+		}
+		munmap((void *)cmap, cinfo.color_mmap_bytes);
+		close(cfd);
+		_exit(0);
+	}
+	for (int r = 0; r < 16; r++) {
+		uint16_t lo, hi;
+		uint32_t crc;
+		if (v2_submit_raw(fd_a, 64, 64, cmd_a, bytes_a, 0, 0, 0, 0, 0, 0, 0, 0, NULL) != 0) {
+			waitpid(pid, NULL, 0);
+			goto err;
+		}
+		crc = v2_crc_rect_rgb565(map_a, 64, 64, 64, &lo, &hi);
+		if (lo != 0xF800u || hi != 0xF800u || crc != exp_crc_a) {
+			waitpid(pid, NULL, 0);
+			fprintf(stderr, "ISOLATION FAIL: concurrent parent mismatch r=%d\n", r);
+			goto err;
+		}
+	}
+	if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+		fprintf(stderr, "ISOLATION FAIL: child failed status=%d\n", status);
+		goto err;
+	}
+	munmap((void *)map_a, info_a.color_mmap_bytes);
+	close(fd_a);
+	printf("GFX3D_V2_ISOLATION PASS crc_a=%08x crc_b=%08x\n", exp_crc_a, exp_crc_b);
+	return 0;
+
+err:
+	if (map_b != MAP_FAILED) munmap((void *)map_b, info_b.color_mmap_bytes);
+	if (map_a != MAP_FAILED) munmap((void *)map_a, info_a.color_mmap_bytes);
+	if (fd_b >= 0) close(fd_b);
+	if (fd_a >= 0) close(fd_a);
+	return 1;
+}
+
+static int test_v2_overlap_and_direct(void)
+{
+	Display *dpy = XOpenDisplay(NULL);
+	int scr;
+	Window root, win_bg, win_fg, win_dir, child;
+	XVisualInfo *vi;
+	GLXContext ctx;
+	GC fg_gc;
+	int attrs[] = { GLX_RGBA, GLX_DOUBLEBUFFER, GLX_DEPTH_SIZE, 16, None };
+	uint32_t fg_crc_before = 0u, fg_crc_after = 0u, dir_crc = 0u;
+	int fg_cols = 0, dir_cols = 0, rx = 0, ry = 0;
+
+	if (!dpy) {
+		fprintf(stderr, "OVERLAP/DIRECT FAIL: cannot open DISPLAY\n");
+		return 1;
+	}
+	scr = DefaultScreen(dpy);
+	root = RootWindow(dpy, scr);
+	vi = glXChooseVisual(dpy, scr, attrs);
+	if (!vi) {
+		fprintf(stderr, "OVERLAP/DIRECT FAIL: no GLX visual\n");
+		XCloseDisplay(dpy);
+		return 1;
+	}
+
+	/* 1. Default x11 presentation respects overlapping foreground window */
+	setenv("AE350_GFX3D", "1", 1);
+	setenv("AE350_GL_PRESENT", "x11", 1);
+
+	win_bg = XCreateSimpleWindow(dpy, root, 60, 60, 200, 160, 0,
+				     WhitePixel(dpy, scr), BlackPixel(dpy, scr));
+	XSelectInput(dpy, win_bg, StructureNotifyMask);
+	XStoreName(dpy, win_bg, "gfx3d_v2_bg");
+	XMapWindow(dpy, win_bg);
+	v2_wait_mapped(dpy, root, win_bg);
+
+	win_fg = XCreateSimpleWindow(dpy, root, 100, 90, 120, 100, 0,
+				     WhitePixel(dpy, scr), BlackPixel(dpy, scr));
+	XSelectInput(dpy, win_fg, StructureNotifyMask);
+	XStoreName(dpy, win_fg, "gfx3d_v2_fg");
+	XMapRaised(dpy, win_fg);
+	v2_wait_mapped(dpy, root, win_fg);
+
+	int fg_rx = 0, fg_ry = 0;
+	if (!XTranslateCoordinates(dpy, win_fg, root, 0, 0, &fg_rx, &fg_ry, &child)) {
+		fprintf(stderr, "OVERLAP FAIL: translate fg coords\n");
+		XDestroyWindow(dpy, win_fg);
+		XDestroyWindow(dpy, win_bg);
+		XFree(vi);
+		XCloseDisplay(dpy);
+		return 1;
+	}
+
+	fg_gc = XCreateGC(dpy, win_fg, 0, NULL);
+	XSetForeground(dpy, fg_gc, alloc_rgb_pixel(dpy, scr, 255, 0, 255));
+	XFillRectangle(dpy, win_fg, fg_gc, 0, 0, 120, 100);
+	XSync(dpy, False);
+	usleep(20000);
+
+	fg_cols = v2_verify_rect_pixels(dpy, root, fg_rx, fg_ry, 120, 100, &fg_crc_before);
+	if (fg_cols != 1) {
+		fprintf(stderr, "OVERLAP FAIL: initial win_fg colors=%d (exp 1, rx=%d ry=%d)\n",
+			fg_cols, fg_rx, fg_ry);
+		XFreeGC(dpy, fg_gc);
+		XDestroyWindow(dpy, win_fg);
+		XDestroyWindow(dpy, win_bg);
+		XFree(vi);
+		XCloseDisplay(dpy);
+		return 1;
+	}
+
+	ctx = glXCreateContext(dpy, vi, NULL, True);
+	if (!ctx || !glXMakeCurrent(dpy, win_bg, ctx) ||
+	    strcmp(ae350_glx_backend_name(), "HW-AE350-GFX3D") != 0) {
+		fprintf(stderr, "OVERLAP FAIL: HW GLX context failed (%s)\n",
+			ae350_glx_backend_name());
+		if (ctx) glXDestroyContext(dpy, ctx);
+		XFreeGC(dpy, fg_gc);
+		XDestroyWindow(dpy, win_fg);
+		XDestroyWindow(dpy, win_bg);
+		XFree(vi);
+		XCloseDisplay(dpy);
+		return 1;
+	}
+	glViewport(0, 0, 200, 160);
+	glMatrixMode(GL_PROJECTION); glLoadIdentity();
+	glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+	glDisable(GL_LIGHTING); glDisable(GL_TEXTURE_2D); glDisable(GL_DEPTH_TEST);
+	glShadeModel(GL_SMOOTH);
+
+	for (int f = 0; f < 10; f++) {
+		glClearColor(0.1f, 0.7f, 0.2f, 1.0f);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glBegin(GL_TRIANGLES);
+		glColor3f(1.0f, 0.0f, 0.0f); glVertex3f(-0.9f, -0.9f, 0.0f);
+		glColor3f(0.0f, 0.0f, 1.0f); glVertex3f( 0.9f, -0.9f, 0.0f);
+		glColor3f(1.0f, 1.0f, 0.0f); glVertex3f( 0.0f,  0.9f, 0.0f);
+		glEnd();
+		glXSwapBuffers(dpy, win_bg);
+	}
+	XSync(dpy, False);
+
+	fg_cols = v2_verify_rect_pixels(dpy, root, fg_rx, fg_ry, 120, 100, &fg_crc_after);
+	glXMakeCurrent(dpy, 0, NULL);
+	glXDestroyContext(dpy, ctx);
+	XFreeGC(dpy, fg_gc);
+	XDestroyWindow(dpy, win_fg);
+	XDestroyWindow(dpy, win_bg);
+	XSync(dpy, False);
+
+	if (fg_cols != 1 || fg_crc_after != fg_crc_before) {
+		fprintf(stderr, "OVERLAP FAIL: fg corrupted colors=%d crc=%08x exp=%08x\n",
+			fg_cols, fg_crc_after, fg_crc_before);
+		XFree(vi);
+		XCloseDisplay(dpy);
+		return 1;
+	}
+	printf("GFX3D_V2_OVERLAP PASS crc=%08x\n", fg_crc_after);
+
+	/* 2. Exclusive direct blit path */
+	setenv("AE350_GL_PRESENT", "direct", 1);
+	win_dir = XCreateSimpleWindow(dpy, root, 400, 280, 160, 120, 0,
+				      WhitePixel(dpy, scr), BlackPixel(dpy, scr));
+	XSelectInput(dpy, win_dir, StructureNotifyMask);
+	XStoreName(dpy, win_dir, "gfx3d_v2_direct");
+	XMapRaised(dpy, win_dir);
+	v2_wait_mapped(dpy, root, win_dir);
+
+	if (!XTranslateCoordinates(dpy, win_dir, root, 0, 0, &rx, &ry, &child) ||
+	    rx < 0 || ry < 0 || rx + 160 > DisplayWidth(dpy, scr) ||
+	    ry + 120 > DisplayHeight(dpy, scr)) {
+		fprintf(stderr, "DIRECT FAIL: bad coords rx=%d ry=%d\n", rx, ry);
+		XDestroyWindow(dpy, win_dir);
+		XFree(vi);
+		XCloseDisplay(dpy);
+		return 1;
+	}
+
+	ctx = glXCreateContext(dpy, vi, NULL, True);
+	XFree(vi);
+	if (!ctx || !glXMakeCurrent(dpy, win_dir, ctx) ||
+	    strcmp(ae350_glx_backend_name(), "HW-AE350-GFX3D") != 0) {
+		fprintf(stderr, "DIRECT FAIL: HW GLX context failed\n");
+		if (ctx) glXDestroyContext(dpy, ctx);
+		XDestroyWindow(dpy, win_dir);
+		XCloseDisplay(dpy);
+		return 1;
+	}
+	glViewport(0, 0, 160, 120);
+	glMatrixMode(GL_PROJECTION); glLoadIdentity();
+	glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+	glDisable(GL_LIGHTING); glDisable(GL_TEXTURE_2D); glDisable(GL_DEPTH_TEST);
+	glShadeModel(GL_SMOOTH);
+
+	for (int f = 0; f < 10; f++) {
+		glClearColor(0.05f, 0.10f, 0.35f, 1.0f);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glBegin(GL_TRIANGLES);
+		glColor3f(1.0f, 0.1f, 0.1f); glVertex3f(-0.9f, -0.9f, 0.0f);
+		glColor3f(0.1f, 1.0f, 0.1f); glVertex3f( 0.9f, -0.9f, 0.0f);
+		glColor3f(1.0f, 1.0f, 0.1f); glVertex3f( 0.0f,  0.9f, 0.0f);
+		glEnd();
+		glXSwapBuffers(dpy, win_dir);
+	}
+	unsigned long px_out = ae350_glx_last_pixels_out();
+	dir_cols = v2_verify_rect_pixels(dpy, root, rx, ry, 160, 120, &dir_crc);
+
+	glXMakeCurrent(dpy, 0, NULL);
+	glXDestroyContext(dpy, ctx);
+	XDestroyWindow(dpy, win_dir);
+	XCloseDisplay(dpy);
+
+	if (px_out == 0ul || dir_cols < 4 || dir_crc == 0u) {
+		fprintf(stderr, "DIRECT FAIL: px_out=%lu cols=%d crc=%08x\n",
+			px_out, dir_cols, dir_crc);
+		return 1;
+	}
+	printf("GFX3D_V2_DIRECT PASS px=%lu colors=%d crc=%08x\n",
+	       px_out, dir_cols, dir_crc);
+	return 0;
+}
+
+static int run_gfx3d_v2_test(void)
+{
+	if (test_v2_security() != 0)
+		return 1;
+	if (test_v2_isolation() != 0)
+		return 1;
+	if (test_v2_overlap_and_direct() != 0)
+		return 1;
 	return 0;
 }
 
@@ -748,6 +1584,8 @@ int main(int argc, char **argv)
 		return run_glxgears(argc, argv);
 	if (strcmp(name, "glxmesh") == 0)
 		return run_glxmesh(argc, argv);
+	if (strcmp(name, "gfx3d_v2_test") == 0)
+		return run_gfx3d_v2_test();
 	if (argc >= 2) {
 		if (strcmp(argv[1], "wm") == 0)
 			return run_wm();
@@ -757,7 +1595,9 @@ int main(int argc, char **argv)
 			return run_glxgears(argc - 1, argv + 1);
 		if (strcmp(argv[1], "glxmesh") == 0)
 			return run_glxmesh(argc - 1, argv + 1);
+		if (strcmp(argv[1], "gfx3d_v2_test") == 0)
+			return run_gfx3d_v2_test();
 	}
-	fprintf(stderr, "Usage: ae350_wm | xinfo | glxgears [--frames N] | glxmesh [--frames N]\n");
+	fprintf(stderr, "Usage: ae350_wm | xinfo | glxgears [--frames N] | glxmesh [--frames N] | gfx3d_v2_test\n");
 	return 1;
 }

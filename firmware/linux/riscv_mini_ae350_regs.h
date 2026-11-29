@@ -12,6 +12,7 @@
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/irqflags.h>
 #include <linux/math64.h>
 #include <linux/types.h>
 
@@ -116,8 +117,7 @@ enum ae350_gfx2d_reg {
 	AE350_G_LUT_DATA	= 184,
 };
 
-/* GFX3D registers inside the GFX2D 4 KiB page (+0x100..+0x188). */
-#define AE350_G3D_TRI_BASE		0x100u
+/* GFX3D registers inside the GFX2D 4 KiB page (+0x160..+0x194). */
 #define AE350_G3D_CTRL			0x160u
 #define AE350_G3D_STATUS		0x164u
 #define AE350_G3D_FB_ADDR		0x168u
@@ -129,10 +129,15 @@ enum ae350_gfx2d_reg {
 #define AE350_G3D_TMEM_ADDR		0x180u
 #define AE350_G3D_TMEM_DATA		0x184u
 #define AE350_G3D_PIXELS_OUT		0x188u
+#define AE350_G3D_CMD_ADDR		0x18Cu
+#define AE350_G3D_CMD_BYTES		0x190u
+#define AE350_G3D_CYCLES		0x194u
 
+#define AE350_G3D_ABI_VERSION_HW	2u
 #define AE350_G3D_STATUS_BUSY		BIT(0)
 #define AE350_G3D_STATUS_DONE		BIT(1)
 #define AE350_G3D_STATUS_ERR_PARAM	BIT(2)
+#define AE350_G3D_STATUS_VERSION(st)	(((st) >> 8) & 0xFFu)
 
 #define AE350_G3D_TEX_EN		BIT(0)
 #define AE350_G3D_BILINEAR_EN		BIT(1)
@@ -418,30 +423,40 @@ static inline int ae350_video_set_custom_mode(
  * use the S/U twins ucctlbeginaddr/ucctlcommand (0x80b/0x80c),
  * which require CCTL_SUEN (bit 8 of mcache_ctl) set by M-mode
  * firmware (BIOS runtime init). Command 1 = L1D_VA_WB clean. */
-static inline void ae350_cache_clean_range(u32 addr, u32 bytes)
+static inline void ae350_cache_cctl_range(u32 addr, u32 bytes, u32 cmd)
 {
-	u32 end = addr + bytes;
+	u32 end;
 
+	if (!bytes)
+		return;
+	end = addr + bytes;
 	addr &= ~31u;
+	asm volatile("" ::: "memory");
 	while (addr < end) {
-		asm volatile("csrw 0x80b, %0" :: "r"(addr));
-		asm volatile("csrw 0x80c, %0" :: "r"(1u));
-		addr += 32u;
+		unsigned long flags;
+		u32 batch = 64u;
+
+		raw_local_irq_save(flags);
+		while (addr < end && batch--) {
+			asm volatile(
+				"csrw 0x80b, %0\n\t"
+				"csrw 0x80c, %1"
+				:: "r"(addr), "r"(cmd) : "memory");
+			addr += 32u;
+		}
+		raw_local_irq_restore(flags);
 	}
 	asm volatile("fence" ::: "memory");
 }
 
+static inline void ae350_cache_clean_range(u32 addr, u32 bytes)
+{
+	ae350_cache_cctl_range(addr, bytes, 1u);
+}
+
 static inline void ae350_cache_inval_range(u32 addr, u32 bytes)
 {
-	u32 end = addr + bytes;
-
-	addr &= ~31u;
-	while (addr < end) {
-		asm volatile("csrw 0x80b, %0" :: "r"(addr));
-		asm volatile("csrw 0x80c, %0" :: "r"(0u));
-		addr += 32u;
-	}
-	asm volatile("fence" ::: "memory");
+	ae350_cache_cctl_range(addr, bytes, 0u);
 }
 
 /* GFX2D helpers. STATUS: bit0 busy, bit1 done, bit2 error. */
@@ -472,6 +487,30 @@ static inline int ae350_gfx2d_run(void __iomem *gfx)
 	return ae350_gfx2d_wait(gfx, 0x40000);
 }
 
+static inline int ae350_gfx2d_wait_idle(void __iomem *gfx, u32 rounds)
+{
+	u32 i;
+
+	for (i = 0; i < rounds; i++) {
+		if (!(readl(gfx + AE350_G_STATUS) & AE350_G_STATUS_BUSY))
+			return 0;
+		cpu_relax();
+	}
+	return -ETIMEDOUT;
+}
+
+static inline int ae350_gfx3d_wait_idle(void __iomem *gfx, u32 rounds)
+{
+	u32 i;
+
+	for (i = 0; i < rounds; i++) {
+		if (!(readl(gfx + AE350_G3D_STATUS) & AE350_G3D_STATUS_BUSY))
+			return 0;
+		cpu_relax();
+	}
+	return -ETIMEDOUT;
+}
+
 static inline int ae350_gfx3d_wait(void __iomem *gfx, u32 rounds)
 {
 	u32 i;
@@ -484,15 +523,6 @@ static inline int ae350_gfx3d_wait(void __iomem *gfx, u32 rounds)
 		cpu_relax();
 	}
 	return -ETIMEDOUT;
-}
-
-static inline void ae350_gfx3d_init_shader(void __iomem *gfx)
-{
-	/* ShaderALU Stage 0: MUL_UNORM8(R0, SRC, R2) */
-	writel(0u, gfx + AE350_G_SHADER_CFG);
-	writel(0x4E4E4000u, gfx + AE350_G_INST0_LO);
-	writel(0x400F420Eu, gfx + AE350_G_INST0_HI);
-	writel(0xFF000000u, gfx + AE350_G3D_BG_COLOR);
 }
 
 #define AE350_G_INST_HI(op, pred, dst, wr, s0, s1, s2, swz0)		\

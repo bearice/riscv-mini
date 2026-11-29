@@ -1,16 +1,11 @@
-"""Integrated GFX3D Pipeline (Stage 2..4) connecting to Gfx2DEngine.frag3d.
-
-Composes:
-  TriRasterizer -> PerspRecipUnit (5 cyc) -> TmemSampler + ZBufferUnit (2 cyc)
-  -> Frag3DPort (Gfx2DEngine) -> ZBufferUnit Late-Z commit.
-"""
+"""Integrated GFX3D v2 Pipeline (TrapRasterizer + Persp + TMEM + 8-Bank Z -> Frag3DPort)."""
 from migen import *
 
 from gateware.machines.mega138k_ae350.peripherals.gfx3d_persp import (
     PerspRecipUnit,
     ZBufferUnit,
 )
-from gateware.machines.mega138k_ae350.peripherals.gfx3d_raster import TriRasterizer
+from gateware.machines.mega138k_ae350.peripherals.gfx3d_raster import TrapRasterizer
 from gateware.machines.mega138k_ae350.peripherals.gfx3d_tmem import (
     Tmem4Bank,
     TmemSampler,
@@ -18,16 +13,17 @@ from gateware.machines.mega138k_ae350.peripherals.gfx3d_tmem import (
 
 
 class Gfx3DPipeline(Module):
-    """Complete GFX3D raster + perspective + TMEM + Z-buffer front-end."""
+    """Complete GFX3D v2 raster + perspective + TMEM + Z-buffer front-end."""
 
-    def __init__(self, frag3d, tmem_depth_per_bank=1024, z_max_width=2048,
-                 clock_domain="ddr"):
+    def __init__(self, frag3d, tmem_depth_per_bank=1024, z_max_width=1024,
+                 clock_domain="ddr", tmem_reg_wr=False, split_stall=False):
         self.frag3d = frag3d
 
-        self.tri = TriRasterizer()
-        self.persp = PerspRecipUnit(clock_domain=clock_domain)
+        self.tri = TrapRasterizer()
+        self.persp = PerspRecipUnit(clock_domain=clock_domain,
+                                    split_stall=split_stall)
         self.tmem = Tmem4Bank(depth_per_bank=tmem_depth_per_bank,
-                              clock_domain=clock_domain)
+                              clock_domain=clock_domain, reg_wr=tmem_reg_wr)
         self.sampler = TmemSampler(self.tmem)
         self.zbuf = ZBufferUnit(max_width=z_max_width,
                                 clock_domain=clock_domain)
@@ -40,9 +36,7 @@ class Gfx3DPipeline(Module):
             self.zbuf,
         ]
 
-        # Total sideband delay: PerspRecipUnit.LATENCY (9) + TmemSampler.LATENCY (3) = 12
-        # Store sideband (x[12], y[12], z_hi[16], rgba[32] = 72b) in a 16-entry
-        # circular BSRAM buffer to save ~800 FFs.
+        # Sideband delay: PerspRecipUnit.LATENCY (10) + TmemSampler.LATENCY (3) = 13 cycles
         sb_len = PerspRecipUnit.LATENCY + TmemSampler.LATENCY
         sb_mem = Memory(72, 16, name="g3d_sb_mem")
         sb_wr = sb_mem.get_port(write_capable=True, clock_domain=clock_domain)
@@ -51,30 +45,45 @@ class Gfx3DPipeline(Module):
 
         sb_wp = Signal(4)
         sb_rp = Signal(4)
+        sb_q1 = Signal(72, reset_less=True)
         sb_q2 = Signal(72, reset_less=True)
 
         stall = Signal()
+        if split_stall:
+            self.comb += [
+                stall.eq(~frag3d.ready_g[6]),
+                self.tri.ready.eq(frag3d.ready_g[0]),
+                self.persp.stall.eq(~frag3d.ready_g[1]),
+                self.persp.stall_b.eq(~frag3d.ready_g[2]),
+                self.persp.stall_c.eq(~frag3d.ready_g[3]),
+                self.persp.stall_d.eq(~frag3d.ready_g[4]),
+                self.sampler.stall.eq(~frag3d.ready_g[5]),
+            ]
+        else:
+            self.comb += [
+                stall.eq(~frag3d.ready),
+                self.tri.ready.eq(frag3d.ready),
+                self.persp.stall.eq(stall),
+                self.sampler.stall.eq(stall),
+            ]
         self.comb += [
-            stall.eq(~frag3d.ready),
-            self.tri.ready.eq(frag3d.ready),
-            self.persp.stall.eq(stall),
-            self.sampler.stall.eq(stall),
             self.zbuf.stall.eq(stall),
             sb_wr.adr.eq(sb_wp),
             sb_wr.we.eq(~stall),
             sb_wr.dat_w.eq(Cat(self.tri.x_out, self.tri.y_out,
                                self.tri.z_out[16:32], self.tri.rgba_out)),
-            sb_rp.eq(sb_wp - (sb_len - 2)),
+            sb_rp.eq(sb_wp - (sb_len - 3)),
             sb_rd.adr.eq(sb_rp),
             sb_rd.re.eq(~stall),
         ]
 
         self.sync += If(~stall,
             sb_wp.eq(sb_wp + 1),
-            sb_q2.eq(sb_rd.dat_r),
+            sb_q1.eq(sb_rd.dat_r),
+            sb_q2.eq(sb_q1),
         )
 
-        # TriRasterizer -> PerspRecipUnit -> TmemSampler
+        # TrapRasterizer -> PerspRecipUnit -> TmemSampler
         self.comb += [
             self.persp.valid_in.eq(self.tri.valid_out),
             self.persp.persp_en.eq(self.tri.persp_en_out),

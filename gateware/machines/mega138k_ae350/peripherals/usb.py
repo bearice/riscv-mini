@@ -72,12 +72,23 @@ class USBRegisterBridge(LiteXModule):
     """One owned APB operation, independent AXI address/data acceptance."""
     def __init__(self, native, clock_hz=60000000, identity=0xae350c01):
         from migen import FSM, If, NextValue, NextState
-        from litex.soc.interconnect.axi import AXILiteClockDomainCrossing
+        from gateware.machines.mega138k_ae350.sd_cdc import crossing
         self.off, self.wdata, self.rdata = Signal(12), Signal(32), Signal(32)
         self.selected, self.write, self.commit, self.complete, self.error = [Signal() for _ in range(5)]
         self.raw_status = Signal(4)
         self.bus = b = AXILiteInterface(data_width=32, address_width=32)
-        self.cdc = AXILiteClockDomainCrossing(b, native, cd_from='sys', cd_to='usb')
+        self.aw_cdc = aw_cdc = crossing(b.aw.description, 'sys', 'usb')
+        self.w_cdc  = w_cdc  = crossing(b.w.description,  'sys', 'usb')
+        self.b_cdc  = b_cdc  = crossing(b.b.description,  'usb', 'sys')
+        self.ar_cdc = ar_cdc = crossing(b.ar.description, 'sys', 'usb')
+        self.r_cdc  = r_cdc  = crossing(b.r.description,  'usb', 'sys')
+        self.comb += [
+            b.aw.connect(aw_cdc.sink), aw_cdc.source.connect(native.aw),
+            b.w.connect(w_cdc.sink),   w_cdc.source.connect(native.w),
+            native.b.connect(b_cdc.sink), b_cdc.source.connect(b.b),
+            b.ar.connect(ar_cdc.sink), ar_cdc.source.connect(native.ar),
+            native.r.connect(r_cdc.sink), r_cdc.source.connect(b.r),
+        ]
         self.fsm = f = FSM(reset_state='IDLE')
         f.act('IDLE', If(self.selected & self.commit,
             If(self.off >= 0x100,

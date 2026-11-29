@@ -41,6 +41,7 @@ GLXDrawable glXGetCurrentDrawable(void);
 
 const char *ae350_glx_backend_name(void);
 unsigned long ae350_glx_last_pixels_out(void);
+unsigned long ae350_glx_last_hw_cycles(void);
 
 #ifdef __cplusplus
 }

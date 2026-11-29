@@ -1,17 +1,149 @@
-"""Host simulation test for GFX3D integrated into Gfx2D APB + DDR3UI."""
-import unittest
+"""Host SoC simulation tests for GFX3D v2 integrated into Gfx2D APB + DDR3UI.
 
+Verifies:
+1. STATUS VERSION=2, CYCLES > 0, alignment / opcode ERR_PARAM rejection, APB lock.
+2. Golden 64B CMD_TRAP_RGB packet end-to-end into native RGB565 & XRGB8888 targets.
+3. Perspective-correct textured CMD_TRAP_TEX via APB TMEM + CMD_LOAD_TMEM (RGB565).
+4. Single-submission Clear Barrier (draw A -> partial CMD_CLEAR crossing Z blk -> draw B).
+5. Horizontal OOB DDR3UI address audit & Z-block dirty/loaded index verification.
+6. CMD_BLIT_RGB565 across all 3 halfword alignment classes with zero src over-read / dst clobber.
+7. Cross-trapezoid Z-row retention (zero duplicate DDR Z reads on same row).
+"""
+import unittest
 from migen import *
 from migen.sim import passive, run_simulation
 
 from gateware.machines.mega138k_ae350 import address_map as amap
-from gateware.machines.mega138k_ae350.peripherals.gfx2d import Gfx2D
+from gateware.machines.mega138k_ae350.peripherals.gfx2d import (
+    FMT_XRGB8888 as FMT2D_XRGB8888,
+    Gfx2D,
+    OP_FILL_RECT,
+)
+from tests.mega138k_ae350.gfx3d_stage3_raster_test import (
+    GOLDEN_TRAP_RGB_HEX,
+    pack_rgb_q10_11,
+    setup_triangle_traps,
+)
 
 
-class TestGfx3DSoCCSR(unittest.TestCase):
-    def test_csr_textured_triangle_to_ddr3(self):
+def encode_set_target(fb_addr, fb_stride, fb_w, fb_h, fb_fmt,
+                      zbuf_addr, zbuf_stride, z_cfg, tex_cfg=0, bg_color=0xFF000000):
+    w0 = 1 | ((fb_fmt & 3) << 4) | ((fb_w & 0xFFF) << 8) | ((fb_h & 0xFFF) << 20)
+    return [
+        w0, fb_addr, fb_stride, zbuf_addr,
+        zbuf_stride, z_cfg & 0x3F, tex_cfg & 0x1FFFFFF, bg_color,
+    ]
+
+
+def encode_clear(x, y, w, h, color_val, z_val, clear_color=1, clear_z=1):
+    w0 = 2 | ((clear_color & 1) << 4) | ((clear_z & 1) << 5)
+    w1 = (x & 0xFFF) | ((y & 0xFFF) << 16)
+    w2 = (w & 0xFFF) | ((h & 0xFFF) << 16)
+    return [w0, w1, w2, color_val & 0xFFFFFFFF, z_val & 0xFFFF, 0, 0, 0]
+
+
+def encode_trap(t, is_tex=False, ov_z=0, z_cfg=0, ov_tex=0, tex_cfg=0):
+    op = 4 if is_tex else 3
+    flags = (
+        ((t.get("gouraud_en", 1) & 1) << 0)
+        | (((t.get("persp_en", 0) & 1) if is_tex else 0) << 1)
+        | ((ov_z & 1) << 2)
+        | (((ov_tex & 1) if is_tex else 0) << 3)
+    )
+    w0 = op | (flags << 4) | ((t["y_start"] & 0xFFF) << 8) | ((t["y_count"] & 0xFFF) << 20)
+    r0, g0, b0 = t["r_init"] / 2048.0, t["g_init"] / 2048.0, t["b_init"] / 2048.0
+    drx, dgx, dbx = t["dr_dx"] / 2048.0, t["dg_dx"] / 2048.0, t["db_dx"] / 2048.0
+    drs, dgs, dbs = t["dr_step0"] / 2048.0, t["dg_step0"] / 2048.0, t["db_step0"] / 2048.0
+    rgb0_lo, rgb0_hi = pack_rgb_q10_11(r0, g0, b0)
+    drx_lo, drx_hi = pack_rgb_q10_11(drx, dgx, dbx)
+    drs_lo, drs_hi = pack_rgb_q10_11(drs, dgs, dbs)
+    words = [
+        w0,
+        t["xL_init"] & 0xFFFFFFFF,
+        t["dxL_dy"] & 0xFFFFFFFF,
+        t["xR_init"] & 0xFFFFFFFF,
+        t["dxR_dy"] & 0xFFFFFFFF,
+        t["z_init"] & 0xFFFFFFFF,
+        t["dz_dx"] & 0xFFFFFFFF,
+        t["dz_step0"] & 0xFFFFFFFF,
+        rgb0_lo, rgb0_hi,
+        drx_lo, drx_hi,
+        drs_lo, drs_hi,
+        ((t.get("alpha_const", 0xFF) & 0xFF) << 24) | (z_cfg & 0x3F),
+        (tex_cfg & 0x1FFFFFF) if is_tex else 0,
+    ]
+    if is_tex:
+        words.extend([
+            t.get("s_init", 0) & 0xFFFFFFFF,
+            t.get("ds_dx", 0) & 0xFFFFFFFF,
+            t.get("ds_step0", 0) & 0xFFFFFFFF,
+            t.get("t_init", 0) & 0xFFFFFFFF,
+            t.get("dt_dx", 0) & 0xFFFFFFFF,
+            t.get("dt_step0", 0) & 0xFFFFFFFF,
+            t.get("q_init", 0x40000000) & 0xFFFFFFFF,
+            t.get("dq_dx", 0) & 0xFFFFFFFF,
+            t.get("dq_step0", 0) & 0xFFFFFFFF,
+            0, 0, 0, 0, 0, 0, 0,
+        ])
+    return words
+
+
+def encode_blit_rgb565(src_addr, src_stride, dst_addr, dst_stride, dst_x, dst_y, w, h, src_x, src_y):
+    return [
+        5, src_addr, src_stride, dst_addr, dst_stride,
+        (dst_x & 0xFFFF) | ((dst_y & 0xFFFF) << 16),
+        (w & 0xFFFF) | ((h & 0xFFFF) << 16),
+        (src_x & 0xFFFF) | ((src_y & 0xFFFF) << 16),
+    ]
+
+
+def encode_load_tmem(src_addr, texel_count, tex_cfg, src_is_rgb565=1):
+    w0 = 6 | ((src_is_rgb565 & 1) << 4)
+    return [w0, src_addr, texel_count & 0xFFFF, tex_cfg & 0x1FFFFFF, 0, 0, 0, 0]
+
+
+def encode_end():
+    return [0] * 8
+
+
+def rgb888_to_565(r, g, b):
+    return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
+
+
+class TestGfx3Dv2SoCCSR(unittest.TestCase):
+    def test_v2_cmdlist_clear_barrier_oob_blit_and_z_retention(self):
         dut = Gfx2D(ddr_size=1 << 20)
-        ddr_mem = {}  # beat_addr (32B aligned) -> 256-bit int
+        ddr_mem = {}
+        ui_trace = []  # ("R"|"W", byte_addr, mask_n)
+
+        def write_cmdlist(base_addr, word_lists):
+            all_words = []
+            for wl in word_lists:
+                assert len(wl) % 8 == 0
+                all_words.extend(wl)
+            for b_idx in range(0, len(all_words), 8):
+                beat = 0
+                for j in range(8):
+                    beat |= (all_words[b_idx + j] & 0xFFFFFFFF) << (32 * j)
+                ddr_mem[base_addr + (b_idx // 8) * 32] = beat
+            return len(all_words) * 4
+
+        def read_u16(base, stride_b, x, y):
+            p = base + y * stride_b + x * 2
+            beat = ddr_mem.get(p & ~31, 0)
+            return (beat >> (8 * (p & 31))) & 0xFFFF
+
+        def read_u32(base, stride_b, x, y):
+            p = base + y * stride_b + x * 4
+            beat = ddr_mem.get(p & ~31, 0)
+            return (beat >> (8 * (p & 31))) & 0xFFFFFFFF
+
+        def write_u16(base, stride_b, x, y, val):
+            p = base + y * stride_b + x * 2
+            blk = p & ~31
+            sh = 8 * (p & 31)
+            beat = ddr_mem.get(blk, 0)
+            ddr_mem[blk] = (beat & ~(0xFFFF << sh)) | ((val & 0xFFFF) << sh)
 
         def apb_write(off, val):
             yield dut.selected.eq(1)
@@ -48,264 +180,316 @@ class TestGfx3DSoCCSR(unittest.TestCase):
                 if cmd_en and cmd == 0 and wr_en:
                     addr = yield dut.ui.addr
                     wdata = yield dut.ui.wr_data
-                    mask_n = yield dut.ui.wr_data_mask  # active-low
+                    mask_n = yield dut.ui.wr_data_mask
                     byte_addr = addr << 2
+                    ui_trace.append(("W", byte_addr, mask_n))
                     beat = ddr_mem.get(byte_addr, 0)
                     for b in range(32):
                         if not ((mask_n >> b) & 1):
-                            byte_val = (wdata >> (8 * b)) & 0xFF
-                            beat = (beat & ~(0xFF << (8 * b))) | (byte_val << (8 * b))
+                            bv = (wdata >> (8 * b)) & 0xFF
+                            beat = (beat & ~(0xFF << (8 * b))) | (bv << (8 * b))
                     ddr_mem[byte_addr] = beat
                     yield
                 elif cmd_en and cmd == 1:
                     addr = yield dut.ui.addr
                     byte_addr = addr << 2
-                    beat = ddr_mem.get(byte_addr, 0)
-                    yield dut.ui.rd_data.eq(beat)
+                    ui_trace.append(("R", byte_addr, 0))
+                    yield dut.ui.rd_data.eq(ddr_mem.get(byte_addr, 0))
                     yield dut.ui.rd_data_valid.eq(1)
                     yield
                     yield dut.ui.rd_data_valid.eq(0)
                 else:
                     yield
 
-        def cpu():
+        def run_cmdlist(cmd_addr, cmd_bytes, check_err=False, max_it=8000):
             reg = amap.GFX3D_REGS
-            fb_addr = 0x10000
-            stride = 64
-
-            # Configure ShaderALU INST0 = MUL_UNORM8(R0, SRC, R2) so textured
-            # (with RGBA=0xFFFFFFFF) and Gouraud (with tex_en=0) both output R0.
-            reg2d = amap.GFX2D_REGS
-            yield from apb_write(reg2d["SHADER_CFG"], 0)
-            yield from apb_write(reg2d["INST0_LO"], 0x4E4E4000)
-            yield from apb_write(reg2d["INST0_HI"], 0x400F420E)
-
-            # Configure 4x4 RGBA8888 texture in TMEM (log2_w=2, log2_h=2, tex_en=1, bilinear=0)
-            tex_cfg = (1 << 0) | (2 << 7) | (2 << 11)
-            yield from apb_write(reg["FB_ADDR"], fb_addr)
-            yield from apb_write(reg["FB_STRIDE"], stride)
-            yield from apb_write(reg["TEX_CFG"], tex_cfg)
-            yield from apb_write(reg["BG_COLOR"], 0xFF000000)
-            yield from apb_write(reg["Z_CFG"], (0 << 0) | (0 << 1) | (7 << 2) | (1 << 5))
-            yield from apb_write(reg["TMEM_ADDR"], 0)
-            for v in range(4):
-                for u in range(4):
-                    texel = 0xFF000000 | (u * 60) | ((v * 60) << 8) | (0x80 << 16)
-                    yield from apb_write(reg["TMEM_DATA"], texel)
-
-            # Wait a few cycles for TMEM CDC writes to settle in ddr domain
-            for _ in range(10):
-                yield
-
-            # Flat-top / right-angle triangle: (2,2), (6,2), (2,6)
-            # 12.4 fixed-point coords
-            x0, y0 = 2 << 4, 2 << 4
-            x1, y1 = 6 << 4, 2 << 4
-            x2, y2 = 2 << 4, 6 << 4
-            tri_words = [0] * 24
-            # V0 = (2,2), V1 = (6,2), V2 = (2,6)
-            tri_words[3] = (y0 << 16) | x0
-            tri_words[4] = 0x10000000   # Z0
-            tri_words[5] = 0            # S0 = 0
-            tri_words[6] = 0            # T0 = 0
-            tri_words[7] = 1 << 30      # Q0 = 1.0 (UQ2.30)
-            tri_words[8] = 0xFFFFFFFF   # RGBA0
-
-            tri_words[9] = (y1 << 16) | x1
-            tri_words[10] = 0x10000000  # Z1
-            tri_words[11] = 3 << 20     # S1 = 3.0 (Q12.20)
-            tri_words[12] = 0           # T1 = 0
-            tri_words[13] = 1 << 30     # Q1 = 1.0
-            tri_words[14] = 0xFFFFFFFF  # RGBA1
-
-            tri_words[15] = (y2 << 16) | x2
-            tri_words[16] = 0x10000000  # Z2
-            tri_words[17] = 0           # S2 = 0
-            tri_words[18] = 3 << 20     # T2 = 3.0
-            tri_words[19] = 1 << 30     # Q2 = 1.0
-            tri_words[20] = 0xFFFFFFFF  # RGBA2
-
-            tri_words[21] = (0 << 16) | 0        # SC_MIN (0, 0)
-            tri_words[22] = (63 << 16) | 63      # SC_MAX (63, 63)
-            tri_words[23] = 0
-
-            for i, w in enumerate(tri_words):
-                yield from apb_write(reg[f"TRI{i}"], w)
-
+            yield from apb_write(reg["CMD_ADDR"], cmd_addr)
+            yield from apb_write(reg["CMD_BYTES"], cmd_bytes)
             yield from apb_write(reg["CTRL"], 1)
-
-            for it in range(600):
+            for _ in range(max_it):
                 st = yield from apb_read(reg["STATUS"])
                 if not (st & 1):
                     break
                 yield
             else:
-                self.fail("GFX3D timed out")
-
+                self.fail("GFX3D v2 timed out")
             st = yield from apb_read(reg["STATUS"])
             pix = yield from apb_read(reg["PIXELS_OUT"])
-            self.assertEqual(st & 0x7, 0x2, f"unexpected status 0x{st:x}")
-            self.assertGreater(pix, 0)
+            cyc = yield from apb_read(reg["CYCLES"])
+            if check_err:
+                self.assertEqual(st & 0x7, 0x6, f"expected ERR_PARAM, got 0x{st:x}")
+            else:
+                self.assertEqual(st & 0x7, 0x2, f"unexpected status 0x{st:x}")
+            return st, pix, cyc
 
-            # Read pixel (2, 2) from DDR3 (should be texel (0,0) = 0xFF800000)
-            def read_fb(px, py):
-                p_addr = fb_addr + (py * stride + px) * 4
-                beat = ddr_mem.get(p_addr & ~31, 0)
-                shift = 8 * (p_addr & 31)
-                return (beat >> shift) & 0xFFFFFFFF
+        def cpu():
+            reg = amap.GFX3D_REGS
+            reg2d = amap.GFX2D_REGS
+            cmd_base = 0x02000
+            fb_addr = 0x10000
+            fb32_addr = 0x20000
+            zbuf_addr = 0x30000
+            tex_ddr_addr = 0x40000
+            blit_dst_addr = 0x50000
+            stride565 = 128  # 64 px * 2 bytes (32B aligned)
+            stride32 = 256   # 64 px * 4 bytes
 
-            def read_zb(zbuf_addr, px, py):
-                z_addr = zbuf_addr + (py * stride + px) * 2
-                beat = ddr_mem.get(z_addr & ~31, 0)
-                shift = 8 * (z_addr & 31)
-                return (beat >> shift) & 0xFFFF
+            # 0. Check VERSION == 2 in STATUS[15:8]
+            st0 = yield from apb_read(reg["STATUS"])
+            self.assertEqual((st0 >> 8) & 0xFF, 2)
 
-            def init_zb(zbuf_addr, rows, val=0xFFFF):
-                fill_beat = 0
-                for i in range(16):
-                    fill_beat |= (val << (16 * i))
-                for py in range(rows):
-                    for blk in range(stride // 16):
-                        ddr_mem[zbuf_addr + (py * stride + blk * 16) * 2] = fill_beat
+            # 1. Error checks: unaligned CMD_ADDR, zero CMD_BYTES, invalid opcode
+            yield from run_cmdlist(cmd_base + 4, 32, check_err=True)
+            yield from run_cmdlist(cmd_base, 0, check_err=True)
+            n = write_cmdlist(cmd_base, [[15] + [0] * 7])
+            yield from run_cmdlist(cmd_base, n, check_err=True)
 
-            def submit_and_wait(words, max_it=1200):
-                for i, w in enumerate(words):
-                    yield from apb_write(reg[f"TRI{i}"], w)
-                yield from apb_write(reg["CTRL"], 1)
-                for _ in range(max_it):
-                    st = yield from apb_read(reg["STATUS"])
-                    if not (st & 1):
-                        break
-                    yield
-                else:
-                    self.fail("GFX3D timed out")
-                st = yield from apb_read(reg["STATUS"])
-                pix = yield from apb_read(reg["PIXELS_OUT"])
-                return st, pix
+            # 2. Golden 64B CMD_TRAP_RGB end-to-end into RGB565 and XRGB8888 targets
+            raw64 = bytes.fromhex(GOLDEN_TRAP_RGB_HEX)
+            golden_words = [int.from_bytes(raw64[i * 4:(i + 1) * 4], "little") for i in range(16)]
+            # Clear target and execute golden packet (disable Z test/write since zbuf=0 here)
+            golden_no_z = list(golden_words)
+            golden_no_z[14] = (golden_words[14] & ~0x3F) | (1 << 5)
+            n = write_cmdlist(cmd_base, [
+                encode_set_target(fb_addr, stride565, 64, 32, 0, 0, 0, 1 << 5),
+                encode_clear(0, 0, 64, 32, 0x0000, 0xFFFF, clear_color=1, clear_z=0),
+                golden_no_z,
+                encode_end(),
+            ])
+            st, pix, cyc = yield from run_cmdlist(cmd_base, n)
+            self.assertEqual(pix, 4 + 5 + 6 + 6)
+            self.assertGreater(cyc, 0)
+            self.assertEqual(read_u16(fb_addr, stride565, 16, 10), rgb888_to_565(200, 100, 50))
+            self.assertEqual(read_u16(fb_addr, stride565, 15, 12), rgb888_to_565(208, 95, 55))
+            self.assertEqual(read_u16(fb_addr, stride565, 15, 13), rgb888_to_565(210, 93, 58))
+            self.assertEqual(read_u16(fb_addr, stride565, 14, 13), 0)
 
-            px_val = read_fb(2, 2)
-            self.assertEqual(px_val, 0xFF800000, f"got 0x{px_val:08x}")
+            # XRGB8888 output with same Golden packet
+            n = write_cmdlist(cmd_base, [
+                encode_set_target(fb32_addr, stride32, 64, 32, 1, 0, 0, 1 << 5),
+                encode_clear(0, 0, 64, 32, 0x00000000, 0xFFFF, clear_color=1, clear_z=0),
+                golden_no_z,
+                encode_end(),
+            ])
+            st, pix, _ = yield from run_cmdlist(cmd_base, n)
+            self.assertEqual(read_u32(fb32_addr, stride32, 16, 10), (0xFF << 24) | (200 << 16) | (100 << 8) | 50)
+            self.assertEqual(read_u32(fb32_addr, stride32, 15, 13), (0xFF << 24) | (210 << 16) | (93 << 8) | 58)
 
-            # 2. Single-pixel triangle (verifies intermediate valid stages in pipe_busy)
-            one_px = [0] * 24
-            one_px[0] = 1 << 11  # GOURAUD_EN
-            one_px[3] = (10 << 20) | (10 << 4)
-            one_px[4] = 0x20000000
-            one_px[7] = 1 << 30
-            one_px[8] = 0xFF112233
-            one_px[9] = (10 << 20) | ((11 << 4) + 8)
-            one_px[10] = 0x20000000
-            one_px[13] = 1 << 30
-            one_px[14] = 0xFF112233
-            one_px[15] = ((11 << 4) + 8) << 16 | (10 << 4)
-            one_px[16] = 0x20000000
-            one_px[19] = 1 << 30
-            one_px[20] = 0xFF112233
-            one_px[21] = 0
-            one_px[22] = (63 << 16) | 63
-            yield from apb_write(reg["TEX_CFG"], 0)
-            yield from apb_write(reg["Z_CFG"], (0 << 0) | (0 << 1) | (7 << 2) | (1 << 5))
-            st, pix = yield from submit_and_wait(one_px)
-            self.assertEqual(st & 0x7, 0x2, f"1px status 0x{st:x}")
-            self.assertEqual(pix, 1, f"expected 1 pixel, got {pix}")
-            self.assertEqual(read_fb(10, 10), 0xFF112233)
+            # 3. Single-submission Clear Barrier: draw tri A -> partial CMD_CLEAR crossing 16-px Z blk -> draw tri B
+            # Tri A covers [2..24) x [4..8) at Z=0x4000, color=0xF800 (red RGB565)
+            # Partial clear covers [x=5..21), y=[4..8) (crosses Z block 0/1 boundary at x=16!)
+            # to bg=0x001F (blue), Z=0xFFFF!
+            # Tri B covers [2..24) x [4..8) at Z=0x8000 (farther than 0x4000, closer than 0xFFFF!), color=0x07E0 (green) with Z_LESS:
+            # Expected:
+            # - x in [2..4] and [21..23]: Z was 0x4000 -> Tri B OCCLUDED -> preserves red 0xF800 and Z=0x4000!
+            # - x in [5..20]: Z was cleared to 0xFFFF -> Tri B PASSES -> overwritten with green 0x07E0 and Z=0x8000!
+            z_cfg_less = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 5)
+            tri_a = setup_triangle_traps([
+                (2, 4, 0x4000, 0, 0, 1, 255, 0, 0),
+                (24, 4, 0x4000, 0, 0, 1, 255, 0, 0),
+                (2, 8, 0x4000, 0, 0, 1, 255, 0, 0),
+            ], clip=(0, 0, 64, 16), gouraud=0)
+            tri_a_bot = setup_triangle_traps([
+                (24, 4, 0x4000, 0, 0, 1, 255, 0, 0),
+                (24, 8, 0x4000, 0, 0, 1, 255, 0, 0),
+                (2, 8, 0x4000, 0, 0, 1, 255, 0, 0),
+            ], clip=(0, 0, 64, 16), gouraud=0)
+            tri_b1 = setup_triangle_traps([
+                (2, 4, 0x8000, 0, 0, 1, 0, 255, 0),
+                (24, 4, 0x8000, 0, 0, 1, 0, 255, 0),
+                (2, 8, 0x8000, 0, 0, 1, 0, 255, 0),
+            ], clip=(0, 0, 64, 16), gouraud=0)
+            tri_b2 = setup_triangle_traps([
+                (24, 4, 0x8000, 0, 0, 1, 0, 255, 0),
+                (24, 8, 0x8000, 0, 0, 1, 0, 255, 0),
+                (2, 8, 0x8000, 0, 0, 1, 0, 255, 0),
+            ], clip=(0, 0, 64, 16), gouraud=0)
 
-            # 3. TEX_CFG[25] (uses_dst) must be rejected with ERR_PARAM
-            yield from apb_write(reg["TEX_CFG"], 1 << 25)
-            st, pix = yield from submit_and_wait(one_px)
-            self.assertEqual(st & 0x7, 0x6, f"expected DONE|ERR_PARAM, got 0x{st:x}")
-            self.assertEqual(pix, 0)
-            yield from apb_write(reg["TEX_CFG"], 0)
+            n = write_cmdlist(cmd_base, [
+                encode_set_target(fb_addr, stride565, 64, 16, 0, zbuf_addr, stride565, z_cfg_less),
+                encode_clear(0, 0, 64, 16, 0x0000, 0xFFFF, clear_color=1, clear_z=1),
+                *[encode_trap(t) for t in (tri_a + tri_a_bot)],
+                encode_clear(5, 4, 16, 4, 0x001F, 0xFFFF, clear_color=1, clear_z=1),
+                *[encode_trap(t) for t in (tri_b1 + tri_b2)],
+                encode_end(),
+            ])
+            yield from run_cmdlist(cmd_base, n)
+            for py in range(4, 8):
+                for px in range(2, 24):
+                    col = read_u16(fb_addr, stride565, px, py)
+                    zv = read_u16(zbuf_addr, stride565, px, py)
+                    if 5 <= px < 21:
+                        self.assertEqual(col, 0x07E0, f"inside clear {(px, py)} col=0x{col:04x}")
+                        self.assertEqual(zv, 0x8000, f"inside clear {(px, py)} z=0x{zv:04x}")
+                    else:
+                        self.assertEqual(col, 0xF800, f"outside clear {(px, py)} col=0x{col:04x}")
+                        self.assertEqual(zv, 0x4000, f"outside clear {(px, py)} z=0x{zv:04x}")
 
-            # 3b. 2-bit wrap mode (WRAP_BORDER_DISCARD=2) with BG_COLOR substitution
-            # Sample S=-1.0 (out of bounds) -> must output BG_COLOR 0xFF123456
-            b_tri = list(one_px)
-            b_tri[0] = 0
-            b_tri[5] = b_tri[11] = b_tri[17] = (-1 << 20) & 0xFFFFFFFF  # S = -1.0
-            b_tri[6] = b_tri[12] = b_tri[18] = 0
-            b_tri[8] = b_tri[14] = b_tri[20] = 0xFFFFFFFF
-            yield from apb_write(reg["BG_COLOR"], 0xFF123456)
-            yield from apb_write(reg["TEX_CFG"], (1 << 0) | (2 << 2) | (2 << 4) | (2 << 7) | (2 << 11))
-            st, pix = yield from submit_and_wait(b_tri)
-            self.assertEqual(st & 0x7, 0x2, f"border status 0x{st:x}")
-            self.assertEqual(pix, 1)
-            self.assertEqual(read_fb(10, 10), 0xFF123456)
+            # 4. Horizontal OOB DDR3UI address audit (§7 Phase 1 item 3)
+            # First pre-clear framebuffer & zbuffer separately, then trace ONLY OOB trap execution
+            n_pre = write_cmdlist(cmd_base, [
+                encode_set_target(fb_addr, stride565, 64, 16, 0, zbuf_addr, stride565, z_cfg_less),
+                encode_clear(0, 0, 64, 16, 0x0000, 0xFFFF, clear_color=1, clear_z=1),
+                encode_end(),
+            ])
+            yield from run_cmdlist(cmd_base, n_pre)
 
-            # 3c. 4-bit log2_tex_w=8 (256x16 texture): write texel (u=200, v=1) at TMEM_ADDR=456
-            yield from apb_write(reg["TEX_CFG"], (1 << 0) | (8 << 7) | (4 << 11))
-            yield from apb_write(reg["TMEM_ADDR"], 256 + 200)
-            yield from apb_write(reg["TMEM_DATA"], 0xFF556677)
-            for _ in range(10):
-                yield
-            b_tri[5] = b_tri[11] = b_tri[17] = 200 << 20
-            b_tri[6] = b_tri[12] = b_tri[18] = 1 << 20
-            st, pix = yield from submit_and_wait(b_tri)
-            self.assertEqual(st & 0x7, 0x2, f"256x16 status 0x{st:x}")
-            self.assertEqual(read_fb(10, 10), 0xFF556677)
-            yield from apb_write(reg["TEX_CFG"], 0)
+            oob_empty_left = {
+                "gouraud_en": 0, "y_start": 2, "y_count": 1,
+                "xL_init": (-24 << 16) + 0xFFFF, "dxL_dy": 0,
+                "xR_init": (-4 << 16) + 0xFFFF, "dxR_dy": 0,
+                "z_init": 0x3000 << 16, "dz_dx": 0, "dz_step0": 0,
+                "r_init": 255 << 11, "dr_dx": 0, "dr_step0": 0,
+                "g_init": 0, "dg_dx": 0, "dg_step0": 0,
+                "b_init": 0, "db_dx": 0, "db_step0": 0,
+            }
+            oob_straddle_right = {
+                "gouraud_en": 0, "y_start": 3, "y_count": 2,
+                "xL_init": (56 << 16) + 0xFFFF, "dxL_dy": (16 << 16),
+                "xR_init": (100 << 16) + 0xFFFF, "dxR_dy": (16 << 16),
+                "z_init": 0x2000 << 16, "dz_dx": 0, "dz_step0": 0,
+                "r_init": 0, "dr_dx": 0, "dr_step0": 0,
+                "g_init": 255 << 11, "dg_dx": 0, "dg_step0": 0,
+                "b_init": 0, "db_dx": 0, "db_step0": 0,
+            }
+            n = write_cmdlist(cmd_base, [
+                encode_set_target(fb_addr, stride565, 64, 16, 0, zbuf_addr, stride565, z_cfg_less),
+                encode_trap(oob_empty_left),
+                encode_trap(oob_straddle_right),
+                encode_end(),
+            ])
+            ui_trace.clear()
+            yield from run_cmdlist(cmd_base, n)
 
-            # 4. Multi-row DDR3 Z-buffer preservation + depth-only pass (COLOR_WRITE_EN=0)
-            zbuf_addr = 0x40000
-            init_zb(zbuf_addr, 32, 0xFFFF)
-            yield from apb_write(reg["ZBUF_ADDR"], zbuf_addr)
+            z_reads = [a for (op, a, _) in ui_trace if op == "R" and zbuf_addr <= a < zbuf_addr + 16 * stride565]
+            z_writes = [a for (op, a, _) in ui_trace if op == "W" and zbuf_addr <= a < zbuf_addr + 16 * stride565]
+            fb_writes = [a for (op, a, _) in ui_trace if op == "W" and fb_addr <= a < fb_addr + 16 * stride565]
+            # Row 2 (empty left) and row 4 (empty right) MUST perform 0 Z or FB transactions!
+            # Only row 3 blk 3 (x=56..63, byte offset 3*stride565 + 3*32 = zbuf_addr + 384 + 96) is touched!
+            expected_z_blk = zbuf_addr + 3 * stride565 + 3 * 32
+            self.assertEqual(z_reads, [expected_z_blk])
+            self.assertEqual(z_writes, [expected_z_blk])
+            self.assertEqual(fb_writes, [fb_addr + 3 * stride565 + 3 * 32])
 
-            # Depth-only pass (color_write_en=0, z_test_en=1, z_write_en=1, Z_LESS=1)
-            # Multi-row triangle covering y=20..23, x=4..7 at Z=0x4000
-            z_tri = [0] * 24
-            z_tri[0] = 0
-            z_tri[3] = (20 << 20) | (4 << 4)
-            z_tri[4] = 0x40000000
-            z_tri[7] = 1 << 30
-            z_tri[8] = 0xFFAA5500
-            z_tri[9] = (20 << 20) | (8 << 4)
-            z_tri[10] = 0x40000000
-            z_tri[13] = 1 << 30
-            z_tri[14] = 0xFFAA5500
-            z_tri[15] = (24 << 20) | (4 << 4)
-            z_tri[16] = 0x40000000
-            z_tri[19] = 1 << 30
-            z_tri[20] = 0xFFAA5500
-            z_tri[21] = 0
-            z_tri[22] = (63 << 16) | 63
-            yield from apb_write(reg["Z_CFG"], (1 << 0) | (1 << 1) | (1 << 2) | (0 << 5))
-            st, pix = yield from submit_and_wait(z_tri, max_it=2500)
-            self.assertEqual(st & 0x7, 0x2, f"depth-only status 0x{st:x}")
-            self.assertEqual(pix, 0, "depth-only pass must not push color pixels")
-            self.assertEqual(read_fb(4, 20), 0, "depth-only pass must not write FB")
-            self.assertEqual(read_zb(zbuf_addr, 4, 20), 0x4000)
-            self.assertEqual(read_zb(zbuf_addr, 4, 21), 0x4000)
-            self.assertEqual(read_zb(zbuf_addr, 4, 22), 0x4000)
-            self.assertEqual(read_zb(zbuf_addr, 4, 19), 0xFFFF, "row above must remain untouched")
+            # 5. Cross-trapezoid Z-row retention on same scanline
+            t1_same = {
+                "gouraud_en": 0, "y_start": 6, "y_count": 1,
+                "xL_init": (0 << 16) + 0xFFFF, "dxL_dy": 0,
+                "xR_init": (7 << 16) + 0xFFFF, "dxR_dy": 0,
+                "z_init": 0x1000 << 16, "dz_dx": 0, "dz_step0": 0,
+                "r_init": 255 << 11, "dr_dx": 0, "dr_step0": 0,
+                "g_init": 0, "dg_dx": 0, "dg_step0": 0,
+                "b_init": 0, "db_dx": 0, "db_step0": 0,
+            }
+            t2_same = dict(t1_same)
+            t2_same["xL_init"] = (8 << 16) + 0xFFFF
+            t2_same["xR_init"] = (15 << 16) + 0xFFFF
+            n = write_cmdlist(cmd_base, [
+                encode_set_target(fb_addr, stride565, 64, 16, 0, zbuf_addr, stride565, z_cfg_less),
+                encode_trap(t1_same),
+                encode_trap(t2_same),
+                encode_end(),
+            ])
+            ui_trace.clear()
+            yield from run_cmdlist(cmd_base, n)
+            z_reads_same = [a for (op, a, _) in ui_trace if op == "R" and zbuf_addr <= a < zbuf_addr + 16 * stride565]
+            # Block 0 of row 6 must be fetched ONLY ONCE across both trapezoids!
+            self.assertEqual(len(z_reads_same), 1)
+            self.assertEqual(z_reads_same[0], zbuf_addr + 6 * stride565)
 
-            # Now draw a FARTHER triangle (Z=0x6000) at y=20..22 with Z_LESS + COLOR_WRITE_EN=1:
-            # must be occluded on row 20 AND row 21, while row 24 (where Z=0xFFFF) passes!
-            # Also verify shared shader registers stay locked while g3d_busy=1.
-            far_tri = list(z_tri)
-            far_tri[4] = far_tri[10] = far_tri[16] = 0x60000000
-            far_tri[8] = far_tri[14] = far_tri[20] = 0xFF00CCFF
-            far_tri[15] = (26 << 20) | (4 << 4)
-            yield from apb_write(reg["Z_CFG"], (1 << 0) | (1 << 1) | (1 << 2) | (1 << 5))
-            for i, w in enumerate(far_tri):
-                yield from apb_write(reg[f"TRI{i}"], w)
+            # 6. CMD_LOAD_TMEM (RGB565) + Textured CMD_TRAP_TEX + WRAP_BORDER_DISCARD BG_COLOR
+            for y in range(4):
+                for x in range(4):
+                    write_u16(tex_ddr_addr, 8, x, y, ((0x1F) << 11) if ((x + y) & 1) else 0x07E0)
+            tex_cfg_rep = (1 << 0) | (0 << 1) | (0 << 2) | (0 << 4) | (2 << 7) | (2 << 11)
+            tex_cfg_brd = (1 << 0) | (0 << 1) | (2 << 2) | (2 << 4) | (2 << 7) | (2 << 11)
+            ttex = setup_triangle_traps([
+                (2.0, 2.0, 0x1000, -1.0, 0.0, 1.0, 255.0, 255.0, 255.0),
+                (8.0, 2.0, 0x1000, 5.0, 0.0, 1.0, 255.0, 255.0, 255.0),
+                (2.0, 6.0, 0x1000, -1.0, 4.0, 1.0, 255.0, 255.0, 255.0),
+            ], clip=(0, 0, 64, 16), persp=0, gouraud=0)[0]
+            n = write_cmdlist(cmd_base, [
+                encode_set_target(fb_addr, stride565, 64, 16, 0, 0, 0, 1 << 5, bg_color=0xFF1020F8),
+                encode_clear(0, 0, 64, 16, 0x0000, 0xFFFF, clear_color=1, clear_z=0),
+                encode_load_tmem(tex_ddr_addr, 16, tex_cfg_brd, src_is_rgb565=1),
+                encode_trap(ttex, is_tex=True),
+                encode_end(),
+            ])
+            yield from run_cmdlist(cmd_base, n)
+            # At x=2, y=2 -> u=-1.0 -> OOB -> BG_COLOR (R=16,G=32,B=248 -> RGB565=0x111F)
+            self.assertEqual(read_u16(fb_addr, stride565, 2, 2), rgb888_to_565(16, 32, 248))
+            # At x=3, y=2 -> u=0.0, v=0.0 -> tex(0,0)=0x07E0
+            self.assertEqual(read_u16(fb_addr, stride565, 3, 2), 0x07E0)
+            # At x=4, y=2 -> u=1.0, v=0.0 -> tex(1,0)=0xF800
+            self.assertEqual(read_u16(fb_addr, stride565, 4, 2), 0xF800)
+
+            # 7. CMD_BLIT_RGB565: test all 3 alignment cases (s==d, s>d, s<d) + sentinel preservation
+            for yy in range(6):
+                for xx in range(40):
+                    write_u16(fb_addr, stride565, xx, yy, 0x1000 + yy * 64 + xx)
+                    write_u16(blit_dst_addr, stride565, xx, yy, 0xBEEF)
+            cases = [
+                # (src_x, src_y, dst_x, dst_y, w, h)
+                (4, 0, 4, 0, 10, 1),    # s_px == d_px (4 == 4)
+                (12, 1, 2, 1, 18, 2),   # s_px > d_px (12 > 2), crosses beat boundary!
+                (2, 3, 12, 3, 19, 2),   # s_px < d_px (2 < 12), crosses beat boundary!
+            ]
+            for sx, sy, dx, dy, bw, bh in cases:
+                n = write_cmdlist(cmd_base, [
+                    encode_blit_rgb565(fb_addr, stride565, blit_dst_addr, stride565, dx, dy, bw, bh, sx, sy),
+                    encode_end(),
+                ])
+                ui_trace.clear()
+                yield from run_cmdlist(cmd_base, n)
+                for row_i in range(bh):
+                    for col_i in range(bw):
+                        self.assertEqual(
+                            read_u16(blit_dst_addr, stride565, dx + col_i, dy + row_i),
+                            read_u16(fb_addr, stride565, sx + col_i, sy + row_i),
+                            f"blit mismatch case={(sx, sy, dx, dy, bw, bh)} off={(col_i, row_i)}",
+                        )
+                    # Immediate left/right dst neighbors must stay 0xBEEF
+                    self.assertEqual(read_u16(blit_dst_addr, stride565, dx - 1, dy + row_i), 0xBEEF)
+                    self.assertEqual(read_u16(blit_dst_addr, stride565, dx + bw, dy + row_i), 0xBEEF)
+                # Ensure source never over-read beyond covered beats
+                src_reads = [a for (op, a, _) in ui_trace if op == "R" and fb_addr <= a < fb_addr + 16 * stride565]
+                exp_beats = bh * ((sx + bw - 1) // 16 - (sx // 16) + 1)
+                self.assertEqual(len(src_reads), exp_beats)
+
+            # 8. 2D register lock during g3d_busy & 2D OP_FILL_RECT interop afterwards
+            n = write_cmdlist(cmd_base, [
+                encode_set_target(fb_addr, stride565, 64, 16, 0, 0, 0, 1 << 5),
+                golden_no_z,
+                encode_end(),
+            ])
+            yield from apb_write(reg2d["FG_COLOR"], 0x12345678)
+            yield from apb_write(reg["CMD_ADDR"], cmd_base)
+            yield from apb_write(reg["CMD_BYTES"], n)
             yield from apb_write(reg["CTRL"], 1)
-            # Attempt to overwrite INST0_LO and UNIFORM0 while 3D command is busy
-            yield from apb_write(reg2d["INST0_LO"], 0xDEADBEEF)
-            yield from apb_write(reg2d["UNIFORM0"], 0xCAFEBABE)
-            for _ in range(2500):
+            yield from apb_write(reg2d["FG_COLOR"], 0xDEADBEEF)
+            for _ in range(1000):
                 st = yield from apb_read(reg["STATUS"])
                 if not (st & 1):
                     break
                 yield
-            else:
-                self.fail("GFX3D timed out")
-            self.assertEqual((yield from apb_read(reg2d["INST0_LO"])), 0x4E4E4000, "INST0_LO must stay locked during g3d_busy")
-            self.assertEqual((yield from apb_read(reg2d["UNIFORM0"])), 0, "UNIFORM0 must stay locked during g3d_busy")
-            st = yield from apb_read(reg["STATUS"])
-            self.assertEqual(st & 0x7, 0x2, f"far tri status 0x{st:x}")
-            self.assertEqual(read_fb(4, 20), 0, "row 20 must be occluded by Z=0x4000")
-            self.assertEqual(read_fb(4, 21), 0, "row 21 must be occluded by Z=0x4000")
-            self.assertEqual(read_fb(4, 24), 0xFF00CCFF, "row 24 must pass against Z=0xFFFF")
-            self.assertEqual(read_zb(zbuf_addr, 4, 24), 0x6000)
+            self.assertEqual((yield from apb_read(reg2d["FG_COLOR"])), 0x12345678)
+
+            # 2D FILL_RECT after 3D
+            yield from apb_write(reg2d["OP"], OP_FILL_RECT)
+            yield from apb_write(reg2d["DST_ADDR"], fb32_addr)
+            yield from apb_write(reg2d["DST_STRIDE"], 64)
+            yield from apb_write(reg2d["WIDTH"], 4)
+            yield from apb_write(reg2d["HEIGHT"], 1)
+            yield from apb_write(reg2d["FORMAT"], FMT2D_XRGB8888)
+            yield from apb_write(reg2d["FG_COLOR"], 0xFFCAFE01)
+            yield from apb_write(reg2d["CONTROL"], 1)
+            for _ in range(500):
+                st2 = yield from apb_read(reg2d["STATUS"])
+                if not (st2 & 1):
+                    break
+                yield
+            self.assertEqual(st2 & 0x6, 0x2)
+            self.assertEqual(read_u32(fb32_addr, 64, 0, 0), 0xFFCAFE01)
 
         run_simulation(
             dut,

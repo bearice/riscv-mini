@@ -50,8 +50,31 @@ class VideoPixels(LiteXModule):
             v_front, v_sync, v_back = self.v_front, self.v_sync, self.v_back
             self.h_positive, self.v_positive = Signal(), Signal()
             h_positive, v_positive = self.h_positive, self.v_positive
+            width_m1 = Signal(12, reset=defaults['width'] - 1, reset_less=True)
+            height_m1 = Signal(12, reset=defaults['height'] - 1, reset_less=True)
+            hs_start = Signal(12, reset=defaults['width'] + defaults['h_front'], reset_less=True)
+            hs_end = Signal(12, reset=defaults['width'] + defaults['h_front'] + defaults['h_sync'], reset_less=True)
+            vs_start = Signal(12, reset=defaults['height'] + defaults['v_front'], reset_less=True)
+            vs_end = Signal(12, reset=defaults['height'] + defaults['v_front'] + defaults['v_sync'], reset_less=True)
+            h_total_m1 = Signal(12, reset=defaults['width'] + defaults['h_front'] + defaults['h_sync'] + defaults['h_back'] - 1, reset_less=True)
+            v_total_m1 = Signal(12, reset=defaults['height'] + defaults['v_front'] + defaults['v_sync'] + defaults['v_back'] - 1, reset_less=True)
+            self.sync += [
+                width_m1.eq(width - 1),
+                height_m1.eq(height - 1),
+                hs_start.eq(width + h_front),
+                hs_end.eq(width + h_front + h_sync),
+                vs_start.eq(height + v_front),
+                vs_end.eq(height + v_front + v_sync),
+                h_total_m1.eq(width + h_front + h_sync + h_back - 1),
+                v_total_m1.eq(height + v_front + v_sync + v_back - 1),
+            ]
         h_total = width + h_front + h_sync + h_back
         v_total = height + v_front + v_sync + v_back
+        if not runtime:
+            width_m1, height_m1 = width - 1, height - 1
+            hs_start, hs_end = width + h_front, width + h_front + h_sync
+            vs_start, vs_end = height + v_front, height + v_front + v_sync
+            h_total_m1, v_total_m1 = h_total - 1, v_total - 1
         self.x = x = Signal(12) if runtime else Signal(max=h_total)
         self.y = y = Signal(12, reset=reset_height) if runtime else Signal(max=v_total, reset=height)
         match = Signal()
@@ -72,8 +95,8 @@ class VideoPixels(LiteXModule):
             self.de.eq((x < width) & (y < height)),
             self.vblank.eq(y >= height),
             self.frame_start.eq((x == 0) & (y == height)),
-            self.hsync.eq(~((x >= width + h_front) & (x < width + h_front + h_sync)) ^ h_positive),
-            self.vsync.eq(~((y >= height + v_front) & (y < height + v_front + v_sync)) ^ v_positive),
+            self.hsync.eq(~((x >= hs_start) & (x < hs_end)) ^ h_positive),
+            self.vsync.eq(~((y >= vs_start) & (y < vs_end)) ^ v_positive),
             match.eq(head_valid & epoch_eq & index_eq),
             consume.eq(head_valid & (~self.enabled | self.frame_bad | ~epoch_eq |
                                      (self.de & index_eq))),
@@ -97,7 +120,7 @@ class VideoPixels(LiteXModule):
                 If((y >= 192) & (y < 288), pattern.eq(0x3f003f)),
                 If((y >= 320) & (y < 416), pattern.eq(0x003f3f)),
             ),
-            If((x == 0) | (x == width - 1) | (y == 0) | (y == height - 1), pattern.eq(0xffffff)),
+            If((x == 0) | (x == width_m1) | (y == 0) | (y == height_m1), pattern.eq(0xffffff)),
         ]
         if runtime:
             # Formats: 0=RGB565 (above), 1/2=RGB888/XRGB8888 B,G,R[,X] bytes,
@@ -121,8 +144,8 @@ class VideoPixels(LiteXModule):
             ).Elif(self.de,
                 index_eq.eq(Mux(load, source.index == index_p1, head_index == index_p1)),
             ).Elif(load, index_eq.eq(source.index == self.index)),
-            If(x == h_total - 1,
-                x.eq(0), If(y == v_total - 1, y.eq(0)).Else(y.eq(y + 1)),
+            If(x == h_total_m1,
+                x.eq(0), If(y == v_total_m1, y.eq(0)).Else(y.eq(y + 1)),
             ).Else(x.eq(x + 1)),
             If(self.frame_start,
                 self.epoch.eq(self.epoch + 1), epoch_p1.eq(epoch_p1 + 1),
@@ -296,6 +319,8 @@ class FabricVideo(LiteXModule):
         self.pixel_output = output = ClockDomainsRenamer('video_pix')(stream.Buffer(
             [('data',pixel_bits),('index',32),('epoch',32)], pipe_valid=True, pipe_ready=True))
         self.palette_lookup = ClockDomainsRenamer('video_pix')(VideoPaletteLookup(palette_read))
+        self.pix_in_buf = ClockDomainsRenamer('video_pix')(stream.Buffer(
+            pixels.source.description, pipe_valid=True, pipe_ready=True))
         active_bank, next_bank = Signal(), Signal()
         self.comb += [output.sink.valid.eq(fifo.readable),
             output.sink.data.eq(fifo.dout[:pixel_bits]),
@@ -305,7 +330,8 @@ class FabricVideo(LiteXModule):
             output.source.connect(self.palette_lookup.sink),
             self.palette_lookup.indexed.eq(pixels.format == 4),
             self.palette_lookup.palette_bank.eq(active_bank),
-            self.palette_lookup.source.connect(pixels.source)]
+            self.palette_lookup.source.connect(self.pix_in_buf.sink),
+            self.pix_in_buf.source.connect(pixels.source)]
 
         base0, base1 = Signal(32), Signal(32)
         stride = Signal(32, reset=width * 2)
@@ -330,7 +356,7 @@ class FabricVideo(LiteXModule):
         request_sink = reader.request
         if runtime:
             self.request_buffer = ClockDomainsRenamer('video_ddr')(stream.Buffer(
-                reader.request.description,pipe_valid=True,pipe_ready=False))
+                reader.request.description,pipe_valid=True,pipe_ready=True))
             request_sink = self.request_buffer.sink
             mode_busy_ddr=Signal()
             self.specials += MultiReg(self.mode_busy,mode_busy_ddr,'video_ddr')
@@ -472,25 +498,55 @@ class FabricVideo(LiteXModule):
             self.pixel_buffer = ClockDomainsRenamer('video_ddr')(stream.Buffer(
                 [('data',32),('index',32),('epoch',32)],pipe_valid=True,pipe_ready=True))
             buffered = self.pixel_buffer
+            holding_g = [Signal(name=f"vid_hold_g{k}") for k in range(9)]
+            for _s in holding_g:
+                _s.attr.add(("syn_preserve", 1))
+            res_ld_g = [Signal(name=f"vid_res_ld_g{k}") for k in range(9)]
+            res_sh_g = [Signal(name=f"vid_res_sh_g{k}") for k in range(9)]
+            res_ce_g = [Signal(name=f"vid_res_ce_g{k}") for k in range(9)]
+            for _sigs in (res_ld_g, res_sh_g, res_ce_g):
+                for _s in _sigs:
+                    _s.attr.add(("syn_keep", 1))
+            res_in_or = Signal(288)
+            res_sh_val = Signal(288)
             self.comb += [reader.source.ready.eq(~holding),
                 buffered.sink.valid.eq(holding),buffered.sink.data.eq(reservoir[:32]),
                 buffered.sink.index.eq(pixel_index),buffered.sink.epoch.eq(word_epoch),
                 buffered.source.ready.eq(fifo.writable),
                 fifo.din.eq(Cat(buffered.source.data,buffered.source.index,buffered.source.epoch)),
-                fifo.we.eq(buffered.source.valid)]
-            self.sync.video_ddr += If(reader.source.valid & reader.source.ready,
-                holding.eq(1),
-                If(reader.first_block,
-                    reservoir.eq(reader.source.data),available.eq(32),
-                    index_lo.eq(0),index_hi.eq(0),index_lo_max.eq(0),
-                    word_epoch.eq(reader.source.epoch),
-                ).Else(reservoir.eq(reservoir | (reader.source.data << Cat(Constant(0,3),available[:2]))),
-                       available.eq(available+32)),
-            ).Elif(holding & buffered.sink.ready,
-                reservoir.eq(reservoir >> Cat(Constant(0,3),step)),available.eq(available-step),
-                index_lo.eq(index_lo+1),index_lo_max.eq(index_lo==254),
-                If(index_lo_max,index_hi.eq(index_hi+1)),
-                If(available < Cat(Constant(0,1),step),holding.eq(0)))
+                fifo.we.eq(buffered.source.valid),
+                res_in_or.eq(reservoir | (reader.source.data << Cat(Constant(0,3),available[:2]))),
+                res_sh_val.eq(reservoir >> Cat(Constant(0,3),step)),
+                *[res_ld_g[k].eq(reader.source.valid & ~holding_g[k]) for k in range(9)],
+                *[res_sh_g[k].eq(~res_ld_g[k] & holding_g[k] & buffered.sink.ready) for k in range(9)],
+                *[res_ce_g[k].eq(res_ld_g[k] | res_sh_g[k]) for k in range(9)]]
+            self.sync.video_ddr += [
+                If(reader.source.valid & reader.source.ready,
+                    holding.eq(1),
+                    *[h.eq(1) for h in holding_g],
+                    If(reader.first_block,
+                        available.eq(32),
+                        index_lo.eq(0),index_hi.eq(0),index_lo_max.eq(0),
+                        word_epoch.eq(reader.source.epoch),
+                    ).Else(available.eq(available+32)),
+                ).Elif(holding & buffered.sink.ready,
+                    available.eq(available-step),
+                    index_lo.eq(index_lo+1),index_lo_max.eq(index_lo==254),
+                    If(index_lo_max,index_hi.eq(index_hi+1)),
+                    If(available < Cat(Constant(0,1),step),holding.eq(0), *[h.eq(0) for h in holding_g])),
+                *[
+                    If(res_ce_g[k],
+                        reservoir[32*k:32*(k+1)].eq(
+                            Mux(res_ld_g[k],
+                                Mux(reader.first_block,
+                                    reader.source.data[32*k:32*(k+1)] if k < 8 else Constant(0, 32),
+                                    res_in_or[32*k:32*(k+1)]),
+                                res_sh_val[32*k:32*(k+1)])
+                        )
+                    )
+                    for k in range(9)
+                ],
+            ]
         else:
             word = Signal(256)
             word_epoch, pixel_index = Signal(32), Signal(32)
@@ -514,9 +570,13 @@ class FabricVideo(LiteXModule):
         write_pix, difference = Signal(pointer_bits), Signal(pointer_bits)
         level = Signal(pointer_bits)
         minimum = Signal(pointer_bits, reset=fifo_depth)
+        inc_written = Signal()
         self.comb += write_next.eq(written + 1)
-        self.sync.video_ddr += If(fifo.we & fifo.writable,
-            written.eq(write_next), write_gray.eq(write_next ^ (write_next >> 1)))
+        self.sync.video_ddr += [
+            inc_written.eq(fifo.we & fifo.writable),
+            If(inc_written,
+                written.eq(write_next), write_gray.eq(write_next ^ (write_next >> 1))),
+        ]
         self.specials += MultiReg(write_gray, gray_pix, 'video_pix')
         self.sync.video_pix += [write_pix[i].eq(reduce(xor, [gray_pix[j] for j in range(i, pointer_bits)]))
                       for i in range(pointer_bits)]

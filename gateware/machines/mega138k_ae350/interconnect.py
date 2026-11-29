@@ -57,6 +57,7 @@ class MemInterconnect(LiteXModule):
 
         state = self.state = Signal()       # 0 = IDLE, 1 = DATA
         dispatched = Signal()
+        dispatched.attr.add(('syn_maxfan', 8))
         dispatch = Signal()
         self.comb += dispatch.eq(state & ~dispatched)
         ready = Signal()
@@ -67,18 +68,24 @@ class MemInterconnect(LiteXModule):
         ]
         if registered_response:
             assert registered, 'Registered response requires an owned address stage'
-            response_ready=Signal(reset=1)
+            response_ready=Signal(reset=1,name="memic_resp_rdy")
+            response_ready.attr.add(('syn_preserve',1))
+            response_ready.attr.add(('syn_maxfan',16))
+            response_ready_out=Signal(reset=1,name="memic_hready_out")
+            response_ready_out.attr.add(('syn_preserve',1))
             response_error=Signal()
             response_data=Signal(master.data_width)
-            self.comb += [master.readyout.eq(response_ready),master.resp.eq(response_error),
+            rdy_int=response_ready
+            self.comb += [master.readyout.eq(response_ready_out),master.resp.eq(response_error),
                           master.rdata.eq(response_data)]
         else:
+            rdy_int=master.readyout
             self.comb += master.readyout.eq(Mux(state,ready & (dispatched if registered else 1),1))
         accept_now = Signal()
         accept_now.attr.add(('syn_maxfan', 16))
         selected = master.sel if require_sel else 1
         self.comb += accept_now.eq(master.trans[1] & reduce(or_, [sel_hit[i] for i in range(nslaves)])
-                                   & master.readyout & selected)
+                                   & rdy_int & selected)
         # ready of the selected slave, for the data phase
         self.comb += ready.eq(reduce(or_, [Mux(sel_lat[i], slaves[i][2].readyout, 0)
                                           for i in range(nslaves)]))
@@ -92,8 +99,9 @@ class MemInterconnect(LiteXModule):
             # DATA, so clearing on response_ready keeps the error flop off
             # the hard-macro HTRANS path.
             self.sync += [
-                If(accept_now,response_ready.eq(0)).Elif(state & dispatched & ~response_ready,
-                    If(ready,response_ready.eq(1))),
+                If(accept_now,response_ready.eq(0),response_ready_out.eq(0)).Elif(
+                    state & dispatched & ~response_ready,
+                    If(ready,response_ready.eq(1),response_ready_out.eq(1))),
                 # accept_now requires response_ready, while capture requires
                 # its inverse. Keep the data enable independent of HTRANS.
                 If(state & dispatched & ~response_ready & ready,
@@ -120,10 +128,10 @@ class MemInterconnect(LiteXModule):
                 # accepted, never during its data phase.
                 bus.trans.eq(Mux(dispatch & sel_lat[i], trans_lat, 0) if registered else
                              Mux(accept_now & sel_hit[i], master.trans, Constant(0, 2))),
-                bus.sel.eq(Mux(master.readyout, sel_hit[i], sel_lat[i])),
+                bus.sel.eq(Mux(rdy_int, sel_hit[i], sel_lat[i])),
             ]
         self.sync += [
-            If(master.readyout,
+            If(rdy_int,
                addr_lat.eq(master.addr),
                write_lat.eq(master.write),
                size_lat.eq(master.size),
@@ -139,7 +147,7 @@ class MemInterconnect(LiteXModule):
                # in DATA so that its own data phase starts immediately.
                If(accept_now,
                   state.eq(1),
-               ).Elif(master.readyout,
+               ).Elif(rdy_int,
                   state.eq(0),
                ),
             ),
