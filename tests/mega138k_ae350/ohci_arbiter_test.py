@@ -89,7 +89,6 @@ def _run_gowin_backpressure_case(mode, cycles=6000):
         yield arb.video_pending.eq(0)
         yield arb.network_pending.eq(0)
         yield arb.usb_pending.eq(0)
-        yield arb.gfx2d_pending.eq(1)
         yield gfx.cmd.eq(0); yield gfx.cmd_en.eq(1)
         yield gfx.wr_data_en.eq(1); yield gfx.wr_data_end.eq(1)
         yield gfx.wr_data.eq(0xA55AA55A); yield gfx.wr_data_mask.eq(0); yield gfx.addr.eq(gfx_addr)

@@ -30,17 +30,18 @@ class DDRMemoryArbiter(LiteXModule):
             ports.append(usb)
             pending.append(self.usb_pending)
             counts.append(self.usb_commands)
-        self.gfx2d_pending = Signal()
         self.gfx2d_commands = Signal(32)
         if gfx2d is not None:
             ports.append(gfx2d)
-            pending.append(self.gfx2d_pending)
+            # GFX holds its buffered command valid until accepted, even before grant.
+            # Requesting on engine busy would hold the grant during computation.
+            pending.append(gfx2d.cmd_en)
             counts.append(self.gfx2d_commands)
         # Client pending levels come from distant domains and modules; the
         # grant logic sees them one cycle late. A stale level at most offers
         # one unused grant, which the next cycle withdraws.
         pend_q=[Signal() for _ in pending]
-        self.sync += [q.eq(p | (port.cmd_en if port is gfx2d else 0)) for q,p,port in zip(pend_q,pending,ports)]
+        self.sync += [q.eq(p) for q,p in zip(pend_q,pending)]
         pending=pend_q
         def _choice_match(previous, target):
             rank = (target - previous - 1) % len(ports)

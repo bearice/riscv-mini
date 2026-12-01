@@ -353,8 +353,7 @@ class DDRSoC(LiteXModule):
         self.video_arbiter = arbiter = ClockDomainsRenamer('ddr')(
             DDRMemoryArbiter(self.ddr.ui,cpu_ui,video.ui,self.ethernet_dma.memory.ui,self.usb.dma.memory.ui,gfx2d=self.gfx2d.ui))
         self.comb += [arbiter.network_pending.eq(self.ethernet_dma.memory.pending),
-                      arbiter.usb_pending.eq(self.usb.dma.memory.pending),
-                      arbiter.gfx2d_pending.eq(self.gfx2d.ui_pending)]
+                      arbiter.usb_pending.eq(self.usb.dma.memory.pending)]
         self.comb += [self.crg.hdmi_pll.mode.eq(video.mode),
                       self.crg.hdmi_pll.cus_idiv.eq(video.cus_pll[0:2]),
                       self.crg.hdmi_pll.cus_m8.eq(video.cus_pll[2:12]),

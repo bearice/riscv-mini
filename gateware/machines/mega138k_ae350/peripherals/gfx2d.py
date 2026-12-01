@@ -3133,7 +3133,6 @@ class Gfx2D(LiteXModule):
         ui_req_wdata_q = Signal(256, reset_less=True)
         ui_req_wmask_q = Signal(32, reset_less=True)
         self.ui_req_valid = ui_req_valid_ctrl
-        self.ui_pending = Signal(reset=0, name="gfx2d_ui_pending_q")
 
         ui_out_accept = Signal()
         next_ui_req_valid = Signal()
@@ -3203,7 +3202,6 @@ class Gfx2D(LiteXModule):
                 )
                 for k in range(8)
             ],
-            self.ui_pending.eq(engine.busy | g3d_engine.busy | g3d_done_pend | ui_req_valid_ctrl),
         ]
         g2d_ack_seen_ddr = Signal(reset=0)
         g2d_ack_fenced = Signal(reset=0)
