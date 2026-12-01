@@ -174,6 +174,26 @@ def perform(args):
         layout = AddressMap(resolve_machine('mega138k_ae350'))
         layout.require()
         op.report['software_layout'] = layout.software_layout()
+        if getattr(args, 'console_command', None):
+            import serial
+            op.report['kernel_sha256'] = hashlib.sha256(args.kernel.read_bytes()).hexdigest()
+            if args.dry_run:
+                op.record('dry_run', hardware_access=False, commands=args.console_command)
+                return
+            with serial.Serial(args.port, 115200, timeout=.1) as port, (op.path/'linux-uart.log').open('wb') as log:
+                console = Console(port, log, args.timeout)
+                console.send('')
+                console.until(b'ae350-x11# ')
+                for command in args.console_command:
+                    console.send(command + r'; printf "\nMINI_COMMAND_DONE_%d\n" "$?"')
+                    reply = console.until(b'ae350-x11# ')
+                    match = re.search(rb'\r\nMINI_COMMAND_DONE_([0-9]+)\r\n', reply)
+                    status = match.group(1) if match else b'unknown'
+                    op.record('console_command', command=command, output=reply.decode(errors='replace'), status=status.decode(errors='replace').strip())
+                    if status.strip() != b'0':
+                        raise RuntimeError('Linux console command failed')
+            op.report['passed'] = True
+            return
         board_ip = board_address(args.host_ip, getattr(args, 'board_ip', None))
         op.report['network'] = dict(host_ip=args.host_ip, board_ip=board_ip)
         firmware, firmware_bytes = opensbi_image(args.os_image, layout)
@@ -260,13 +280,22 @@ def perform(args):
                         boot += reply+console.uboot('crc32 %08x ${filesize}' % address)
                     boot += console.uboot('booti ${kernel_addr_r} - ${fdt_addr_r}', b'linux-mini> ')
             else:
-                boot = console.command(start, b'ae350-x11# ' if getattr(args, 'x11_test', False) else b'linux-mini> ')
+                boot = console.command(start, b'ae350-x11# ' if (getattr(args, 'x11_test', False) or getattr(args, 'desktop_test', False)) else b'linux-mini> ')
             loads = check_loaded(boot, layout, [(name, path.read_bytes()) for path, name, _, _ in
                                                 (files if sd_install else uboot_files)])
             if sd_install:
                 op.report['sd_files'] = loads
             elif loads:
                 op.record('uboot_load', source=uboot_load, files=loads)
+            if getattr(args, 'desktop_test', False):
+                op.record('opensbi_layout', **check_banner(boot.decode(errors='replace'), layout, uboot))
+                console.send(r'check-desktop; printf "\nDESKTOP_CHECK_DONE\n"')
+                reply = console.until(b'\r\nDESKTOP_CHECK_DONE\r\n')
+                if b'TINYCORE_DESKTOP_PASS' not in reply:
+                    raise RuntimeError('Tiny Core desktop check failed; see linux-uart.log')
+                op.record('tinycore_desktop', passed=True, output=reply.decode(errors='replace'))
+                op.report['passed'] = True
+                return
             if getattr(args, 'x11_test', False):
                 op.record('opensbi_layout', **check_banner(boot.decode(errors='replace'), layout, uboot))
                 if b'ae350-tinyx-linux init' not in boot:

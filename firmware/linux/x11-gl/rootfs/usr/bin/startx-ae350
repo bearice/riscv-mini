@@ -2,9 +2,9 @@
 set -eu
 mkdir -p /tmp/.X11-unix
 chmod 1777 /tmp/.X11-unix
-rm -f /tmp/.X0-lock /tmp/.X11-unix/X0
 
 if ! pgrep -x Xfbdev >/dev/null 2>&1; then
+    rm -f /tmp/.X0-lock /tmp/.X11-unix/X0
     Xfbdev :0 -fb /dev/fb0 -noreset -nolisten tcp -ac -br -s 0 >/tmp/xfbdev.log 2>&1 &
     i=0
     while [ ! -S /tmp/.X11-unix/X0 ] && [ "$i" -lt 100 ]; do
@@ -18,7 +18,20 @@ if ! pgrep -x Xfbdev >/dev/null 2>&1; then
     fi
 fi
 
-if ! pgrep -x ae350_wm >/dev/null 2>&1; then
+if [ -x /usr/bin/jwm ]; then
+    if ! pgrep -x jwm >/dev/null; then
+        su tc -c 'cd /home/tc && DISPLAY=:0 exec jwm -f /etc/jwmrc' >/tmp/wm.log 2>&1 &
+    fi
+    i=0
+    while ! pgrep -x st >/dev/null && [ "$i" -lt 50 ]; do
+        sleep 1
+        i=$((i + 1))
+    done
+    if ! pgrep -x st >/dev/null; then
+        cat /tmp/wm.log
+        exit 1
+    fi
+elif ! pgrep -x ae350_wm >/dev/null 2>&1; then
     DISPLAY=:0 ae350_wm >/tmp/wm.log 2>&1 &
     sleep 1
 fi

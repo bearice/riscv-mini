@@ -9,6 +9,7 @@ sys.path[:0] = [str(Path(__file__).resolve().parents[2]), str(Path(__file__).res
 from scripts.modular.storage import ROOT
 
 def busybox(parser):
+    parser.add_argument("--tinycore", action="store_true", help="Build the AE350 Tiny Core desktop rootfs")
 
     parser.add_argument('--rootfs-only', action='store_true', help='Require an existing build with unchanged BusyBox config')
 

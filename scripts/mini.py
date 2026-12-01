@@ -203,6 +203,7 @@ def parser():
                             help='Overall wall-clock budget for the payload (1..3600 s)')
         op.add_argument('--dry-run',action='store_true',help='Validate selected artifacts and show intent; no hardware access')
         if name=='linux':
+            op.add_argument('--console-command', action='append', default=[], help='AE350: execute a shell command on the already running Linux UART console, without rebooting')
             op.add_argument('--dtb',type=Path,help='AE350 flattened device tree')
             op.add_argument('--os-image',type=Path,required=True,help='20K: matching OpenSBI/U-Boot OSB1 image. AE350: OpenSBI fw_jump.bin (BIOS loads Image and DTB) or OpenSBI+U-Boot fw_payload.bin (U-Boot loads them); --sd-install needs fw_payload.bin')
             op.add_argument('--kernel',type=Path,required=True,help='Uncompressed RV32 Linux Image with embedded /init')
@@ -216,7 +217,9 @@ def parser():
             op.add_argument('--sd-install',action='store_true',help='AE350: replace Image/fw_payload.bin/mega138k_ae350.dtb in the SD root, then `boot sd`: the BIOS starts fw_payload.bin and U-Boot loads Image and the DTB')
             op.add_argument('--uboot-load',choices=('sd','net'),default='sd',help='AE350 with fw_payload.bin: U-Boot loads Image and the DTB from the SD card (`run sdboot`) or over TFTP from --host-ip')
             op.add_argument('--uboot-command',action='append',default=[],metavar='COMMAND',help='AE350 with fw_payload.bin: stop autoboot and run this U-Boot command before loading; repeatable, output kept in the receipt')
-            op.add_argument('--x11-test',action='store_true',help='AE350: boot graphical BusyBox/Xfbdev rootfs and run automated X11 + OpenGL SW/HW verification')
+            graphics = op.add_mutually_exclusive_group()
+            graphics.add_argument('--desktop-test', action='store_true', help='AE350: verify Tiny Core, desktop extension, JWM and terminal PTY')
+            graphics.add_argument('--x11-test',action='store_true',help='AE350: boot graphical BusyBox/Xfbdev rootfs and run automated X11 + OpenGL SW/HW verification')
         if name == 'build' and 'gateware' in (getattr(op, 'choices', {}) or {}):
             pass
         if name in ('run','update','verify'):
@@ -227,6 +230,8 @@ def parser():
             op.add_argument('--method',choices=('auto','programmer'),default='programmer',
                             help='20K: auto uses DDR SPI, programmer uses direct op8/op31. AE350: programmer writes bounded configuration blocks with readback after a verified bootrom install')
         if name=='verify':
+            op.add_argument('--desktop-test', action='store_true', help='AE350 autoboot: verify the Tiny Core graphical session')
+            op.add_argument('--reload-from-flash', action='store_true', help='AE350 autoboot: reload persistent FPGA configuration instead of loading SRAM')
             op.add_argument('--suite',choices=('firmware','boot','loader','flash','spi','cold','autoboot'),default='firmware')
             op.add_argument('--cable-serial',help='AE350 autoboot: FPGA FT2232 serial for SRAM programming')
             op.add_argument('--sd-install-result',type=Path,help='AE350 autoboot: board linux --sd-install receipt the loaded SD files must match')

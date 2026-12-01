@@ -51,6 +51,8 @@ def validate_archive(data, busybox):
 
 
 def build(args, run=None):
+    if getattr(args, "tinycore", False):
+        raise ValueError("--tinycore requires mega138k_ae350")
     out = args.output_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
     if args.rootfs_only:

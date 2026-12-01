@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+. /etc/os-release
+test "$ID" = tinycore
+grep -q ' /tmp/tcloop/jwm-config squashfs ro' /proc/mounts
+test -r /etc/jwmrc
+for app in Xfbdev jwm st; do
+    pgrep -x "$app" >/dev/null || { cat /tmp/wm.log; exit 1; }
+done
+pid=$(pgrep -xo st)
+grep -Eq '^Uid:[[:space:]]+1001[[:space:]]' "/proc/$pid/status"
+# The terminal child must own a slave PTY and have executed the user's shell.
+for child in $(cat "/proc/$pid/task/$pid/children" 2>/dev/null || pgrep -P "$pid"); do
+    case "$(readlink "/proc/$child/exe"):$(readlink "/proc/$child/fd/0")" in
+        */busybox:/dev/pts/*) echo 'TINYCORE_DESKTOP_PASS'; exit 0 ;;
+    esac
+done
+exit 1

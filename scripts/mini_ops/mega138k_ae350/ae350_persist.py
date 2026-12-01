@@ -135,8 +135,18 @@ def autoboot(args):
         port = hardware.open_serial()
         console = Console(port, hardware.open_log('uart.log'), args.timeout)
         port.reset_input_buffer()
-        hardware.program(root / 'gateware/impl/pnr/project.fs', cable_serial=args.cable_serial)
-        boot = console.until(b'linux-mini> ')
+        if getattr(args, 'reload_from_flash', False):
+            import subprocess
+            hardware.check_fpga(args.cable_serial)
+            command = [*hardware.loader_command(args.cable_serial), '--reset']
+            result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+            (op.path/'reload.log').write_text(result.stdout + result.stderr)
+            result.check_returncode()
+            op.report['boot_method'] = 'JTAG RELOAD from persistent Flash'
+        else:
+            hardware.program(root / 'gateware/impl/pnr/project.fs', cable_serial=args.cable_serial)
+        desktop = getattr(args, 'desktop_test', False)
+        boot = console.until(b'ae350-x11# ' if desktop else b'linux-mini> ')
         text = boot.decode(errors='replace')
         # A BIOS that starts fw_payload.bin hands the Image and DTB loads to U-Boot `sdboot`.
         uboot = 'LOAD OK %s ' % FW_PAYLOAD in text
@@ -159,7 +169,16 @@ def autoboot(args):
             expected = read(args.sd_install_result)['sd_files']
             if op.report['sd_files'] != expected:
                 raise RuntimeError('SD boot files differ from the recorded installation')
-        console.userspace(op, boot, layout, uboot)
+        if desktop:
+            from mini_ops.mega138k_ae350.linux import check_banner
+            op.record('opensbi_layout', **check_banner(text, layout, uboot))
+            console.send(r'check-desktop; printf "\nDESKTOP_CHECK_DONE\n"')
+            reply = console.until(b'\r\nDESKTOP_CHECK_DONE\r\n')
+            if b'TINYCORE_DESKTOP_PASS' not in reply:
+                raise RuntimeError('Tiny Core desktop verification failed')
+            op.record('tinycore_desktop', passed=True, output=reply.decode(errors='replace'))
+        else:
+            console.userspace(op, boot, layout, uboot)
         chain = 'U7 BIOS -> SD -> OpenSBI -> U-Boot -> Linux' if uboot else 'U7 BIOS -> SD -> Linux'
         op.report.update(passed=True, boot_chain=chain,
                          qualification='unattended-rom-user-flash-sd-%slinux' % ('uboot-' if uboot else ''))

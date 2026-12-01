@@ -91,6 +91,22 @@ SOURCES = {
     ),
 }
 
+CORE_REV = 'dd2d15f6d8dc65517ff75fb088df0fd54d926c62'
+DESKTOP_SOURCES = {
+    f'Core-scripts-{CORE_REV}.tar.gz': (
+        f'https://codeload.github.com/tinycorelinux/Core-scripts/tar.gz/{CORE_REV}',
+        'b1f28b439df5f74cd432b4467ce1c9a7b9f69e9870b89a075c24bf32282940a2',
+    ),
+    'jwm-2.4.6.tar.xz': (
+        'https://github.com/joewing/jwm/releases/download/v2.4.6/jwm-2.4.6.tar.xz',
+        'b5871ec28317594b3fa22b83ed5524cc911d498c455eaab3ae68def195dd802d',
+    ),
+    'st-0.2.1.tar.gz': (
+        'https://dl.suckless.org/st/st-0.2.1.tar.gz',
+        '4bf5817483d3274fae9a205e692b308a5fd0cfcb55ed9f3761d2c564b4f7d897',
+    ),
+}
+
 MAX_INITRD_GZ_BYTES = int(5.2 * 1024 * 1024)
 
 NIX_TOOLS = (
@@ -120,10 +136,10 @@ NIX_TOOLS = (
 )
 
 
-def _ensure_sources(store):
+def _ensure_sources(store, sources):
     cache = store.build / 'cache/upstream'
     cache.mkdir(parents=True, exist_ok=True)
-    for name, (url, expected) in SOURCES.items():
+    for name, (url, expected) in sources.items():
         path = cache / name
         if not path.exists():
             req = urllib.request.Request(url, headers={'User-Agent': 'curl/8.0'})
@@ -135,7 +151,7 @@ def _ensure_sources(store):
     return cache
 
 
-def _recipe(store):
+def _recipe(store, sources):
     root = store.root
     files = [
         *sorted((root / 'firmware/linux/x11-gl').rglob('*')),
@@ -150,11 +166,11 @@ def _recipe(store):
             str(p.relative_to(root)).replace('\\', '/'): source_file_hash(p)
             for p in files if p.is_file()
         },
-        'sources': {k: v[1] for k, v in SOURCES.items()},
+        'sources': {k: v[1] for k, v in sources.items()},
     }
 
 
-def _build_script(store, work, out, cache, linux_src):
+def _build_script(store, work, out, cache, linux_src, desktop):
     port = store.root / 'firmware/linux/x11-gl'
     tinygl = store.root / 'firmware/vendor/tinygl'
     g3d_setup_h = store.root / 'firmware/bsp/mega138k_ae350/gfx2d/ae350_gfx3d_setup.h'
@@ -227,7 +243,10 @@ unpack() {{
 
 # 1. Static musl 1.2.5 patched with syscall 257 UP CAS + libae350_atomic.a (ZERO A-extension!)
 LIBGCC=$(riscv-none-elf-gcc -march=rv32imfd_zicsr_zifencei -mabi=ilp32d -print-libgcc-file-name)
-if [ ! -f "$STAMPS/musl.done" ]; then
+# Invalidate static consumers when the libc build recipe changes.
+MUSL_RECIPE="musl-1.2.5-up-cas-oldmalloc-v1"
+if [ "$(cat "$STAMPS/musl.done" 2>/dev/null || true)" != "$MUSL_RECIPE" ]; then
+    rm -f "$STAMPS/"*.done
     rm -rf "$SRC/musl-1.2.5"
     unpack musl-1.2.5.tar.gz musl-1.2.5
     cat > "$SRC/musl-1.2.5/arch/riscv32/atomic_arch.h" <<'EOF'
@@ -258,14 +277,14 @@ EOF
     chmod +x "$BIN/gcc-rv32imfd-stage1"
     pushd "$SRC/musl-1.2.5" >/dev/null
     CC="$BIN/gcc-rv32imfd-stage1" AR=riscv-none-elf-ar RANLIB=riscv-none-elf-ranlib LIBCC="$LIBGCC" \
-        ./configure --target=riscv32 --prefix="$SYSROOT" --disable-shared --enable-wrapper=gcc
+        ./configure --target=riscv32 --prefix="$SYSROOT" --disable-shared --enable-wrapper=gcc --with-malloc=oldmalloc
     make
     make install
     popd >/dev/null
     sed -i 's/crtbeginS\\.o/crtbegin.o/; s/crtendS\\.o/crtend.o/' "$SYSROOT/lib/musl-gcc.specs"
     sed -i '/^\\*esp_link:/,$d' "$SYSROOT/lib/musl-gcc.specs"
     printf '*lib:\\n-lc -lae350_atomic\\n\\n' >> "$SYSROOT/lib/musl-gcc.specs"
-    touch "$STAMPS/musl.done"
+    printf "%s\n" "$MUSL_RECIPE" > "$STAMPS/musl.done"
 fi
 
 # Always refresh libae350_atomic.a cleanly if its source changed
@@ -296,6 +315,9 @@ build_autotools() {{
     rm -rf "$SRC/$dir"
     unpack "$archive" "$dir"
     pushd "$SRC/$dir" >/dev/null
+    if [ "$pkg" = jwm ]; then
+        sed -i 's/^LDFLAGS = @LDFLAGS@$/& @LIBS@/' src/Makefile.in
+    fi
     CC="$CROSS_CC" AR="$BIN/riscv32-unknown-linux-gnu-ar" RANLIB="$BIN/riscv32-unknown-linux-gnu-ranlib" \
         LD="$BIN/riscv32-unknown-linux-gnu-ld" STRIP="$BIN/riscv32-unknown-linux-gnu-strip" \
         CFLAGS="$CROSS_FLAGS -I$SYSROOT/include" LDFLAGS="-static -L$SYSROOT/lib" \
@@ -402,7 +424,34 @@ make ARCH=riscv CROSS_COMPILE="$CROSS_HOST-" CC="$CROSS_CC" \
 popd >/dev/null
 
 mkdir -p "$ROOTFS"/{{dev,dev/pts,dev/shm,proc,sys,tmp,run,var/run,root,mnt,etc,usr/bin,usr/share/X11/xkb}}
+if [ {int(desktop)} = 1 ]; then
+    tar xf "$CACHE/Core-scripts-{CORE_REV}.tar.gz" --strip-components=1 -C "$ROOTFS"
+    build_autotools jwm jwm-2.4.6.tar.xz jwm-2.4.6 --disable-icons --disable-xft --disable-pango --disable-cairo --disable-rsvg --disable-xrender --disable-xmu --disable-xinerama --disable-shape --disable-nls LIBS="-lX11 -lxcb -lXau -lXdmcp -lm"
+    install -m 755 "$PORT/tinycore/check-desktop" "$ROOTFS/usr/bin/check-desktop"
+    cp "$SYSROOT/bin/jwm" "$ROOTFS/usr/bin/"
+    # Load the desktop configuration through Tiny Core's local extension mechanism.
+    mkdir -p "$WORK/jwm-config/etc" "$ROOTFS/etc/sysconfig/tcedir/optional" "$ROOTFS/usr/local/tce.installed"
+    cp "$PORT/tinycore/jwmrc" "$WORK/jwm-config/etc/"
+    mkdir -p "$WORK/jwm-config/usr/local/share/ae350"
+    cp "$SRC/jwm-2.4.6/LICENSE" "$WORK/jwm-config/usr/local/share/ae350/jwm-license"
+    mksquashfs "$WORK/jwm-config" "$ROOTFS/etc/sysconfig/tcedir/optional/jwm-config.tcz" -noappend -all-root -comp gzip -quiet
+    echo jwm-config.tcz > "$ROOTFS/etc/sysconfig/tcedir/onboot.lst"
+    ln -sf /proc/mounts "$ROOTFS/etc/mtab"
+    # The board administrator loads local extensions from the root UART console.
+    sed -i 's/^checknotroot$/if [ "$(id -u)" = 0 ]; then sudo() {{ "$@"; }}; else checknotroot; fi/' "$ROOTFS/usr/bin/tce-load"
+    mkdir -p "$ROOTFS/usr/share/X11/locale"
+    cp -r "$SYSROOT/share/X11/locale/"{{C,locale.alias,locale.dir}} "$ROOTFS/usr/share/X11/locale/"
+    unpack st-0.2.1.tar.gz st-0.2.1
+    pushd "$SRC/st-0.2.1" >/dev/null
+    sed -E 's/^#define (BOLDFONT|FONT) .*/#define \\1 "fixed"/' config.def.h > config.h
+    "$CROSS_CC" -D__linux -D_GNU_SOURCE -DVERSION='"0.2.1"' -Os -static st.c -o "$ROOTFS/usr/bin/st" -lX11 -lxcb -lXau -lXdmcp
+    popd >/dev/null
+fi
 cp -a "$PORT/rootfs/." "$ROOTFS/"
+if [ {int(desktop)} = 1 ]; then
+    echo 'tc:x:1001:50:Tiny Core:/home/tc:/bin/sh' >> "$ROOTFS/etc/passwd"
+    echo 'staff:x:50:tc' >> "$ROOTFS/etc/group"
+fi
 cp "$SYSROOT/bin/Xfbdev" "$ROOTFS/usr/bin/Xfbdev"
 ln -sf Xfbdev "$ROOTFS/usr/bin/X"
 cp "$SYSROOT/bin/xkbcomp" "$ROOTFS/usr/bin/xkbcomp"
@@ -449,13 +498,16 @@ find "$ROOTFS" -type f -executable -print0 | while IFS= read -r -d '' f; do
     fi
 done
 
+if [ {int(desktop)} = 1 ]; then
+    cp "$ROOTFS/usr/bin/"{{jwm,st}} "$OUT/"
+fi
 cp "$ROOTFS/bin/busybox" "$OUT/busybox"
 cp "$SYSROOT/bin/busybox.config" "$OUT/.config"
 cp "$ROOTFS/usr/bin/Xfbdev" "$OUT/Xfbdev"
 cp "$ROOTFS/usr/bin/xkbcomp" "$OUT/xkbcomp"
 cp "$ROOTFS/usr/bin/ae350-gl-apps" "$OUT/ae350-gl-apps"
 
-find "$ROOTFS/etc" -type f -exec chmod 644 {{}} +
+chmod 644 "$ROOTFS/etc/passwd" "$ROOTFS/etc/group"
 chmod 755 "$ROOTFS/init" "$ROOTFS/usr/bin/startx-ae350" "$ROOTFS/usr/bin/run-x11-gl-tests"
 chmod 1777 "$ROOTFS/tmp" "$ROOTFS/dev/shm" "$ROOTFS/tmp/.X11-unix" 2>/dev/null || chmod 1777 "$ROOTFS/tmp" "$ROOTFS/dev/shm"
 chmod 700 "$ROOTFS/root"
@@ -475,21 +527,23 @@ def build(store, run, args, dry):
     work = location(store, run, 'mega138k_ae350', 'busybox')
     out = work / 'out'
     linux_src = (store.build / 'vendor/linux-6.18.64').resolve()
-    recipe = _recipe(store)
+    desktop = getattr(args, 'tinycore', False)
+    sources = {**SOURCES, **DESKTOP_SOURCES} if desktop else SOURCES
+    recipe = _recipe(store, sources)
     run.result.update(work_dir=str(work), output_dir=str(out), recipe_sha256=recipe)
     if dry:
         run.finish(plan=True)
         return None
-    cache = _ensure_sources(store)
+    cache = _ensure_sources(store, sources)
     out.mkdir(parents=True, exist_ok=True)
     script_path = out / 'build.sh'
-    script_path.write_text(_build_script(store, work, out, cache, linux_src), encoding='utf-8', newline='\n')
+    script_path.write_text(_build_script(store, work, out, cache, linux_src, desktop), encoding='utf-8', newline='\n')
     script_path.chmod(0o755)
 
     with working(store, run, 'mega138k_ae350', 'busybox', digest(recipe)) as workspace:
         cmd = [
             'nix', 'shell', '--inputs-from', str(store.root),
-            *NIX_TOOLS,
+            *NIX_TOOLS, *(['nixpkgs#squashfsTools'] if desktop else []),
             '-c', 'bash', str(script_path),
         ]
         with (run.path / 'build.log').open('w') as log:
@@ -513,6 +567,7 @@ def build(store, run, args, dry):
         manifest = {
             'arch': 'rv32imfd_zicsr_zifencei',
             'abi': 'ilp32d',
+            'profile': 'tinycore' if desktop else 'x11-gl',
             'atomics': 'syscall-257-up-cmpxchg',
             'initrd_cpio_bytes': len(initrd_bytes),
             'initrd_cpio_gz_bytes': gz_size,
@@ -521,9 +576,9 @@ def build(store, run, args, dry):
                     'bytes': (out / name).stat().st_size,
                     'sha256': file_hash(out / name),
                 }
-                for name in ('busybox', 'Xfbdev', 'xkbcomp', 'ae350-gl-apps')
+                for name in (['busybox', 'Xfbdev', 'xkbcomp', 'ae350-gl-apps'] + (['jwm', 'st'] if desktop else []))
             },
-            'sources': {name: meta[1] for name, meta in SOURCES.items()},
+            'sources': {name: meta[1] for name, meta in sources.items()},
             'source_hash_format': SOURCE_HASH_FORMAT,
         }
         (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
@@ -538,6 +593,7 @@ def build(store, run, args, dry):
                 'Xfbdev': out / 'Xfbdev',
                 'xkbcomp': out / 'xkbcomp',
                 'ae350-gl-apps': out / 'ae350-gl-apps',
+                **({name: out / name for name in ('jwm', 'st')} if desktop else {}),
                 'manifest.json': out / 'manifest.json',
                 '.config': out / '.config',
             },

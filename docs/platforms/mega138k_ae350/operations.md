@@ -98,10 +98,49 @@ FatFs、BIOS 与应用验收使用 `board p7-suite`，见 [运行环境](runtime
 2. U7 BIOS：先用 `ae350-upload` 让任一兼容 BIOS 停在提示符，再运行 `board bios-install --build <gateware回执> --payload <bios回执> --port <UART> --host-ip <enp4s0地址>`。主机按所选 gateware 的硬件 ABI 打包镜像，入口先用 `flash` 和 `flash crc` 记录槽位原状态：头为空但待擦除范围不全为 `0xFF`，或头不是镜像时视为外来数据，没有 `--replace-other` 就拒绝。之后 TFTP 到 bios.staging、核对 CRC、执行 `flash install`，并要求读回后的头与镜像一致。
 3. SD 文件：`board linux ... --os-image <fw_payload.bin> --sd-install`。对 `Image`、`fw_payload.bin`、DTB，已存在的先 `rm`（原大小记入回执），再 `fetch` 写入 SD，然后 `boot sd`；BIOS 的 `LOAD OK` 与 U-Boot 的 `CRC32 for` 给出的长度和 CRC 须与主机输入一致。卡的文件系统需健康：长文件名要占用多个连续目录项；不要留下与整盘 FAT 重叠的旧分区表项，否则主机 OS 挂载到的分区与 BIOS 写入的卷不是同一个。
 
-`board verify --machine mega138k_ae350 --suite autoboot --build <gateware回执> --port <UART> --cable-serial <FPGA序列号> [--sd-install-result <回执>]` 只 SRAM 配置 FPGA，不发送任何 UART 字节。它要求按顺序出现以下证据，再执行与 `board linux` 相同的用户态检查：ROM banner（build id 须等于所选 gateware 的 bootloader）、`USER FLASH BOOT`、`SYSTEM READY`、`AE350 BIOS READY`、`AUTOBOOT SD`、`LOAD OK fw_payload.bin`、OpenSBI banner、`U-Boot <source.json 版本>`、`Hit any key to stop autoboot`、`CRC32 for`、`Starting kernel`。给出 `--sd-install-result` 时，装载文件的长度/CRC 须与该回执一致。
+`board verify --machine mega138k_ae350 --suite autoboot --build <gateware回执> --port <UART> --cable-serial <FPGA序列号> [--sd-install-result <回执>]` 默认 SRAM 配置 FPGA；加 `--reload-from-flash` 时通过 JTAG RELOAD 从持久 Flash 加载配置。两种方式均在 Linux 启动前保持 UART 无输入。加 `--desktop-test` 可检查 Tiny Core 图形会话。它要求按顺序出现以下证据，再执行与 `board linux` 相同的用户态检查：ROM banner（build id 须等于所选 gateware 的 bootloader）、`USER FLASH BOOT`、`SYSTEM READY`、`AE350 BIOS READY`、`AUTOBOOT SD`、`LOAD OK fw_payload.bin`、OpenSBI banner、`U-Boot <source.json 版本>`、`Hit any key to stop autoboot`、`CRC32 for`、`Starting kernel`。给出 `--sd-install-result` 时，装载文件的长度/CRC 须与该回执一致。
 
 gateware 写入 U4 位流区仍使用 `board update`，需另行明确授权。
 
 ## AE350 Linux 临时启动
 
 已有 BIOS 提示符时，使用 `board linux --machine mega138k_ae350 --build <明确gateware回执> --port <by-id串口> --kernel <Image> --os-image <fw_jump.bin 或 fw_payload.bin> --dtb <DTB> --host-ip <enp4s0地址>`。该入口不重配置板子；失败后用上文 SRAM/UART 上传流程恢复 BIOS。入口按 `--os-image` 大小区分两条链：不超过 os.sbi 的是 fw_jump.bin，BIOS TFTP 三个文件后 `boot opensbi`；超过的是 OpenSBI+U-Boot fw_payload.bin，BIOS 只 TFTP 它，U-Boot 再按 `--uboot-load` 从 SD（`run sdboot`，默认）或 TFTP（`net`）装载 Image 与 DTB 并逐个核对 CRC。`--uboot-command <命令>`（可重复）先打断 U-Boot 自动启动、执行这些命令并把输出写入回执，再继续装载，用于在 U-Boot 提示符下排查。装载地址都取自地址合同（os.kernel/os.sbi/os.uboot/os.dtb，见[地址合同第 7 节](address-map.md)），不能在命令行覆盖；入口会核对 OpenSBI banner 的 Firmware Base/Size 与 Next Address/Arg1（U-Boot 链为 os.uboot/os.firmware-fdt）。Linux 需以 sudo 运行（TFTP 绑定 69 端口）。`--devices` 另验原生设备驱动：要求 Hub 或根口上有 U 盘（`/dev/sda`），读首 1 MiB 两次比对，保存→改写→回读→恢复其最后 256 KiB，只读挂载 FAT，并把 `dmesg` 存入回执；不得用于存有重要数据的盘。结果与 UART/TFTP 日志保存到 build/runs，具体候选见 [P8 交接](p8-handoff.md)。
+
+### Tiny Core 桌面
+
+在项目 Nix 环境下构建。两步均使用默认 workspace。第一步生成 Tiny Core
+根文件系统，第二步将它嵌入 AE350 的 Linux Image。
+
+```sh
+.venv/bin/python scripts/mini.py build busybox --machine mega138k_ae350 --tinycore
+.venv/bin/python scripts/mini.py build linux --machine mega138k_ae350 \
+  --initramfs build/work/mega138k_ae350/busybox/default/out/initrd.cpio
+```
+
+在上文的临时启动命令中选择新 Image、兼容的 gateware、OpenSBI 和 DTB，
+使用 `--desktop-test` 检查本地 TCZ 的挂载、Xfbdev、JWM 和 tc 用户终端的 PTY。
+应用菜单提供终端、vi 和进程监视器，Alt+Enter 打开新终端。串口保留 root shell。
+板端的 Tiny Core 12 Core-scripts 配合仓库的 BusyBox、musl 和板级 init；
+本地扩展须使用兼容的 RV32 用户 ABI，或只包含数据和脚本。可在串口用
+`tce-load -il /mnt/path/package.tcz` 加载自己构建的本地扩展。
+此启动方式的根文件系统和 home 位于 RAM，重启后恢复镜像中的内容。
+
+2026-12-01 实板候选通过 `--desktop-test`，收据
+`build/runs/20261201T141948490577Z-board-ae350-linux/result.json`。
+对应根文件系统构建为 `20261201T141849780042Z-build-tinycore-oldmalloc-final-3988dd`，
+内核构建为 `20261201T141913075799Z-build-tinycore-oldmalloc-0b0e96`。
+当前用户空间选择 musl 的 oldmalloc。mallocng 在此板的 shell 工作负载中触发
+分配器断言，根因仍待定位。该候选的 USB 枚举报 `error -62`，键鼠交互待验证。
+同一收据目录的 `desktop.png` 为采集卡稳定后的 HDMI 实拍，确认 JWM
+任务栏与 tc 终端窗口可见。首次抓帧全黑，等待 60 帧后获得有效画面。
+
+2026-12-01 Tiny Core 已安装到持久启动介质。U4 配置写入、备份及读回收据为
+`20261201T142731558304Z-board-ae350-update`，沿用已匹配读回的 ROM
+`1d89f1461f7a`。U7 BIOS 安装收据为
+`20261201T143138894854Z-board-ae350-bios-install`。SD 安装收据为
+`20261201T143202974910Z-board-ae350-linux`。从持久 Flash RELOAD 后无人干预启动
+ROM → U7 BIOS → SD → OpenSBI → U-Boot → Tiny Core 桌面通过，完整收据为
+`20261201T143536706937Z-board-ae350-autoboot`，三个 SD 文件的长度/CRC 与安装记录一致。
+该 ROM 的轮询超时在当前运行条件下需要数分钟，自动启动验证使用
+`--timeout 600 --reload-from-flash --desktop-test`。此记录验证了 JTAG RELOAD，
+物理断电重启尚未执行。桌面运行中的根目录与 home 仍位于 RAM。

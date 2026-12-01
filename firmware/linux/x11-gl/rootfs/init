@@ -21,5 +21,17 @@ uname -a
 head -n 3 /proc/meminfo
 ls -l /dev/fb0 /dev/ae350-gfx3d /dev/input/mice 2>&1 || true
 
+if [ -x /usr/bin/st ]; then
+    export XLOCALEDIR=/usr/share/X11/locale
+    export LANG=C
+    export PATH=/usr/local/bin:/usr/local/sbin:$PATH
+    while read -r extension; do
+        tce-load -ibl "$extension" || echo "Failed to load $extension"
+    done < /etc/sysconfig/tcedir/onboot.lst
+    mkdir -p /home/tc
+    chown 1001:50 /home/tc
+    startx-ae350 || echo "Desktop startup failed; see /tmp/xfbdev.log and /tmp/wm.log"
+fi
+
 export PS1='ae350-x11# '
 exec setsid cttyhack /bin/sh
