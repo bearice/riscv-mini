@@ -78,15 +78,19 @@ class LateZ8BankHarness(Module):
             ClockDomainsRenamer("ddr")(eng_raw),
         ]
 
-        x_d1, x_d2, x_d3 = Signal(12), Signal(12), Signal(12)
-        y_d1, y_d2, y_d3 = Signal(12), Signal(12), Signal(12)
-        z_d1, z_d2, z_d3 = Signal(32), Signal(32), Signal(32)
-        rgba_d1, rgba_d2, rgba_d3 = Signal(32), Signal(32), Signal(32)
+        x_delay = [Signal(12) for _ in range(TmemSampler.LATENCY)]
+        y_delay = [Signal(12) for _ in range(TmemSampler.LATENCY)]
+        z_delay = [Signal(32) for _ in range(TmemSampler.LATENCY)]
+        rgba_delay = [Signal(32) for _ in range(TmemSampler.LATENCY)]
         self.sync.ddr += If(~self.sampler.stall,
-            x_d1.eq(self.tri.x_out), x_d2.eq(x_d1), x_d3.eq(x_d2),
-            y_d1.eq(self.tri.y_out), y_d2.eq(y_d1), y_d3.eq(y_d2),
-            z_d1.eq(self.tri.z_out), z_d2.eq(z_d1), z_d3.eq(z_d2),
-            rgba_d1.eq(self.tri.rgba_out), rgba_d2.eq(rgba_d1), rgba_d3.eq(rgba_d2),
+            x_delay[0].eq(self.tri.x_out),
+            *[x_delay[i].eq(x_delay[i-1]) for i in range(1, TmemSampler.LATENCY)],
+            y_delay[0].eq(self.tri.y_out),
+            *[y_delay[i].eq(y_delay[i-1]) for i in range(1, TmemSampler.LATENCY)],
+            z_delay[0].eq(self.tri.z_out),
+            *[z_delay[i].eq(z_delay[i-1]) for i in range(1, TmemSampler.LATENCY)],
+            rgba_delay[0].eq(self.tri.rgba_out),
+            *[rgba_delay[i].eq(rgba_delay[i-1]) for i in range(1, TmemSampler.LATENCY)],
         )
 
         self.comb += [
@@ -97,8 +101,8 @@ class LateZ8BankHarness(Module):
             self.sampler.u_q32_16.eq(self.tri.s_q12_20 << 0),
             self.sampler.v_q32_16.eq(self.tri.t_q12_20 << 0),
 
-            self.zbuf.rd_x.eq(x_d1),
-            self.zbuf.z_new_in.eq(z_d1[16:32]),
+            self.zbuf.rd_x.eq(x_delay[-3]),
+            self.zbuf.z_new_in.eq(z_delay[-3][16:32]),
 
             eng_raw.frag3d.valid.eq(self.sampler.valid_out),
             eng_raw.frag3d.p00.eq(self.sampler.p00),
@@ -108,11 +112,11 @@ class LateZ8BankHarness(Module):
             eng_raw.frag3d.wu.eq(self.sampler.wu),
             eng_raw.frag3d.wv.eq(self.sampler.wv),
             eng_raw.frag3d.bounds_discard.eq(self.sampler.bounds_discard),
-            eng_raw.frag3d.x.eq(x_d3),
-            eng_raw.frag3d.y.eq(y_d3),
-            eng_raw.frag3d.z_new.eq(z_d3[16:32]),
+            eng_raw.frag3d.x.eq(x_delay[-1]),
+            eng_raw.frag3d.y.eq(y_delay[-1]),
+            eng_raw.frag3d.z_new.eq(z_delay[-1][16:32]),
             eng_raw.frag3d.z_pass.eq(self.zbuf.z_pass_out),
-            eng_raw.frag3d.rgba.eq(rgba_d3),
+            eng_raw.frag3d.rgba.eq(rgba_delay[-1]),
 
             self.zbuf.out_valid.eq(eng_raw.frag3d.out_valid),
             self.zbuf.out_x.eq(eng_raw.frag3d.out_x),

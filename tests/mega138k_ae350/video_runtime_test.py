@@ -21,7 +21,7 @@ from gateware.machines.mega138k_ae350.address_map import VIDEO_REGS
 
 TB=r'''
 `timescale 1ns/1ps
-module DFFP(output reg Q,input D,CLK,PRESET);
+module DFFP(output reg Q=1,input D,CLK,PRESET);
 always @(posedge CLK or posedge PRESET)if(PRESET)Q<=1;else Q<=D;
 endmodule
 `include "regs.vh"
@@ -261,17 +261,18 @@ endmodule
         self.assertTrue(library.is_file())
         m=Module()
         for name in ('pix','serial','release'):
-            setattr(m.clock_domains,'cd_'+name,ClockDomain(name,reset_less=True))
+            setattr(m.clock_domains,'cd_'+name,ClockDomain(name,reset_less=name != 'pix'))
         clk50=Signal()
         m.submodules.pll=v=VideoPLL(clk50,(m.cd_pix,m.cd_serial,m.cd_release),50000000)
         ports=dict(clk50=clk50,reset=v.reset,mode=v.mode,locked=v.locked,
-                   pix=m.cd_pix.clk,serial=m.cd_serial.clk,release_clk=m.cd_release.clk)
+                   pix=m.cd_pix.clk,serial=m.cd_serial.clk,release_clk=m.cd_release.clk,
+                   pix_reset=m.cd_pix.rst)
         checks=[]
         for i,mode in enumerate(MODES):
             config=pll_config(mode.pixel_hz)
             period=1e9/config['actual_hz']
             phase=period*RESET_FINE/(8*config['pixel_div'])
-            checks.append("reset=1;#200;mode=%d;#200;reset=0;wait(locked);repeat(8)@(posedge pix);\n"
+            checks.append("reset=1;#200;if(pix_reset!==1)$fatal(1,\"pixel reset assertion\");mode=%d;#200;reset=0;wait(locked);repeat(8)@(posedge pix);#0.001;if(pix_reset!==0)$fatal(1,\"pixel reset release\");\n"
                 "@(posedge pix);start=$realtime;@(posedge pix);period=$realtime-start;\n"
                 "if(period<%f || period>%f)$fatal(1,\"pixel mode %d period %%f\",period);\n"
                 "@(posedge serial);start=$realtime;@(posedge serial);period=$realtime-start;\n"
@@ -280,13 +281,13 @@ endmodule
                 "if(last_release-start<%f || last_release-start>%f)$fatal(1,\"reset clock phase\");\n"
                 %(i,period-.04,period+.04,i,period/5-.02,period/5+.02,i,phase+.05,phase-.02,phase+.02))
         tb="""`timescale 1ns/1ps
-module DFFP(output reg Q,input D,CLK,PRESET);
+module DFFP(output reg Q=1,input D,CLK,PRESET);
 always @(posedge CLK or posedge PRESET)if(PRESET)Q<=1;else Q<=D;
 endmodule
 module tb;
 reg clk50=0,reset=1;
 reg [2:0] mode=0;
-wire locked,pix,serial,release_clk;
+wire locked,pix,serial,release_clk,pix_reset;
 always #10 clk50=~clk50;
 GSR GSR(.GSRI(1'b1));
 dut dut(.*);

@@ -31,3 +31,11 @@ enum { AUDIO_RATE=0x20, AUDIO_LEVEL=0x24, AUDIO_DEPTH=0x28,
        MIC_OVERRUN=0x34, MIC_LAST=0x38, MIC_ACCEPTED=0x44 };
 uint32_t audio_tx_info(unsigned offset);
 uint32_t mic_rx_info(unsigned offset);
+
+/* HDMI playback owns its FIFO and controls independently of PT8211. */
+int hdmi_tx_init(void);
+int hdmi_tx_write(const uint32_t *pcm, unsigned frames, unsigned *written);
+int hdmi_tx_start(unsigned mute);
+int hdmi_tx_pause(void);
+int hdmi_tx_mute(unsigned mute);
+int hdmi_tx_stop(void);

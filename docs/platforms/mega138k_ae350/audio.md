@@ -4,6 +4,12 @@
 
 PT8211 TX 和单只 I2S RX 复用 `gateware/devices/` 协议核心。AE350 使用 APB 控制页、固定地址 AHB FIFO 数据口和硬 DMAC。当前配置为 sys 50 MHz、mem 100 MHz、DDR CK 400 MHz；板测结论以匹配构建的 `board audio-suite` 回执为准，原 sys80 板测结论不自动继承。
 
+PT8211 和 HDMI TX 各有一个 512 帧的播放 FIFO，使用同一 48 kHz 时钟，可同时播放不同的 16 位双声道 PCM。每路可单独启停、静音和清空。HDMI 输出需要启用视频。Linux 使用 ALSA 的 `hw:AE350,0`（PT8211）和 `hw:AE350,1`（HDMI），两路 mixer 开关分别为 `PT8211 Playback Switch` 和 `HDMI Playback Switch`。Linux 驱动以 PIO 填充两路 FIFO。
+
+裸机程序沿用 `audio_tx_*` 控制 PT8211，使用 `hdmi_tx_*` 控制 HDMI。HDMI 子寄存器组位于 `AE350_AUDIO_BASE + 0x100`，ID 为 `0x48444d49`。组内偏移 0x0c 控制 run、mute 和 clear（位 0、1、3），0x10 位 0 表示可写，0x24/0x28 为 FIFO 水位/深度，0x30/0x34 为已播放/欠载帧数，写 0x48 入队一帧（低 16 位左声道）。
+
+所有预置视频模式都为音频数据岛保留了空间。自定义时序要求每行至少 62 个消隐像素，且每秒扫描行数须大于 13000 加两倍帧率，以容纳每秒 12000 个四样本包、1000 个时钟再生包及每帧两个 InfoFrame。
+
 协议核心、FIFO、控制和请求均运行在sys50。CPU/硬 DMAC 的 ACK 脉冲捕获仍保留；音频 DMA 的 DDR 内存侧走已有独立数据通路。
 
 ## 接线与格式
@@ -62,3 +68,14 @@ Suite 检查 PIO/主动断供、100 次重启、512 样本快照、主动 overfl
 30 秒以上的回执另存 serializer 帧计数与主机 UART STREAM→DONE 时间之比，包含停止和串口报告开销；短测试不据此判断 0.1% 的晶振误差。准确候选、长时结果与物理限制见[验收记录](../../../reports/ae350-audio.md)。
 
 测试音左 750 Hz、右 500 Hz，峰值约 1024/32768；先输出两秒、mute 两秒、再恢复。主机保存四秒录音和频率/通道/削波/mute 分析；声卡采样率不自动代表 FPGA 实际采样率。麦克风非恒定样本与 activity 不自动计为受控声学刺激或主观听音通过。候选只下载 SRAM，不写 Flash/current。
+
+
+## HDMI 音频实板验收
+
+2026-12-01 的候选使用 sys 50 MHz、DDR UI 100 MHz，PnR 为 setup 0、hold 0，最小脉宽裕量 +0.217 ns。HDMI 像素复位同步器的两个异步 PRESET 引脚采用精确路径例外，同步器 D 路径和 OSER10 复位恢复检查继续计时。
+
+匹配硬件构建为 `20261201T084753424378Z-build-hdmi-final-abi-95cd63`，测试载荷为 `20261201T084444046748Z-build-hdmi-playback-abi-tone-2b05c9`。SRAM 装载与 UART 上传记录保存在 `build/runs/20261201T093316633005Z-board-ae350-upload/`。该目录的 `hdmi.wav` 和 `hdmi.json` 保存 MS2109 的 48 kHz 双声道实际采集及分析，左声道 1 kHz、右声道 500 Hz，每秒交替测试音与静音。
+
+连续 90 秒回执记录播放 4,319,872 帧、欠载 0 次并判定 PASS；完整串口输出位于同目录的 `playback-uart.log`。
+
+PT8211 本轮按用户要求跳过实板测试。Linux 双播放设备完成内核编译验证，HDMI 实板采集使用 BSP 测试载荷。

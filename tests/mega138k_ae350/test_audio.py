@@ -48,6 +48,15 @@ def main():
             prev_bck=bck; prev_ws=ws
             yield
 
+    hdmi_samples = []
+
+    @passive
+    def hdmi_monitor():
+        while True:
+            if (yield d.hdmi.frame_strobe):
+                hdmi_samples.append((yield d.hdmi.frame_sample))
+            yield
+
     @passive
     def dac():
         prev=0; bits=[]; ws_prev=0
@@ -75,6 +84,11 @@ def main():
         assert (yield from xact(d.tx_bus,True,amap.AUDIO_DATA+4,0))[0]==1
         assert (yield from xact(d.tx_bus,True,amap.AUDIO_DATA,0,size=0))[0]==1
         assert (yield d.tx.level)==3
+        hdmi_words = [0x10002000 + i for i in range(8)]
+        for word in hdmi_words:
+            assert (yield from control(True, 0x148, word))[0]
+        assert not (yield from control(True, 0x148, 123))[0]
+        yield from control(True, 0x10c, 1)
         yield from control(True,0x18,1)
         yield from control(True,0xc,1)
         for _ in range(frame_cycles*5): yield
@@ -86,6 +100,17 @@ def main():
         assert words[1] in packed and words[2] in packed, packed
         assert packed.index(words[1])<packed.index(words[2])
         yield from control(True,0xc,10)
+        assert (yield d.hdmi.control) == 1
+        for _ in range(frame_cycles * 3): yield
+        assert [w for w in hdmi_samples if w] == hdmi_words
+        assert (yield d.hdmi.played) == 8
+        yield from control(True, 0x148, 0x12345678)
+        yield from control(True, 0x10c, 3)
+        for _ in range(frame_cycles): yield
+        assert hdmi_samples[-1] == 0
+        assert (yield d.hdmi.played) == 9
+        yield from control(True, 0x10c, 10)
+        assert (yield d.hdmi.played) == 0
         assert not (yield d.tx_pads.pa_en)
         assert (yield d.tx.level)==0
         for i in range(8): assert (yield from xact(d.tx_bus,True,amap.AUDIO_DATA,i))[0]==0
@@ -148,7 +173,7 @@ def main():
         if isinstance(m,Memory):
             for p in m.ports:
                 if p.dat_r is None: p.dat_r=Signal(m.width)
-    run_simulation(fragment,[bench(),mic(),dac()])
+    run_simulation(fragment,[bench(),mic(),dac(),hdmi_monitor()])
 
 
 if __name__=='__main__': main()

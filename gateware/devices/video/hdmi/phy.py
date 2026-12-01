@@ -12,13 +12,13 @@ WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 """
-from migen import Cat, ClockDomain, ClockDomainsRenamer, Instance, Signal
+from migen import Cat, ClockDomain, ClockDomainsRenamer, Instance, Mux, Signal
 from litex.gen import LiteXModule
 from gateware.devices.video.hdmi.tmds import TMDSEncoder
 
 
 class GowinHDMIPHY(LiteXModule):
-    def __init__(self, clk_pixel, clk_5x, clk_reset, clk_p, clk_n, data_p, data_n):
+    def __init__(self, clk_pixel, clk_5x, clk_reset, clk_p, clk_n, data_p, data_n, auxiliary=None):
         self.resetn = Signal()
         self.locked = Signal()
         self.rgb = Signal(24)
@@ -52,12 +52,22 @@ class GowinHDMIPHY(LiteXModule):
         for lane in range(3):
             encoder = ClockDomainsRenamer('phy_encode')(TMDSEncoder())
             setattr(self.submodules, 'encoder%d' % lane, encoder)
-            self.symbols.append(encoder.dout)
+            output = encoder.dout
+            if auxiliary is not None:
+                # Match the RGB input FF and three encoder pipeline stages.
+                override, extra = auxiliary.override, auxiliary.symbols[lane]
+                for stage in range(4):
+                    valid, word = Signal(), Signal(10)
+                    self.sync.phy_encode += [valid.eq(override & self.pixel_resetn_q[3]), word.eq(extra)]
+                    override, extra = valid, word
+                output = Signal(10)
+                self.comb += output.eq(Mux(override, extra, encoder.dout))
+            self.symbols.append(output)
             self.comb += [encoder.resetn.eq(self.pixel_resetn_q[3]), encoder.de.eq(de_q),
                           encoder.ctrl.eq(Cat(hs_q, vs_q) if lane == 0 else 0),
                           encoder.din.eq(rgb_q[16-8*lane:24-8*lane])]
             self.specials += Instance('OSER10', o_Q=serial[lane],
-                **{'i_D%d' % i: encoder.dout[i] for i in range(10)},
+                **{'i_D%d' % i: output[i] for i in range(10)},
                 i_PCLK=clk_pixel, i_FCLK=clk_5x, i_RESET=~self.lane_resetn[lane])
             self.specials += Instance('ELVDS_OBUF', i_I=serial[lane], o_O=data_p[lane], o_OB=data_n[lane])
         self.specials += Instance('ELVDS_OBUF', i_I=clk_pixel, o_O=clk_p, o_OB=clk_n)

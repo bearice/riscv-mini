@@ -42,7 +42,7 @@ def build(store, run, args, dry):
     config = (port/'ae350/linux.config').read_text().replace('@INITRAMFS_LIST@', initramfs_src)
     check_config(config)
     recipe = {str(p.relative_to(store.root)):file_hash(p) for p in
-              [port/'init.c', port/'riscv_mini_ae350_fb.c', port/'riscv_mini_ae350_regs.h',
+              [port/'init.c', port/'riscv_mini_ae350_audio.c', port/'riscv_mini_ae350_fb.c', port/'riscv_mini_ae350_regs.h',
                port/'ae350_gfx3d_uapi.h', port/'ae350/linux.config', port/'ae350/source.json',
                port/'install.py', *sorted((port/'ae350/patches').glob('*.patch'))]}
     if initramfs is not None:
@@ -55,6 +55,10 @@ def build(store, run, args, dry):
         run.finish(plan=True)
         return
     with working(store, run, 'mega138k_ae350', 'linux', digest(recipe)) as workspace:
+        # The managed vendor tree may have been prepared by an older build.
+        if args.source is None and source.exists():
+            from firmware.linux.install import ae350_audio_driver, install_drivers
+            install_drivers(source, [ae350_audio_driver])
         prepare(store, run, 'linux', source)
         output.mkdir(parents=True, exist_ok=True)
         config_path = output/'.config'
@@ -82,6 +86,8 @@ def build(store, run, args, dry):
                                check=True, stdout=log, stderr=log)
             subprocess.run(['make', '-C', str(source), 'O='+str(output), 'ARCH=riscv', 'LLVM=1', 'olddefconfig'],
                            check=True, stdout=log, stderr=log)
+            if 'CONFIG_SND_AE350_PLAYBACK=y' not in config_path.read_text().splitlines():
+                raise ValueError('AE350 playback driver missing from kernel source/configuration')
             subprocess.run(['make', '-C', str(source), 'O='+str(output), 'ARCH=riscv', 'LLVM=1', '-j8', 'Image'],
                            check=True, stdout=log, stderr=log)
         image = output/'arch/riscv/boot/Image'

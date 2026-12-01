@@ -36,7 +36,7 @@ class Gfx3DPipeline(Module):
             self.zbuf,
         ]
 
-        # Sideband delay: PerspRecipUnit.LATENCY (10) + TmemSampler.LATENCY (3) = 13 cycles
+        # Sideband delay follows the coordinate and sampler pipeline depths.
         sb_len = PerspRecipUnit.LATENCY + TmemSampler.LATENCY
         sb_mem = Memory(72, 16, name="g3d_sb_mem")
         sb_wr = sb_mem.get_port(write_capable=True, clock_domain=clock_domain)

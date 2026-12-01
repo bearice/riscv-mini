@@ -166,3 +166,46 @@ int mic_rx_dma_start(unsigned channel, int32_t *samples, unsigned count) {
     return rc;
 }
 int mic_rx_dma_done(void) { return done(&rx,1); }
+
+#define HDMI(o) TX(0x100u + (o))
+static unsigned hdmi_bound;
+
+int hdmi_tx_init(void) {
+    if (HDMI(0) != 0x48444d49u) return AE350_DMA_ERR_BIND;
+    hdmi_bound = 1;
+    return hdmi_tx_stop();
+}
+
+int hdmi_tx_write(const uint32_t *pcm, unsigned frames, unsigned *written) {
+    if (!hdmi_bound || !written || (!pcm && frames)) return AE350_DMA_ERR_BIND;
+    *written = 0;
+    while (*written < frames && (HDMI(0x10) & 1u)) {
+        HDMI(0x48) = pcm[*written];
+        (*written)++;
+    }
+    return *written == frames ? 0 : AE350_DMA_ERR_BUSY;
+}
+
+int hdmi_tx_start(unsigned mute) {
+    if (!hdmi_bound) return AE350_DMA_ERR_BIND;
+    HDMI(0x0c) = 1u | (!!mute << 1);
+    return 0;
+}
+
+int hdmi_tx_pause(void) {
+    if (!hdmi_bound) return AE350_DMA_ERR_BIND;
+    HDMI(0x0c) &= 2u;
+    return 0;
+}
+
+int hdmi_tx_mute(unsigned mute) {
+    if (!hdmi_bound) return AE350_DMA_ERR_BIND;
+    HDMI(0x0c) = (HDMI(0x0c) & 1u) | (!!mute << 1);
+    return 0;
+}
+
+int hdmi_tx_stop(void) {
+    if (!hdmi_bound) return AE350_DMA_ERR_BIND;
+    HDMI(0x0c) = 10u;
+    return 0;
+}

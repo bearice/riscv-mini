@@ -3,7 +3,6 @@
 Parameters change only while RESET is asserted by the drained-stop sequencer.
 """
 from migen import Case, Constant, Instance, Signal
-from migen.genlib.resetsync import AsyncResetSynchronizer
 from litex.gen import LiteXModule
 from gateware.machines.mega138k_ae350.video_modes import MODES, pll_config
 
@@ -54,14 +53,28 @@ class VideoPLL(LiteXModule):
                            'p_DYN_ODIV%d_SEL'%i:'TRUE' if i<3 else 'FALSE'})
         for i,cd in enumerate(outputs):
             params['o_CLKOUT%d'%i]=cd.clk
-            if i==0:self.specials += AsyncResetSynchronizer(cd,~self.locked | self.reset)
+            if i == 0:
+                # Asynchronous assertion, two pixel-clock edges for release.
+                # Stable names let STA exempt only the asynchronous PRESET
+                # inputs while checking the synchronizer's D path normally.
+                reset_meta = Signal()
+                for name, data, target in (
+                    ('hdmi_pixel_reset_meta', 0, reset_meta),
+                    ('hdmi_pixel_reset_sync', reset_meta, cd.rst),
+                ):
+                    self.specials += Instance('DFFP', name=name,
+                        attr={'syn_keep', 'syn_preserve'},
+                        i_CLK=cd.clk, i_D=data, i_PRESET=~self.locked | self.reset,
+                        o_Q=target)
         # A quarter-VCO offset balances lane-local reset propagation against
-        # both adjacent FCLK edges. All recovery/removal paths remain timed.
+        # both adjacent FCLK edges. Serializer recovery/removal remains timed.
         params['p_CLKOUT2_PE_FINE']=RESET_FINE
         self.specials += Instance('PLL',name='ae350_hdmi_pll',**params)
         # Declare each physical mode, mutually exclusive on each PLL output.
         # Keep the fastest mode on the historical names for clock-group use.
-        self.constraints=[]
+        self.constraints = [
+            'set_false_path -to [get_pins {hdmi_pixel_reset_meta/PRESET hdmi_pixel_reset_sync/PRESET}]',
+        ]
         unique={tuple(c.values()):c for c in configs}
         clock_sets=[]
         for n,c in enumerate(sorted(unique.values(),key=lambda c:c['actual_hz'],reverse=True)):

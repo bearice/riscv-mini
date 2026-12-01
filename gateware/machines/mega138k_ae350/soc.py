@@ -39,6 +39,7 @@ from gateware.machines.mega138k_ae350.clock import ClockReset, PLLStatusSynchron
 from gateware.machines.mega138k_ae350.ddr3_ahb import DDR3UI, DDR3AHB, SameClockFIFO, REQ_WIDTH, RESP_WIDTH
 from gateware.machines.mega138k_ae350.video_memory import DDRMemoryArbiter
 from gateware.machines.mega138k_ae350.peripherals.video import FabricVideo
+from gateware.devices.video.hdmi.audio import HDMIAudio
 from gateware.devices.video.hdmi.phy import GowinHDMIPHY
 from gateware.machines.mega138k_ae350.peripherals.sd import FabricSD
 from gateware.machines.mega138k_ae350.sd_cdc import SDClockCrossing
@@ -369,11 +370,12 @@ class DDRSoC(LiteXModule):
                       video.memory_fault.eq(arbiter.unexpected_response),
                       video.reset.eq(ResetSignal('sys') | ~self.ddr.init_calib_complete |
                                      ~self.crg.hdmi_pll.locked)]
+        self.submodules.hdmi_audio = HDMIAudio(self.ext.audio.hdmi, video.pixels)
         self.hdmi_phy = phy = GowinHDMIPHY(
             ClockSignal('hdmi_pix'), ClockSignal('hdmi_5x'), ClockSignal('hdmi_reset'),
             platform.request('hdmi_clk_p'), platform.request('hdmi_clk_n'),
             Cat(*[platform.request('hdmi_data_p', i) for i in range(3)]),
-            Cat(*[platform.request('hdmi_data_n', i) for i in range(3)]))
+            Cat(*[platform.request('hdmi_data_n', i) for i in range(3)]), self.hdmi_audio)
         self.comb += [phy.resetn.eq(~ResetSignal('sys') & ~video.mode_busy & video.video_enable),
                      phy.locked.eq(self.crg.hdmi_pll.locked), phy.rgb.eq(video.pixels.rgb),
                      phy.de.eq(video.pixels.de), phy.hsync.eq(video.pixels.hsync),
@@ -600,6 +602,9 @@ class DDRSoC(LiteXModule):
                  if self.sfp is not None else ''),
                 # The global top-100 list is dominated by ddr_ui_clk; keep the
                 # APB/fabric domain's worst paths visible as well.
+                'report_timing -setup -from_clock [get_clocks {eth_tx_clk}] '
+                '-to_clock [get_clocks {eth_tx_clk}] -max_paths 100 -max_common_paths 1',
+                'report_timing -setup -max_paths 1000 -max_common_paths 1',
                 'report_timing -setup -from_clock [get_clocks {sys_clk}] '
                 '-to_clock [get_clocks {sys_clk}] -max_paths 50 -max_common_paths 2',
                 # One path per endpoint so wide buses do not hide the other

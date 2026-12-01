@@ -847,6 +847,15 @@ class AddressMap:
                     pcm='stereo-s16-le',
                     abi=self.ABI_VERSION,
                 ),
+                hdmi=dict(
+                    csr=self.AUDIO_BASE + 0x100,
+                    id=0x48444d49,
+                    data=self.AUDIO_BASE + 0x148,
+                    pcm='stereo-s16-le',
+                    sample_rate=48000,
+                    fifo_depth=512,
+                    control_bits=dict(run=0, mute=1, clear=3),
+                ),
                 rx=dict(
                     csr=self.MIC_BASE,
                     data=self.MIC_DATA,

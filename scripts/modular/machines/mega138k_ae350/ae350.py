@@ -55,6 +55,7 @@ AE350_CLOSURE = (
     'gateware/vendor/usb_host/src_v/usbh_crc16.v',
     'gateware/machines/mega138k_ae350/sd_cdc.py',
     'gateware/devices/audio/clock.py',
+    'gateware/devices/video/hdmi/audio.py',
     'gateware/devices/video/hdmi/phy.py',
     'gateware/devices/video/hdmi/tmds.py',
     'gateware/devices/microphone/__init__.py',

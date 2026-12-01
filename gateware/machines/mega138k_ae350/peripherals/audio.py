@@ -41,6 +41,26 @@ class AudioData(LiteXModule):
                 If(bus.trans[1], *capture).Else(NextState('IDLE')))
 
 
+class HDMIPlayback(LiteXModule):
+    """Independent PCM FIFO clocked from the same 48 kHz frame enable."""
+    def __init__(self, frame_strobe, depth):
+        from migen import ResetInserter
+        from migen.genlib.fifo import SyncFIFOBuffered
+
+        self.fifo = fifo = ResetInserter()(SyncFIFOBuffered(32, depth - 1))
+        self.control = Signal(2, reset=2)
+        self.frame_strobe = frame_strobe
+        self.frame_sample = Signal(32)
+        self.played, self.underruns = Signal(32), Signal(32)
+        self.comb += [
+            fifo.re.eq(frame_strobe & self.control[0] & fifo.readable & ~fifo.reset),
+            self.frame_sample.eq(Mux(fifo.re & ~self.control[1], fifo.dout, 0)),
+        ]
+        self.sync += If(fifo.reset, self.played.eq(0), self.underruns.eq(0)
+            ).Elif(fifo.re, self.played.eq(self.played + 1)
+            ).Elif(frame_strobe & self.control[0], self.underruns.eq(self.underruns + 1))
+
+
 class FabricAudio(LiteXModule):
     def __init__(self, clock_hz, fifo_depth=512, sample_rate=48000):
         self.tx_pads = Record([('bck', 1), ('ws', 1), ('din', 1), ('pa_en', 1)])
@@ -66,6 +86,7 @@ class FabricAudio(LiteXModule):
         self.clock = AudioDDS(clock_hz, sample_rate)
         self.tx = AudioCore(self.tx_pads, half_period=1, fifo_depth=fifo_depth,
                             clock_enable=self.clock.dac_tick)
+        self.hdmi = hdmi = HDMIPlayback(self.tx.frame_strobe, fifo_depth)
         self.rx = MicrophoneCore(self.rx_pads, half_period=1, snapshot_samples=fifo_depth,
                                  clock_enable=self.clock.mic_tick)
         self.tx_data = AudioData(self.tx_bus, amap.AUDIO_DATA, True)
@@ -113,7 +134,15 @@ class FabricAudio(LiteXModule):
             self.tx_irq.eq((tx_pending & tx_mask) != 0),
             self.rx_irq.eq((rx_pending & rx_mask) != 0),
         ]
+        hdmi_control_write = (self.off == 0x10c) & ((self.wdata & ~0xb) == 0)
+        hdmi_push = (self.off == 0x148) & hdmi.fifo.writable
+        self.sync += If(tx_go & hdmi_control_write, hdmi.control.eq(self.wdata[:2]))
+        self.comb += [hdmi.fifo.reset.eq(tx_go & hdmi_control_write & self.wdata[3]),
+                      hdmi.fifo.we.eq(tx_go & (self.off == 0x148)), hdmi.fifo.din.eq(self.wdata)]
         tx_read = {
+            0x100: 0x48444d49, 0x10c: hdmi.control,
+            0x110: hdmi.fifo.writable, 0x124: hdmi.fifo.level, 0x128: fifo_depth,
+            0x130: hdmi.played, 0x134: hdmi.underruns,
             0: amap.AUDIO_ID, 4: amap.ABI_VERSION, 8: amap.AUDIO_CAP,
             0x0c: tx_control, 0x10: Cat(self.tx.writable, self.tx.pa_en, self.tx_req, self.tx_ack, tx_hold),
             0x14: tx_pending, 0x18: tx_mask, 0x1c: tx_errors,
@@ -137,7 +166,7 @@ class FabricAudio(LiteXModule):
             Case(self.off, {**{k: self.rx_rdata.eq(v) for k, v in rx_read.items()},
                             'default': self.rx_rdata.eq(0)}),
             self.tx_ok.eq((~self.write & (Cat(*[self.off == k for k in tx_read]) != 0)) |
-                (self.write & (((self.off == 0x0c) & (self.wdata < 16)) |
+                (self.write & (hdmi_control_write | hdmi_push | ((self.off == 0x0c) & (self.wdata < 16)) |
                   (((self.off == 0x14) | (self.off == 0x18)) & (self.wdata < 4))))),
             self.rx_ok.eq((~self.write & (Cat(*[self.off == k for k in rx_read]) != 0)) |
                 (self.write & (((self.off == 0x0c) & (self.wdata < 64) &

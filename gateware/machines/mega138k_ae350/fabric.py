@@ -222,6 +222,7 @@ class AE350Fabric(LiteXModule):
         wait = Signal()
         phase = Signal()
         addr_q = Signal(32)
+        addr_q.attr.update({("syn_preserve", 1), ("syn_maxfan", 8)})
         wdata_q = Signal(32)
         write_q = Signal()
         strb_q = Signal(4)
@@ -229,6 +230,14 @@ class AE350Fabric(LiteXModule):
         error_reg = Signal()
         off = Signal(12)
         commit = Signal()
+        # Decode a local address copy at each APB endpoint.
+        device_offsets = {}
+        for device in ('audio', 'board', 'sense', 'flash', 'video', 'sd', 'usb'):
+            local = Signal(12, reset_less=True, name=device + '_local_apb_offset')
+            local.attr.update({('syn_preserve', 1), ('syn_maxfan', 8)})
+            self.sync += If(cpu.apb_select & ~cpu.apb_enable,
+                            local.eq(cpu.apb_addr[:12]))
+            device_offsets[device] = local
         self.comb += [
             cpu.apb_ready.eq(~wait),
             off.eq(addr_q[:12]),
@@ -246,12 +255,12 @@ class AE350Fabric(LiteXModule):
             cpu.interrupt.eq(Cat(self.irq_pending & self.irq_enable, Constant(0, 1),
                                  self.audio.tx_irq, self.audio.rx_irq, getattr(usb, 'irq', 0), Constant(0, 2),
                                  self.board.irq, video.irq if video is not None else 0, ethernet.irq if ethernet is not None else 0, gfx2d.irq if gfx2d is not None else 0, Constant(0, 5))),
-            self.audio.off.eq(off), self.audio.write.eq(write_q), self.audio.wdata.eq(wdata_q),
+            self.audio.off.eq(device_offsets['audio']), self.audio.write.eq(write_q), self.audio.wdata.eq(wdata_q),
             self.audio.commit.eq(commit),
-            self.board.off.eq(off),
+            self.board.off.eq(device_offsets['board']),
             self.board.write.eq(write_q),
             self.board.wdata.eq(wdata_q),
-            self.sense.off.eq(off),
+            self.sense.off.eq(device_offsets['sense']),
             self.sense.write.eq(write_q),
             self.sense.wdata.eq(wdata_q),
             level_tx.eq(catch_tx | cpu.dma_ack[0]),
@@ -297,7 +306,7 @@ class AE350Fabric(LiteXModule):
         usb_page = Signal()
         self.comb += usb_page.eq(addr_q[12:] == (amap.USB_BASE >> 12))
         if usb is not None:
-            self.comb += [usb.off.eq(off), usb.wdata.eq(wdata_q), usb.write.eq(write_q),
+            self.comb += [usb.off.eq(device_offsets['usb']), usb.wdata.eq(wdata_q), usb.write.eq(write_q),
                           usb.selected.eq(legal & usb_page), usb.commit.eq(commit)]
         usb_done = usb.complete if usb is not None else 1
         flash_page = Signal()
@@ -306,7 +315,7 @@ class AE350Fabric(LiteXModule):
         flash_data = self.flash.rdata if self.flash is not None else 0
         flash_error = self.flash.error if self.flash is not None else 1
         if self.flash is not None:
-            self.comb += [self.flash.off.eq(off),self.flash.wdata.eq(wdata_q),self.flash.write.eq(write_q),
+            self.comb += [self.flash.off.eq(device_offsets['flash']),self.flash.wdata.eq(wdata_q),self.flash.write.eq(write_q),
                           self.flash.selected.eq(legal & flash_page),self.flash.commit.eq(commit)]
         # Device entries are contiguous 32-byte records. Decode the record
         # index rather than OR-ing every individual address into error_q.
@@ -416,6 +425,12 @@ class AE350Fabric(LiteXModule):
             read_data_reg.eq(reduce(or_, read_regs)),
             error_reg.eq(~reduce(or_, valid_regs)),
         ]
+        # Address and write data are held throughout an APB access. Capture
+        # page results continuously so APB_PENABLE does not drive their CE pins.
+        self.sync += [
+            *[r.eq(Mux(v, val, 0)) for r, (v, val) in zip(read_regs, read_pages)],
+            *[r.eq(v) for r, (v, _) in zip(valid_regs, pages)],
+        ]
         control_q,sticky_q,w1c_q,irq_enable_q=(Signal() for _ in range(4))
         self.sync += [
             control_q.eq(legal & dma & (off==0x0c) & write_q & (wdata_q[2:]==0)),
@@ -443,10 +458,10 @@ class AE350Fabric(LiteXModule):
                       self.qspi.wdata.eq(wdata_q), self.qspi.commit.eq(commit),
                       self.qspi.selected.eq(legal & qspi_page)]
         if sd is not None:
-            self.comb += [sd.off.eq(off), sd.write.eq(write_q), sd.wdata.eq(wdata_q),
+            self.comb += [sd.off.eq(device_offsets['sd']), sd.write.eq(write_q), sd.wdata.eq(wdata_q),
                           sd.commit.eq(commit), sd.selected.eq(legal & sd_page)]
         if video is not None:
-            self.comb += [video.off.eq(off), video.write.eq(write_q), video.wdata.eq(wdata_q),
+            self.comb += [video.off.eq(device_offsets['video']), video.write.eq(write_q), video.wdata.eq(wdata_q),
                           video.commit.eq(commit), video.selected.eq(legal & video_page)]
         if gfx2d is not None:
             self.comb += [gfx2d.off.eq(gfx2d_off), gfx2d.write.eq(write_q), gfx2d.wdata.eq(wdata_q),
@@ -464,8 +479,6 @@ class AE350Fabric(LiteXModule):
                 phase.eq(0),
             ).Elif(wait & ~phase,
                 phase.eq(1),
-                *[r.eq(Mux(v, val, 0)) for r, (v, val) in zip(read_regs, read_pages)],
-                *[r.eq(v) for r, (v, _) in zip(valid_regs, pages)],
             ).Elif(wait & (~sd_page | ~legal |
                            (sd.complete if sd is not None else 1)) &
                     (~flash_page | ~legal | flash_done) &

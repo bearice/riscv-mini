@@ -557,7 +557,7 @@ class ShaderALU(LiteXModule):
         ]
 
         # Pipeline Sub-stage 3b (Register post-DSP / post-multiply intermediates)
-        p3b_prod_raw = [Signal(17, reset_less=True) for _ in range(4)]
+        p3b_unorm = [Signal(8, reset_less=True) for _ in range(4)]
         p3b_mul_scaled = [Signal(16, reset_less=True) for _ in range(4)]
         p3b_lerp_hi = [Signal((18, True), reset_less=True) for _ in range(4)]
         p3b_dot3_01 = Signal(17, reset_less=True)
@@ -603,8 +603,14 @@ class ShaderALU(LiteXModule):
             p3b_sat.eq(p3_sat),
         ]
         for c in range(4):
+            rounded_product = Signal(17)
+            rounding_low = Signal(10)
+            self.comb += [
+                rounded_product.eq(p3_prod16[c] + Constant(128, 17)),
+                rounding_low.eq(rounded_product[:8] + rounded_product[8:17]),
+            ]
             self.sync += [
-                p3b_prod_raw[c].eq(p3_prod16[c] + 128),
+                p3b_unorm[c].eq(rounded_product[8:17] + rounding_low[8:10]),
                 p3b_mul_scaled[c].eq(p3_prod16[c] >> p3_imm8[0:4]),
                 p3b_lerp_hi[c].eq(p3_lerp_prod[c][8:26] + p3_lerp_prod[c][7]),
                 p3b_arith[c].eq(p3_arith[c]),
@@ -650,7 +656,7 @@ class ShaderALU(LiteXModule):
             muladd_res = Signal((17, True))
             lerp_res = Signal((18, True))
             self.comb += [
-                prod_unorm.eq((p3b_prod_raw[c] + (p3b_prod_raw[c] >> 8)) >> 8),
+                prod_unorm.eq(p3b_unorm[c]),
                 muladd_res.eq(p3b_s2[c] + prod_unorm),
                 lerp_res.eq(p3b_lerp_hi[c] + p3b_s1[c]),
             ]
@@ -1041,11 +1047,15 @@ class Gfx2DEngine(LiteXModule):
         first_mask_reg = Signal(32, reset_less=True)
         last_mask_reg = Signal(32, reset_less=True)
         first_end = Signal(6)
-        self.comb += first_end.eq(Mux((rb_hi5 != 0) | (off5 + rb_lo5 >= 32), 32,
-                                     off5 + rb_lo5))
+        byte_end = Signal(6)
+        self.comb += byte_end.eq(off5 + rb_lo5)
+        self.comb += first_end.eq(Mux((rb_hi5 != 0) | byte_end[5],
+                                     Constant(32, 6), byte_end))
         first_bits = [(off5 <= i) & (i < first_end) for i in range(32)]
         last_count = Signal(6)
-        self.comb += last_count.eq((off5 + rb_lo5 - 1)[0:5] + 1)
+        last_offset = Signal(5)
+        self.comb += [last_offset.eq(byte_end - Constant(1, 6)),
+                      last_count.eq(Cat(last_offset, Constant(0, 1)) + Constant(1, 6))]
         last_bits = [i < last_count for i in range(32)]
         self.sync += [beats_w_reg.eq(beats_w),
                       first_mask_reg.eq(Cat(*first_bits)),
@@ -1976,7 +1986,8 @@ class Gfx2DEngine(LiteXModule):
         fsm.act('PREP',
                 self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
                 NextValue(req_blk, beat_byte[5:31]),
-                NextState('SEND'))
+                NextState('PREP_DATA'))
+        fsm.act('PREP_DATA', NextState('SEND'))
         fsm.act('SEND',
                 self.ui.cmd_en.eq(1), self.ui.wr_data_en.eq(1),
                 self.ui.wr_data_end.eq(1),
@@ -2010,7 +2021,8 @@ class Gfx2DEngine(LiteXModule):
         fsm.act('C_WPREP',
                 self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
                 NextValue(req_blk, beat_byte[5:31]),
-                NextState('C_WSEND'))
+                NextState('C_WPREP_DATA'))
+        fsm.act('C_WPREP_DATA', NextState('C_WSEND'))
         fsm.act('C_WSEND',
                 self.ui.cmd_en.eq(1), self.ui.wr_data_en.eq(1),
                 self.ui.wr_data_end.eq(1),
@@ -2076,7 +2088,8 @@ class Gfx2DEngine(LiteXModule):
         fsm.act('B_PREP',
                 self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
                 NextValue(req_blk, beat_byte[5:31]),
-                NextState('B_WSEND'))
+                NextState('B_PREP_DATA'))
+        fsm.act('B_PREP_DATA', NextState('B_WSEND'))
         fsm.act('B_WSEND',
                 self.ui.cmd_en.eq(1), self.ui.wr_data_en.eq(1),
                 self.ui.wr_data_end.eq(1),
@@ -2895,20 +2908,22 @@ class Gfx2DEngine(LiteXModule):
             else:
                 pack_hit = hit_lo16
                 pack_word = packed_pix[0:16]
+            write_word = Signal(16, reset_less=True)
+            write_enable = Signal()
             self.sync += [
+                write_enable.eq(ld_out_fill | ld_out_copy | ld_out_blit |
+                                (pack_out_en & pack_hit)),
+                write_word.eq(Mux(ld_out_fill, fill_pattern[hw_sl],
+                                  Mux(ld_out_copy, beat_buf[hw_sl],
+                                      Mux(ld_out_blit, blit_exp_reg[hw_sl], pack_word)))),
+                If(write_enable, out_data[hw_sl].eq(write_word)),
                 If(ld_out_fill,
-                    out_data[hw_sl].eq(fill_pattern[hw_sl]),
                     out_mask[mk_sl].eq(beat_mask[mk_sl]),
                 ).Elif(ld_out_copy,
-                    out_data[hw_sl].eq(beat_buf[hw_sl]),
                     out_mask[mk_sl].eq(beat_mask[mk_sl]),
                 ).Elif(ld_out_blit,
-                    out_data[hw_sl].eq(blit_exp_reg[hw_sl]),
                     out_mask[mk_sl].eq(beat_mask[mk_sl]),
                 ).Else(
-                    If(pack_out_en & pack_hit,
-                        out_data[hw_sl].eq(pack_word),
-                    ),
                     If(clr_out_mask,
                         out_mask[mk_sl].eq(0),
                     ).Elif(pack_out_en & pack_hit & ~out_disc_q,

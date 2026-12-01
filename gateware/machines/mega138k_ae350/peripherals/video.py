@@ -75,6 +75,8 @@ class VideoPixels(LiteXModule):
             hs_start, hs_end = width + h_front, width + h_front + h_sync
             vs_start, vs_end = height + v_front, height + v_front + v_sync
             h_total_m1, v_total_m1 = h_total - 1, v_total - 1
+        self.line_last = h_total_m1
+        self.frame_last = v_total_m1
         self.x = x = Signal(12) if runtime else Signal(max=h_total)
         self.y = y = Signal(12, reset=reset_height) if runtime else Signal(max=v_total, reset=height)
         match = Signal()

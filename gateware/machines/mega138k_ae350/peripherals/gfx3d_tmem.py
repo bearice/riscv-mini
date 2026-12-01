@@ -132,7 +132,7 @@ class TmemSampler(Module):
         - Register p00, p10, p01, p11, wu, wv, bounds_discard, valid_out
     """
 
-    LATENCY = 3
+    LATENCY = 4
 
     def __init__(self, tmem: Tmem4Bank):
         self.tmem = tmem
@@ -163,6 +163,13 @@ class TmemSampler(Module):
         self.wu = Signal(8)
         self.wv = Signal(8)
         self.bounds_discard = Signal()
+
+        # Hold the coordinate boundary independently of the wrap/clamp logic.
+        input_valid = Signal()
+        input_u, input_v = Signal((48, True)), Signal((48, True))
+        self.sync += If(~self.stall,
+            input_valid.eq(self.valid_in),
+            input_u.eq(self.u_q32_16), input_v.eq(self.v_q32_16))
 
         # --- Stage 0: Pre-registered power-of-2 bitmasks & Signed UV corner wrap ---
         u_raw0 = Signal((32, True))
@@ -203,9 +210,9 @@ class TmemSampler(Module):
         ]
 
         self.comb += [
-            u_raw0.eq(self.u_q32_16[16:48]),
+            u_raw0.eq(input_u[16:48]),
             u1_lo12.eq(u_raw0[0:12] + 1),
-            v_raw0.eq(self.v_q32_16[16:48]),
+            v_raw0.eq(input_v[16:48]),
             v1_lo12.eq(v_raw0[0:12] + 1),
         ]
 
@@ -264,13 +271,13 @@ class TmemSampler(Module):
         s0_wv = Signal(8, reset_less=True)
 
         self.sync += If(~self.stall,
-            s0_valid.eq(self.valid_in),
+            s0_valid.eq(input_valid),
             u0_r.eq(u0_w), u1_r.eq(u1_w),
             v0_r.eq(v0_w), v1_r.eq(v1_w),
             oob_u0_r.eq(oob_u0), oob_u1_r.eq(oob_u1),
             oob_v0_r.eq(oob_v0), oob_v1_r.eq(oob_v1),
-            s0_wu.eq(Mux(self.bilinear_en, self.u_q32_16[8:16], 0)),
-            s0_wv.eq(Mux(self.bilinear_en, self.v_q32_16[8:16], 0)),
+            s0_wu.eq(Mux(self.bilinear_en, input_u[8:16], 0)),
+            s0_wv.eq(Mux(self.bilinear_en, input_v[8:16], 0)),
         )
 
         # --- Stage 1: Bank address generation ---
@@ -364,7 +371,7 @@ class TmemSampler(Module):
         )
 
         self.busy = Signal()
-        self.comb += self.busy.eq(s0_valid | s1_valid | self.valid_out)
+        self.comb += self.busy.eq(input_valid | s0_valid | s1_valid | self.valid_out)
 
 
 class Mode7ScanlineStepper(Module):

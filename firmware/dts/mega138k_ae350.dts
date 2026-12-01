@@ -159,12 +159,9 @@
 		};
 
 		audio0: audio@f8010000 {
-			compatible = "riscv-mini,audio";
-			reg = <AE350_AUDIO_BASE AE350_CSR_PAGE_BYTES>;
-			interrupt-parent = <&plic0>;
-			interrupts = <PLIC_EXT(AE350_EXT_INT_AUDIO) IRQ_TYPE_EDGE_RISING>;
-			dma-coherent;
-			status = "disabled";
+			compatible = "riscv-mini,ae350-dual-playback";
+			reg = <AE350_AUDIO_BASE AE350_CSR_PAGE_BYTES>, <AE350_AUDIO_DATA 4>;
+			status = "okay";
 		};
 
 		board_io0: board_io@f8080000 {

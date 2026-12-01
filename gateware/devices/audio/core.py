@@ -49,6 +49,8 @@ class AudioCore(LiteXModule):
             take.eq(boundary & run & fifo.readable & ~clear), fifo.re.eq(take),
             incoming.eq(Mux(take & ~mute, fifo.dout, 0)),
         ]
+        self.frame_sample = incoming
+        self.frame_strobe = boundary
         # DIN/WS change only on falling BCK, with a full half-period of setup.
         # A 32-bit FIFO word transmits right MSB first, then left MSB first.
         serializer = If(count == half_period-1,

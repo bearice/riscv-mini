@@ -28,15 +28,22 @@ def inputs(machine):
             *vendor_install.patches(MACHINES[machine]['patches'])]
 
 
-def install(src, machine):
-    for directory, name, config, depends in drivers:
+ae350_audio_driver = ('../sound/drivers', 'riscv_mini_ae350_audio',
+                      'SND_AE350_PLAYBACK', 'SND && RISCV && OF')
+
+
+def install_drivers(src, selection):
+    for directory, name, config, depends in selection:
         folder = src / 'drivers' / directory
         source = port / (name + '.c')
         if not source.exists():
             continue
-        (folder / source.name).write_bytes(source.read_bytes().replace(b'\r\n', b'\n'))
+        destination = folder / source.name
+        contents = source.read_bytes().replace(b'\r\n', b'\n')
+        if not destination.exists() or destination.read_bytes() != contents:
+            destination.write_bytes(contents)
         kconfig = folder / 'Kconfig'
-        extra = {'SND_RISCV_MINI': '\tselect SND_PCM\n',
+        extra = {'SND_AE350_PLAYBACK': '\tselect SND_PCM\n', 'SND_RISCV_MINI': '\tselect SND_PCM\n',
                  'MINI_IRQ': '\tselect LITEX\n'}.get(config, '')
         config_text = kconfig.read_text()
         if f'config {config}\n' not in config_text:
@@ -49,6 +56,9 @@ def install(src, machine):
             if stanza + extra not in config_text:
                 kconfig.write_text(config_text.replace(stanza, stanza + extra))
 
+def install(src, machine):
+    selection = drivers + ([ae350_audio_driver] if machine == 'mega138k_ae350' else [])
+    install_drivers(src, selection)
     usb_make = src / 'drivers/usb/Makefile'
     (src / 'drivers/usb/host/riscv_mini_usb_port.h').write_bytes(
         (port / 'riscv_mini_usb_port.h').read_bytes().replace(b'\r\n', b'\n'))
