@@ -25,7 +25,7 @@
 	};
 
 	chosen {
-		bootargs = "earlycon console=ttyS0,115200 rdinit=/init consoleblank=0";
+		bootargs = "earlycon console=tty0 console=ttyS0,115200 rdinit=/init consoleblank=0";
 		stdout-path = "serial0:115200n8";
 	};
 
@@ -178,6 +178,7 @@
 			interrupt-parent = <&plic0>;
 			interrupts = <PLIC_EXT(4) IRQ_TYPE_LEVEL_HIGH>;
 			reg = <AE350_USB_BASE AE350_CSR_PAGE_BYTES>;
+			dma-noncoherent;
 			status = "okay";
 		};
 	};

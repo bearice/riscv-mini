@@ -19,6 +19,9 @@ channel of the hard ATCDMAC300, selected by the node's dmas property.'''
 AE350_ETH_HELP = '''\
 Descriptor-ring Ethernet MAC of the riscv-mini AE350 machine with a
 clause-22 MDIO port to the board RTL8211 PHY.'''
+AE350_VIDEO_HELP = '''\
+640x480 RGB565 HDMI scanout engine of the riscv-mini AE350 machine for
+U-Boot vidconsole output.'''
 
 MACHINES = {
     'mega138k_ae350': dict(
@@ -29,7 +32,9 @@ MACHINES = {
         drivers=[('mmc', 'ae350_sd', 'MMC_AE350_SD', 'riscv-mini AE350 SD card host',
                   'MMC && DM_MMC && BLK', AE350_SD_HELP),
                  ('net', 'ae350_eth', 'AE350_ETH', 'riscv-mini AE350 Ethernet',
-                  'NETDEVICES && DM_ETH', AE350_ETH_HELP)],
+                  'NETDEVICES && DM_ETH', AE350_ETH_HELP),
+                 ('video', 'ae350_video', 'VIDEO_AE350', 'riscv-mini AE350 HDMI video',
+                  'VIDEO', AE350_VIDEO_HELP)],
         patches=port/'ae350/patches'),
     'primer20k_vexriscv': dict(
         # All added files live under the U-Boot layout here; their upstream

@@ -27,6 +27,10 @@
 	bootph-all;
 };
 
+&video0 {
+	bootph-all;
+};
+
 &dmac0 {
 	status = "okay";
 };

@@ -69,7 +69,7 @@ def execute(store, run, args):
     if getattr(args, 'pnr_mode', 'auto') not in ('auto', 'full') and not args.synthesize:
         raise ValueError('--pnr-mode requires --synthesize')
     if not getattr(args, 'locked', None) and (args.target in ('system','cpu','soc-description','gateware','cpu-qualification') or
-            machine == machines.AE350 and args.target == 'bootloader'):
+            machine == machines.AE350 and args.target == 'bootloader' and args.hardware == 'current'):
         from scripts.modular.ip.manager import ensure
         snapshot = ensure(store, run, machine, plan=dry)
         if dry:

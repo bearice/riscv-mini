@@ -95,6 +95,7 @@ static unsigned load_capacity(uint32_t addr) {
 /* Memory owned by the BIOS is handed to the next stage: no device may keep
  * writing into it and no BIOS interrupt may fire. */
 static int handoff_prepare(void) {
+    bios_video_flush();
     __asm__ volatile("csrci mstatus, 8\n csrw mie, zero" ::: "memory");
     if (ae350_net_stop()) { bios_puts("ERR NET STOP\r\n"); return -1; }
     return 0;

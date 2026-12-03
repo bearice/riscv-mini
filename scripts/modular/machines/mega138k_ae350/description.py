@@ -98,7 +98,7 @@ def execute(store, run, args, dry):
         raise ValueError('AE350 ' + args.target + ' backend is pending P1; cannot use the 20K backend')
     if args.target == 'system' and not dry:
         raise ValueError('AE350 complete system backend is pending P1; build bootloader or gateware for host bring-up')
-    if args.hardware != 'current' and args.target in ('bios', 'payload'):
+    if args.hardware != 'current' and args.target in ('bios', 'payload', 'bootloader'):
         from scripts.mini_ops.mega138k_ae350.ae350 import candidate
         _, hardware_ref, _ = candidate(args.hardware)
         manifest = store.get(hardware_ref, recursive=True)

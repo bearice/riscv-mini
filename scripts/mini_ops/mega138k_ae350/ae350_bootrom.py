@@ -30,11 +30,19 @@ def boot_region(image_bytes, flash_bytes):
     return start, end - start
 
 
-def prepare(store, ref):
+def prepare(store, ref, boot_override=None):
     manifest = store.get(ref, recursive=True)
     if manifest['config'].get('instruction_memory') != 'SDK-Flash-U4+hard-ILM':
         raise ValueError('Select SDK Flash XIP gateware')
-    boot = manifest['dependencies']['bootloader']
+    if boot_override is not None:
+        from pathlib import Path
+        p = Path(boot_override)
+        result = read(p / 'result.json' if p.is_dir() else p)
+        boot = result.get('artifact')
+        if not boot or boot.get('component') != 'bootloader':
+            raise ValueError('Select an AE350 bootloader build result for --bootloader')
+    else:
+        boot = manifest['dependencies']['bootloader']
     layout = read(store.path(boot) / 'outputs/flash-layout.json')
     flash_bytes = layout['flash_bytes']
     # New artifacts export board geometry in both manifests. Historical
@@ -77,7 +85,8 @@ def perform(args):
         timing = read(root / 'timing.json')
         if timing['setup'] or timing['hold'] or timing['min_pulse_width_slack_ns'] < 0:
             raise ValueError('Boot ROM installation requires passing complete STA')
-        image, boot, flash_bytes = prepare(store, ref)
+        image, boot, flash_bytes = prepare(store, ref, getattr(args, 'bootloader', None))
+        build_id = store.get(boot)['config'].get('build_id', build_id)
         target = op.path / 'bootrom.bin'
         target.write_bytes(image)
         fs = root / 'gateware/impl/pnr/project.fs'

@@ -50,10 +50,19 @@ uint32_t bios_time_ms(void) {
 #define UART_THR (AE350_UART_BASE+0x20u)
 #define UART_LSR (AE350_UART_BASE+0x34u)
 int bios_getc(void) {return W(UART_LSR)&1u?(int)(W(UART_THR)&255u):-1;}
+void bios_video_flush(void) {
+    if(video_ready && !graphics) {
+        if(ae350_tty_flush(&tty))video_ready=0;
+        last_flush=bios_time_ms();
+    }
+}
 void bios_putc(char c) {
     while(!(W(UART_LSR)&0x20u)) {}
     W(UART_THR)=(uint8_t)c;
-    if(video_ready && !graphics)ae350_tty_putc(&tty,c);
+    if(video_ready && !graphics) {
+        ae350_tty_putc(&tty,c);
+        if(c=='\n')bios_video_flush();
+    }
 }
 void bios_puts(const char *s) {while(*s)bios_putc(*s++);}
 void bios_poll(void) {
@@ -175,6 +184,6 @@ void bios_runtime_init(void) {
     bios_flash_status=board_flash_init(&bios_flash);
     if(!bios_mount())ae350_bios_info.features|=1u;
     video_ready=!ae350_video_init((uint16_t *)AE350_BIOS_SCANOUT0,(uint16_t *)AE350_BIOS_SCANOUT1,1280);
-    if(video_ready) {ae350_bios_info.features|=2u|BIOS_FEATURE_VIDEO_SHADOW;ae350_tty_init(&tty);}
+    if(video_ready) {ae350_bios_info.features|=2u|BIOS_FEATURE_VIDEO_SHADOW;ae350_tty_init(&tty);bios_video_flush();}
     if(!audio_tx_init())ae350_bios_info.features|=1u<<4;
 }

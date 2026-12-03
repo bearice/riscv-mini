@@ -1,0 +1,411 @@
+Synchronize OHCI HCCA, ED, TD, and coherent URB buffer cache lines when the
+host controller is non-coherent on a CPU without uncached PTE attributes
+(Andes A25 SV32). Isolate hardware descriptor fields onto their own 32-byte
+cache line in struct ed and struct td so invalidating hardware-updated fields
+cannot discard dirty CPU software fields, and commit ed->hwTailP once per URB
+after all TDs are flushed so HC cannot race with hwHeadP.
+
+--- a/drivers/usb/host/ohci.h
++++ b/drivers/usb/host/ohci.h
+@@ -39,6 +39,7 @@
+ #define ED_C		(0x02)			/* toggle carry */
+ #define ED_H		(0x01)			/* halted */
+ 	__hc32			hwNextED;	/* next ED in list */
++	u32			__hw_pad[4];	/* isolate 32B hardware cache line */
+ 
+ 	/* rest are purely for the driver's use */
+ 	dma_addr_t		dma;		/* addr of ED */
+@@ -75,7 +76,7 @@
+ #define	OKAY_TO_TAKEBACK(ohci, ed)			\
+ 		((int) (ohci->wdh_cnt - ed->takeback_wdh_cnt) >= 0)
+ 
+-} __attribute__ ((aligned(16)));
++} __attribute__ ((aligned(32)));
+ 
+ #define ED_MASK	((u32)~0x0f)		/* strip hw status in low addr bits */
+ 
+@@ -125,6 +126,7 @@
+ 	 */
+ #define MAXPSW	2
+ 	__hc16		hwPSW [MAXPSW];
++	u32		__hw_pad[3];	/* isolate 32B hardware cache line */
+ 
+ 	/* rest are purely for the driver's use */
+ 	__u8		index;
+@@ -658,9 +660,54 @@
+  * reordered on BE.
+  */
+ 
++#include <linux/dma-map-ops.h>
++
++static inline void ohci_sync_for_device(const struct ohci_hcd *ohci,
++					dma_addr_t dma, size_t size)
++{
++#ifdef CONFIG_ARCH_HAS_SYNC_DMA_FOR_DEVICE
++	if (!dev_is_dma_coherent(ohci_to_hcd(ohci)->self.sysdev))
++		arch_sync_dma_for_device(dma, size, DMA_TO_DEVICE);
++#endif
++}
++
++static inline void ohci_sync_for_device_in(const struct ohci_hcd *ohci,
++					   dma_addr_t dma, size_t size)
++{
++#ifdef CONFIG_ARCH_HAS_SYNC_DMA_FOR_DEVICE
++	if (!dev_is_dma_coherent(ohci_to_hcd(ohci)->self.sysdev))
++		arch_sync_dma_for_device(dma, size, DMA_FROM_DEVICE);
++#endif
++}
++
++static inline void ohci_sync_for_cpu(const struct ohci_hcd *ohci,
++				     dma_addr_t dma, size_t size)
++{
++#ifdef CONFIG_ARCH_HAS_SYNC_DMA_FOR_CPU
++	if (!dev_is_dma_coherent(ohci_to_hcd(ohci)->self.sysdev))
++		arch_sync_dma_for_cpu(dma, size, DMA_FROM_DEVICE);
++#endif
++}
++
++#define ohci_sync_ed_to_dev(ohci, ed) \
++	ohci_sync_for_device((ohci), (ed)->dma, 32)
++#define ohci_sync_ed_to_cpu(ohci, ed) \
++	ohci_sync_for_cpu((ohci), (ed)->dma, 32)
++#define ohci_sync_td_to_dev(ohci, td) \
++	ohci_sync_for_device((ohci), (td)->td_dma, 32)
++#define ohci_sync_td_to_cpu(ohci, td) \
++	ohci_sync_for_cpu((ohci), (td)->td_dma, 32)
++#define ohci_sync_hcca_to_dev(ohci) \
++	ohci_sync_for_device((ohci), (ohci)->hcca_dma, sizeof(*(ohci)->hcca))
++#define ohci_sync_hcca_status_to_cpu(ohci) \
++	ohci_sync_for_cpu((ohci), (ohci)->hcca_dma + 128, 32)
++#define ohci_sync_hcca_status_to_dev(ohci) \
++	ohci_sync_for_device((ohci), (ohci)->hcca_dma + 128, 32)
++
+ static inline u16 ohci_frame_no(const struct ohci_hcd *ohci)
+ {
+ 	u32 tmp;
++	ohci_sync_hcca_status_to_cpu(ohci);
+ 	if (big_endian_desc(ohci)) {
+ 		tmp = be32_to_cpup((__force __be32 *)&ohci->hcca->frame_no);
+ 		if (!(ohci->flags & OHCI_QUIRK_FRAME_NO))
+--- a/drivers/usb/host/ohci-mem.c
++++ b/drivers/usb/host/ohci-mem.c
+@@ -53,7 +53,7 @@
+ 	ohci->ed_cache = dma_pool_create ("ohci_ed",
+ 		ohci_to_hcd(ohci)->self.controller,
+ 		sizeof (struct ed),
+-		16 /* byte alignment */,
++		32 /* byte alignment */,
+ 		0 /* no page-crossing issues */);
+ 	if (!ohci->ed_cache) {
+ 		dma_pool_destroy (ohci->td_cache);
+--- a/drivers/usb/host/ohci-hcd.c
++++ b/drivers/usb/host/ohci-hcd.c
+@@ -525,6 +525,7 @@
+ 	if (!ohci->hcca)
+ 		return -ENOMEM;
+ 
++	ohci_sync_hcca_to_dev(ohci);
+ 	if ((ret = ohci_mem_init (ohci)) < 0)
+ 		ohci_stop (hcd);
+ 	else {
+@@ -808,6 +809,7 @@
+ 		}
+ 
+ 		/* find the last TD processed by the controller. */
++		ohci_sync_ed_to_cpu(ohci, ed);
+ 		head = hc32_to_cpu(ohci, READ_ONCE(ed->hwHeadP)) & TD_MASK;
+ 		td_start = td;
+ 		td_next = list_prepare_entry(td, &ed->td_list, td_list);
+@@ -1081,6 +1083,7 @@
+ 	/* empty the interrupt branches */
+ 	for (i = 0; i < NUM_INTS; i++) ohci->load [i] = 0;
+ 	for (i = 0; i < NUM_INTS; i++) ohci->hcca->int_table [i] = 0;
++	ohci_sync_hcca_to_dev(ohci);
+ 
+ 	/* no EDs to remove */
+ 	ohci->ed_rm_list = NULL;
+--- a/drivers/usb/host/ohci-q.c
++++ b/drivers/usb/host/ohci-q.c
+@@ -70,6 +70,10 @@
+ 	}
+ 
+ 	/* urb->complete() can reenter this HCD */
++	if ((urb->transfer_flags & URB_NO_TRANSFER_DMA_MAP) &&
++	    usb_pipein(urb->pipe) && urb->transfer_buffer_length > 0)
++		ohci_sync_for_cpu(ohci, urb->transfer_dma,
++				  urb->transfer_buffer_length);
+ 	usb_hcd_unlink_urb_from_ep(ohci_to_hcd(ohci), urb);
+ 	spin_unlock (&ohci->lock);
+ 	usb_hcd_giveback_urb(ohci_to_hcd(ohci), urb, status);
+@@ -152,6 +156,7 @@
+ 		struct ed	**prev = &ohci->periodic [i];
+ 		__hc32		*prev_p = &ohci->hcca->int_table [i];
+ 		struct ed	*here = *prev;
++		struct ed	*prev_ed = NULL;
+ 
+ 		/* sorting each branch by period (slow before fast)
+ 		 * lets us share the faster parts of the tree.
+@@ -161,6 +166,7 @@
+ 			if (ed->interval > here->interval)
+ 				break;
+ 			prev = &here->ed_next;
++			prev_ed = here;
+ 			prev_p = &here->hwNextED;
+ 			here = *prev;
+ 		}
+@@ -170,8 +176,15 @@
+ 				ed->hwNextED = *prev_p;
+ 			wmb ();
+ 			*prev = ed;
++			ohci_sync_ed_to_dev(ohci, ed);
++			if (prev_ed)
++				ohci_sync_ed_to_cpu(ohci, prev_ed);
+ 			*prev_p = cpu_to_hc32(ohci, ed->dma);
+ 			wmb();
++			if (prev_ed)
++				ohci_sync_ed_to_dev(ohci, prev_ed);
++			else
++				ohci_sync_hcca_to_dev(ohci);
+ 		}
+ 		ohci->load [i] += ed->load;
+ 	}
+@@ -188,6 +201,7 @@
+ 	ed->ed_next = NULL;
+ 	ed->hwNextED = 0;
+ 	wmb ();
++	ohci_sync_ed_to_dev(ohci, ed);
+ 
+ 	/* we care about rm_list when setting CLE/BLE in case the HC was at
+ 	 * work on some TD when CLE/BLE was turned off, and isn't quiesced
+@@ -207,8 +221,10 @@
+ 					&ohci->regs->ed_controlhead);
+ 		} else {
+ 			ohci->ed_controltail->ed_next = ed;
++			ohci_sync_ed_to_cpu(ohci, ohci->ed_controltail);
+ 			ohci->ed_controltail->hwNextED = cpu_to_hc32 (ohci,
+ 								ed->dma);
++			ohci_sync_ed_to_dev(ohci, ohci->ed_controltail);
+ 		}
+ 		ed->ed_prev = ohci->ed_controltail;
+ 		if (!ohci->ed_controltail && !ohci->ed_rm_list) {
+@@ -227,8 +243,10 @@
+ 			ohci_writel (ohci, ed->dma, &ohci->regs->ed_bulkhead);
+ 		} else {
+ 			ohci->ed_bulktail->ed_next = ed;
++			ohci_sync_ed_to_cpu(ohci, ohci->ed_bulktail);
+ 			ohci->ed_bulktail->hwNextED = cpu_to_hc32 (ohci,
+ 								ed->dma);
++			ohci_sync_ed_to_dev(ohci, ohci->ed_bulktail);
+ 		}
+ 		ed->ed_prev = ohci->ed_bulktail;
+ 		if (!ohci->ed_bulktail && !ohci->ed_rm_list) {
+@@ -275,14 +293,22 @@
+ 		struct ed	*temp;
+ 		struct ed	**prev = &ohci->periodic [i];
+ 		__hc32		*prev_p = &ohci->hcca->int_table [i];
++		struct ed	*prev_ed = NULL;
+ 
+ 		while (*prev && (temp = *prev) != ed) {
++			prev_ed = temp;
+ 			prev_p = &temp->hwNextED;
+ 			prev = &temp->ed_next;
+ 		}
+ 		if (*prev) {
++			if (prev_ed)
++				ohci_sync_ed_to_cpu(ohci, prev_ed);
+ 			*prev_p = ed->hwNextED;
+ 			*prev = ed->ed_next;
++			if (prev_ed)
++				ohci_sync_ed_to_dev(ohci, prev_ed);
++			else
++				ohci_sync_hcca_to_dev(ohci);
+ 		}
+ 		ohci->load [i] -= ed->load;
+ 	}
+@@ -316,8 +342,10 @@
+  */
+ static void ed_deschedule (struct ohci_hcd *ohci, struct ed *ed)
+ {
++	ohci_sync_ed_to_cpu(ohci, ed);
+ 	ed->hwINFO |= cpu_to_hc32 (ohci, ED_SKIP);
+ 	wmb ();
++	ohci_sync_ed_to_dev(ohci, ed);
+ 	ed->state = ED_UNLINK;
+ 
+ 	/* To deschedule something from the control or bulk list, just
+@@ -345,7 +373,9 @@
+ 					&ohci->regs->ed_controlhead);
+ 		} else {
+ 			ed->ed_prev->ed_next = ed->ed_next;
++			ohci_sync_ed_to_cpu(ohci, ed->ed_prev);
+ 			ed->ed_prev->hwNextED = ed->hwNextED;
++			ohci_sync_ed_to_dev(ohci, ed->ed_prev);
+ 		}
+ 		/* remove ED from the HCD's list: */
+ 		if (ohci->ed_controltail == ed) {
+@@ -371,7 +401,9 @@
+ 					&ohci->regs->ed_bulkhead);
+ 		} else {
+ 			ed->ed_prev->ed_next = ed->ed_next;
++			ohci_sync_ed_to_cpu(ohci, ed->ed_prev);
+ 			ed->ed_prev->hwNextED = ed->hwNextED;
++			ohci_sync_ed_to_dev(ohci, ed->ed_prev);
+ 		}
+ 		/* remove ED from the HCD's list: */
+ 		if (ohci->ed_bulktail == ed) {
+@@ -464,6 +496,8 @@
+ 			}
+ 		}
+ 		ed->hwINFO = cpu_to_hc32(ohci, info);
++		ohci_sync_td_to_dev(ohci, td);
++		ohci_sync_ed_to_dev(ohci, ed);
+ 
+ 		ep->hcpriv = ed;
+ 	}
+@@ -578,7 +612,16 @@
+ 
+ 	/* HC might read the TD (or cachelines) right away ... */
+ 	wmb ();
+-	td->ed->hwTailP = td->hwNextTD;
++	ohci_sync_td_to_dev(ohci, td_pt);
++	ohci_sync_td_to_dev(ohci, td);
++}
++
++static void ed_commit_tail(struct ohci_hcd *ohci, struct ed *ed)
++{
++	ohci_sync_ed_to_cpu(ohci, ed);
++	ed->hwTailP = cpu_to_hc32(ohci, ed->dummy->td_dma);
++	wmb();
++	ohci_sync_ed_to_dev(ohci, ed);
+ }
+ 
+ /*-------------------------------------------------------------------------*/
+@@ -610,11 +653,20 @@
+ 	if (!usb_gettoggle (urb->dev, usb_pipeendpoint (urb->pipe), is_out)) {
+ 		usb_settoggle (urb->dev, usb_pipeendpoint (urb->pipe),
+ 			is_out, 1);
++		ohci_sync_ed_to_cpu(ohci, urb_priv->ed);
+ 		urb_priv->ed->hwHeadP &= ~cpu_to_hc32 (ohci, ED_C);
++		ohci_sync_ed_to_dev(ohci, urb_priv->ed);
+ 	}
+ 
+ 	list_add (&urb_priv->pending, &ohci->pending);
+ 
++	if ((urb->transfer_flags & URB_NO_TRANSFER_DMA_MAP) && data_len > 0) {
++		if (is_out)
++			ohci_sync_for_device(ohci, urb->transfer_dma, data_len);
++		else
++			ohci_sync_for_device_in(ohci, urb->transfer_dma, data_len);
++	}
++
+ 	i = urb->num_mapped_sgs;
+ 	if (data_len > 0 && i > 0) {
+ 		sg = urb->sg;
+@@ -681,6 +733,7 @@
+ 			td_fill (ohci, info, 0, 0, urb, cnt);
+ 			cnt++;
+ 		}
++		ed_commit_tail(ohci, urb_priv->ed);
+ 		/* maybe kickstart bulk list */
+ 		if (urb_priv->ed->type == PIPE_BULK) {
+ 			wmb ();
+@@ -704,6 +757,7 @@
+ 			? TD_CC | TD_DP_IN | TD_T_DATA1
+ 			: TD_CC | TD_DP_OUT | TD_T_DATA1;
+ 		td_fill (ohci, info, data, 0, urb, cnt++);
++		ed_commit_tail(ohci, urb_priv->ed);
+ 		/* maybe kickstart control list */
+ 		wmb ();
+ 		ohci_writel (ohci, OHCI_CLF, &ohci->regs->cmdstatus);
+@@ -727,6 +781,7 @@
+ 				data + urb->iso_frame_desc [cnt].offset,
+ 				urb->iso_frame_desc [cnt].length, urb, cnt);
+ 		}
++		ed_commit_tail(ohci, urb_priv->ed);
+ 		if (ohci_to_hcd(ohci)->self.bandwidth_isoc_reqs == 0) {
+ 			if (quirk_amdiso(ohci))
+ 				usb_amd_quirk_pll_disable();
+@@ -870,6 +925,7 @@
+ 		urb_priv->td_cnt++;
+ 		ed->hwHeadP = next->hwNextTD | toggle;
+ 	}
++	ohci_sync_ed_to_dev(ohci, ed);
+ 
+ 	/* help for troubleshooting:  report anything that
+ 	 * looks odd ... that doesn't include protocol stalls
+@@ -937,9 +993,11 @@
+ 	u32		td_dma;
+ 	struct td	*td = NULL;
+ 
++	ohci_sync_hcca_status_to_cpu(ohci);
+ 	td_dma = hc32_to_cpup (ohci, &ohci->hcca->done_head);
+ 	ohci->hcca->done_head = 0;
+ 	wmb();
++	ohci_sync_hcca_status_to_dev(ohci);
+ 
+ 	/* get TD from hc's singly linked list, and
+ 	 * add to ours.  ed->td_list changes later.
+@@ -953,6 +1011,7 @@
+ 			break;
+ 		}
+ 
++		ohci_sync_td_to_cpu(ohci, td);
+ 		td->hwINFO |= cpu_to_hc32 (ohci, TD_DONE);
+ 		cc = TD_CC_GET (hc32_to_cpup (ohci, &td->hwINFO));
+ 
+@@ -960,6 +1019,8 @@
+ 		 * and dequeue any other TDs from this urb.
+ 		 * No other TD could have caused the halt.
+ 		 */
++		if (cc != TD_CC_NOERROR)
++			ohci_sync_ed_to_cpu(ohci, td->ed);
+ 		if (cc != TD_CC_NOERROR
+ 				&& (td->ed->hwHeadP & cpu_to_hc32 (ohci, ED_H)))
+ 			ed_halted(ohci, td, cc);
+@@ -999,6 +1060,7 @@
+ 			td = list_first_entry(&ed->td_list, struct td, td_list);
+ 
+ 			/* INTR_WDH may need to clean up first */
++			ohci_sync_ed_to_cpu(ohci, ed);
+ 			head = hc32_to_cpu(ohci, ed->hwHeadP) & TD_MASK;
+ 			if (td->td_dma != head &&
+ 					ohci->rh_state == OHCI_RH_RUNNING)
+@@ -1010,10 +1072,12 @@
+ 		}
+ 
+ 		/* ED's now officially unlinked, hc doesn't see */
++		ohci_sync_ed_to_cpu(ohci, ed);
+ 		ed->hwHeadP &= ~cpu_to_hc32(ohci, ED_H);
+ 		ed->hwNextED = 0;
+ 		wmb();
+ 		ed->hwINFO &= ~cpu_to_hc32(ohci, ED_SKIP | ED_DEQUEUE);
++		ohci_sync_ed_to_dev(ohci, ed);
+ 
+ 		/* reentrancy:  if we drop the schedule lock, someone might
+ 		 * have modified this list.  normally it's just prepending
+@@ -1045,6 +1109,7 @@
+ 			urb = td->urb;
+ 			urb_priv = td->urb->hcpriv;
+ 
++			ohci_sync_td_to_cpu(ohci, td);
+ 			if (!urb->unlinked) {
+ 				prev = &td->hwNextTD;
+ 				continue;
+@@ -1064,6 +1129,7 @@
+ 				ed->hwHeadP &= ~cpu_to_hc32(ohci, ED_C);
+ 			else if ((tdINFO & TD_T) == TD_T_DATA1)
+ 				ed->hwHeadP |= cpu_to_hc32(ohci, ED_C);
++			ohci_sync_ed_to_dev(ohci, ed);
+ 
+ 			/* HC may have partly processed this TD */
+ 			td_done (ohci, urb, td);
+@@ -1172,7 +1238,9 @@
+ 			== cpu_to_hc32(ohci, ED_SKIP)) {
+ 		td = list_entry(ed->td_list.next, struct td, td_list);
+ 		if (!(td->hwINFO & cpu_to_hc32(ohci, TD_DONE))) {
++			ohci_sync_ed_to_cpu(ohci, ed);
+ 			ed->hwINFO &= ~cpu_to_hc32(ohci, ED_SKIP);
++			ohci_sync_ed_to_dev(ohci, ed);
+ 			/* ... hc may need waking-up */
+ 			switch (ed->type) {
+ 			case PIPE_CONTROL:

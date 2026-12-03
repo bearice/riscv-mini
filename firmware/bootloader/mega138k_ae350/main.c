@@ -118,16 +118,35 @@ static uint32_t crc32_step(uint32_t crc, uint32_t byte) {
     for (int i = 0; i < 8; i++) crc = (crc >> 1) ^ (0xedb88320u & (~(crc & 1u) + 1u));
     return crc;
 }
-/* UART status polls per second at the configured core clock (measured). */
-#define SPINS_PER_SECOND 4000000u
-#define POLL_SLICE       5000u
+/* AE350 hard-core PLMT mtime runs at 80 MHz independent of XIP/cache speed. */
+#define PLMT_MTIME_LO    (*(volatile uint32_t *)0xe6000000u)
+#define PLMT_MTIME_HI    (*(volatile uint32_t *)0xe6000004u)
+#define PLMT_HZ          80000000ull
 #define AUTOBOOT_SECONDS 3u
 static int input_seen;
-static int getc_timeout(uint32_t *out, uint32_t spins) {
-    while (spins--) if (UART_REG(UART_LSR) & 1u) {
-        *out = UART_REG(UART_DATA) & 0xffu; input_seen = 1; return 1;
+
+__attribute__((section(".ilm.text")))
+static uint64_t now_ticks(void) {
+    uint32_t hi, lo, hi2;
+    do {
+        hi = PLMT_MTIME_HI;
+        lo = PLMT_MTIME_LO;
+        hi2 = PLMT_MTIME_HI;
+    } while (hi != hi2);
+    return ((uint64_t)hi << 32) | lo;
+}
+
+__attribute__((section(".ilm.text")))
+static int getc_timeout(uint32_t *out, uint64_t ticks) {
+    uint64_t start = now_ticks();
+    for (;;) {
+        if (UART_REG(UART_LSR) & 1u) {
+            *out = UART_REG(UART_DATA) & 0xffu;
+            input_seen = 1;
+            return 1;
+        }
+        if (now_ticks() - start >= ticks) return 0;
     }
-    return 0;
 }
 static void send_ack(uint32_t seq) {
     putc('K');
@@ -135,7 +154,7 @@ static void send_ack(uint32_t seq) {
 }
 /* ~10 s: long enough for a 128-byte packet at 115200 (11 ms), short enough
  * that an aborted upload recovers quickly. */
-static int recv_byte(uint32_t *b) { return getc_timeout(b, 10u * SPINS_PER_SECOND); }
+static int recv_byte(uint32_t *b) { return getc_timeout(b, 10ull * PLMT_HZ); }
 static int recv_word(uint32_t *w) {
     uint32_t b;
     *w = 0;
@@ -193,15 +212,19 @@ static uint32_t user_flash_base(void) {
     }
     return 0;
 }
+__attribute__((section(".ilm.text")))
 static int qspi_transfer(uint32_t base, uint32_t data, uint32_t bytes, uint32_t receive, uint32_t *value) {
-    for (uint32_t spins = SPINS_PER_SECOND; REG(base + QSPI_STATUS) & 1u; ) if (!--spins) return 0;
+    uint64_t start = now_ticks();
+    while (REG(base + QSPI_STATUS) & 1u) if (now_ticks() - start >= PLMT_HZ) return 0;
     REG(base + QSPI_CONTROL) = 1u | (receive ? 4u : 0u) | ((bytes - 1u) << 8);
     REG(base + QSPI_TX) = data;
-    for (uint32_t spins = SPINS_PER_SECOND; REG(base + QSPI_STATUS) & 1u; ) if (!--spins) return 0;
+    start = now_ticks();
+    while (REG(base + QSPI_STATUS) & 1u) if (now_ticks() - start >= PLMT_HZ) return 0;
     if (value) *value = REG(base + QSPI_RX);
     return 1;
 }
 /* Single-line 03h read; leaves CS released and the device in its reset mode. */
+__attribute__((section(".ilm.text")))
 static int user_flash_read(uint32_t base, uint32_t offset, uint8_t *out, uint32_t bytes, uint32_t *crc) {
     int ok = qspi_transfer(base, (0x03u << 24) | offset, 4u, 0u, 0);
     while (ok && bytes) {
@@ -232,11 +255,11 @@ static void boot_user_flash(uint32_t base) {
     enter(AE350_BOOT_SOURCE_USER_FLASH);
 }
 
-static void loader(void) {
+static void loader(uint64_t wait_ticks) {
     /* A started upload runs to completion before accepting another command. */
     for (;;) {
         uint32_t c = 0;
-        if (!getc_timeout(&c, POLL_SLICE)) return;
+        if (!getc_timeout(&c, wait_ticks)) return;
         if (c != 'u') continue;
         if (!ddr_usable) { puts("ERR DDR INIT\r\n"); goto retry; }
         puts("READY HEADER\r\n");
@@ -337,8 +360,12 @@ void main(void) {
 
     /* Any received byte, including the host's 'u', cancels the user-flash boot. */
     uint32_t flash = ddr_usable ? user_flash_base() : 0u;
-    for (uint32_t slice = 0; flash && !input_seen && slice < AUTOBOOT_SECONDS * (SPINS_PER_SECOND / POLL_SLICE); slice++)
-        loader();
+    uint64_t deadline = now_ticks() + (uint64_t)AUTOBOOT_SECONDS * PLMT_HZ;
+    while (flash && !input_seen) {
+        uint64_t now = now_ticks();
+        if (now >= deadline) break;
+        loader(deadline - now);
+    }
     if (flash && !input_seen) boot_user_flash(flash);
-    for (;;) loader();
+    for (;;) loader(PLMT_HZ);
 }

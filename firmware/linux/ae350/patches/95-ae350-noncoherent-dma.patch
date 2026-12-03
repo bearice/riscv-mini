@@ -1,0 +1,110 @@
+Enable non-coherent DMA cache maintenance on Andes AE350 (A25, 32-byte L1D
+lines) using S-mode ucctlbeginaddr/ucctlcommand (CSR 0x80b/0x80c), which
+OpenSBI unlocks via mcache_ctl.CCTL_SUEN.
+
+diff --git a/arch/riscv/Kconfig b/arch/riscv/Kconfig
+--- a/arch/riscv/Kconfig
++++ b/arch/riscv/Kconfig
+@@ -380,6 +380,16 @@ config RISCV_NONSTANDARD_CACHE_OPS
+ 	help
+ 	  This enables function pointer support for non-standard noncoherent
+ 	  systems to handle cache management.
++
++config AE350_NONCOHERENT_DMA
++	bool "Andes AE350 S-mode ucctl non-coherent DMA support"
++	depends on RISCV && !64BIT
++	select RISCV_DMA_NONCOHERENT
++	select RISCV_NONSTANDARD_CACHE_OPS
++	select ARCH_HAS_DMA_SET_UNCACHED
++	help
++	  Enable non-coherent DMA cache maintenance using Andes S/U-mode
++	  ucctlbeginaddr/ucctlcommand (CSR 0x80b/0x80c) on 32-byte L1D lines.
+ 
+ config AS_HAS_INSN
+ 	def_bool $(as-instr,.insn 0x100000f)
+diff --git a/arch/riscv/mm/cache-ops.c b/arch/riscv/mm/cache-ops.c
+--- a/arch/riscv/mm/cache-ops.c
++++ b/arch/riscv/mm/cache-ops.c
+@@ -4,6 +4,9 @@
+  */
+ 
+ #include <asm/dma-noncoherent.h>
++#include <asm/cacheflush.h>
++#include <linux/init.h>
++#include <linux/irqflags.h>
+ 
+ struct riscv_nonstd_cache_ops noncoherent_cache_ops __ro_after_init;
+ 
+@@ -15,3 +18,73 @@ riscv_noncoherent_register_cache_ops(const struct riscv_nonstd_cache_ops *ops)
+ 	noncoherent_cache_ops = *ops;
+ }
+ EXPORT_SYMBOL_GPL(riscv_noncoherent_register_cache_ops);
++
++#ifdef CONFIG_AE350_NONCOHERENT_DMA
++void *arch_dma_set_uncached(void *addr, size_t size)
++{
++	return addr;
++}
++
++void arch_dma_clear_uncached(void *addr, size_t size)
++{
++}
++
++static void ae350_cctl_range(phys_addr_t paddr, size_t size, u32 cmd)
++{
++	unsigned long addr, end;
++
++	if (!size)
++		return;
++	addr = (unsigned long)phys_to_virt(paddr);
++	end = addr + size;
++	addr &= ~31ul;
++	mb();
++	while (addr < end) {
++		unsigned long flags;
++		u32 batch = 64u;
++
++		raw_local_irq_save(flags);
++		while (addr < end && batch--) {
++			asm volatile(
++				"csrw 0x80b, %0\n\t"
++				"csrw 0x80c, %1"
++				:: "r"(addr), "r"(cmd) : "memory");
++			addr += 32ul;
++		}
++		raw_local_irq_restore(flags);
++	}
++	mb();
++}
++
++static void ae350_cctl_wback(phys_addr_t paddr, size_t size)
++{
++	ae350_cctl_range(paddr, size, 1u);
++}
++
++static void ae350_cctl_inv(phys_addr_t paddr, size_t size)
++{
++	ae350_cctl_range(paddr, size, 0u);
++}
++
++static void ae350_cctl_wback_inv(phys_addr_t paddr, size_t size)
++{
++	ae350_cctl_range(paddr, size, 2u);
++}
++
++static const struct riscv_nonstd_cache_ops ae350_cmo_ops __initconst = {
++	.wback = ae350_cctl_wback,
++	.inv = ae350_cctl_inv,
++	.wback_inv = ae350_cctl_wback_inv,
++};
++
++static int __init ae350_noncoherent_dma_init(void)
++{
++	if (!riscv_cbom_block_size)
++		riscv_cbom_block_size = 32;
++	riscv_noncoherent_register_cache_ops(&ae350_cmo_ops);
++	riscv_noncoherent_supported();
++	return 0;
++}
++early_initcall(ae350_noncoherent_dma_init);
++#endif

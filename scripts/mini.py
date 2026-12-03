@@ -141,6 +141,7 @@ def parser():
         if name == 'bootrom':
             op.add_argument('--install', action='store_true', help='explicitly write only U4 boot slot at 0x600000, then verify and SRAM boot')
             op.add_argument('--cable-serial', help='FPGA FT2232 serial; required for installation')
+            op.add_argument('--bootloader', help='Optional standalone AE350 bootloader build result to install with the selected gateware')
         if name == 'bios-install':
             op.add_argument('--payload', required=True, help='AE350 BIOS payload build result')
             op.add_argument('--host-ip', default='169.254.25.153')
