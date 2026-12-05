@@ -30,6 +30,10 @@ def inputs(machine):
 
 ae350_audio_driver = ('../sound/drivers', 'riscv_mini_ae350_audio',
                       'SND_AE350_PLAYBACK', 'SND && RISCV && OF')
+ae350_sd_driver = ('mmc/host', 'riscv_mini_ae350_sd',
+                   'MMC_AE350_SD', 'MMC && RISCV && OF')
+ae350_eth_driver = ('net/ethernet', 'riscv_mini_ae350_eth',
+                    'NET_AE350_ETH', 'NETDEVICES && ETHERNET && RISCV && OF')
 
 
 def install_drivers(src, selection):
@@ -57,7 +61,8 @@ def install_drivers(src, selection):
                 kconfig.write_text(config_text.replace(stanza, stanza + extra))
 
 def install(src, machine):
-    selection = drivers + ([ae350_audio_driver] if machine == 'mega138k_ae350' else [])
+    selection = drivers + ([ae350_audio_driver, ae350_sd_driver, ae350_eth_driver]
+                           if machine == 'mega138k_ae350' else [])
     install_drivers(src, selection)
     usb_make = src / 'drivers/usb/Makefile'
     (src / 'drivers/usb/host/riscv_mini_usb_port.h').write_bytes(

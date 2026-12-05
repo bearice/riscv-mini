@@ -30,7 +30,11 @@ def build(store, run, args, dry):
     output = work/'obj'
     port = store.root/'firmware/linux'
     initramfs = getattr(args, 'initramfs', None)
-    if initramfs is not None:
+    no_initramfs = initramfs is not None and str(initramfs) == 'none'
+    if no_initramfs:
+        initramfs = None
+        initramfs_src = ''
+    elif initramfs is not None:
         initramfs = initramfs.resolve()
         if not initramfs.is_file():
             raise FileNotFoundError(f'Missing --initramfs archive: {initramfs}')
@@ -42,13 +46,19 @@ def build(store, run, args, dry):
     config = (port/'ae350/linux.config').read_text().replace('@INITRAMFS_LIST@', initramfs_src)
     check_config(config)
     recipe = {str(p.relative_to(store.root)):file_hash(p) for p in
-              [port/'init.c', port/'riscv_mini_ae350_audio.c', port/'riscv_mini_ae350_fb.c', port/'riscv_mini_ae350_regs.h',
-               port/'ae350_gfx3d_uapi.h', port/'ae350/linux.config', port/'ae350/source.json',
+              [port/'init.c', port/'riscv_mini_ae350_audio.c', port/'riscv_mini_ae350_sd.c',
+               port/'riscv_mini_ae350_eth.c', port/'riscv_mini_ae350_fb.c',
+               port/'riscv_mini_ae350_regs.h', port/'ae350_gfx3d_uapi.h',
+               port/'ae350/linux.config', port/'ae350/source.json',
                port/'install.py', *sorted((port/'ae350/patches').glob('*.patch'))]}
-    if initramfs is not None:
+    if no_initramfs:
+        recipe['initramfs'] = 'none'
+    elif initramfs is not None:
         recipe['initramfs'] = file_hash(initramfs)
     run.result.update(source=str(source), output_dir=str(output), recipe_sha256=recipe)
-    if initramfs is not None:
+    if no_initramfs:
+        run.result['initramfs'] = 'none'
+    elif initramfs is not None:
         run.result['initramfs'] = str(initramfs)
     if dry:
         prepare(store, run, 'linux', source, dry=True)
@@ -57,14 +67,16 @@ def build(store, run, args, dry):
     with working(store, run, 'mega138k_ae350', 'linux', digest(recipe)) as workspace:
         # The managed vendor tree may have been prepared by an older build.
         if args.source is None and source.exists():
-            from firmware.linux.install import ae350_audio_driver, install_drivers
-            install_drivers(source, [ae350_audio_driver])
+            from firmware.linux.install import (
+                ae350_audio_driver, ae350_eth_driver, ae350_sd_driver, install_drivers,
+            )
+            install_drivers(source, [ae350_audio_driver, ae350_sd_driver, ae350_eth_driver])
         prepare(store, run, 'linux', source)
         output.mkdir(parents=True, exist_ok=True)
         config_path = output/'.config'
         if not config_path.exists() or config_path.read_text() != config:
             config_path.write_text(config)
-        if initramfs is None:
+        if initramfs is None and not no_initramfs:
             listing = ('dir /dev 755 0 0\nnod /dev/console 600 0 0 c 5 1\n'
                        'nod /dev/fb0 600 0 0 c 29 0\ndir /proc 755 0 0\ndir /sys 755 0 0\n'
                        'dir /mnt 755 0 0\nfile /init '+str(output/'mini-init')+' 755 0 0\n')
@@ -75,7 +87,7 @@ def build(store, run, args, dry):
                 subprocess.run(['make','-C',str(source),'ARCH=riscv','O='+str(output),'headers'],
                                check=True,stdout=log,stderr=log)
                 shutil.copytree(output/'usr/include',output/'uapi/include',dirs_exist_ok=True)
-            if initramfs is None:
+            if initramfs is None and not no_initramfs:
                 subprocess.run(['clang', '--target=riscv32-unknown-linux-gnu',
                                 '-march=rv32im_zicsr_zifencei', '-mabi=ilp32', '-Os',
                                 '-Wall', '-Wextra', '-Werror', '-fno-builtin', '-fno-stack-protector',
@@ -103,7 +115,7 @@ def build(store, run, args, dry):
             )
         run.result.update(image_bytes=len(img_bytes), image_footprint_bytes=footprint)
         outputs = {'Image': image, 'config': output/'.config'}
-        if initramfs is None:
+        if initramfs is None and not no_initramfs:
             outputs['init'] = output/'mini-init'
         artifact, delivery = archive(store, run, args, workspace, outputs)
         run.finish(artifact=artifact, binary=str(delivery/'Image'), sha256=file_hash(image),

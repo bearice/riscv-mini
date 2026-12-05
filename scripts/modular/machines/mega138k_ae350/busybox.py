@@ -376,6 +376,8 @@ if [ ! -f "$STAMPS/xserver.done" ]; then
     unpack xorg-server-1.19.7.tar.bz2 xorg-server-1.19.7
     pushd "$SRC/xorg-server-1.19.7" >/dev/null
     sed -i 's/__uid_t/uid_t/g; s/__gid_t/gid_t/g' hw/kdrive/linux/linux.c
+    # kdrive 1.19.7 uses epoll InputThread and has no SIGIO handler; setting FASYNC kills Xfbdev with SIGIO (29).
+    sed -i 's/FASYNC | NOBLOCK/NOBLOCK/g' hw/kdrive/src/kinput.c
     CC="$CROSS_CC" AR="$BIN/riscv32-unknown-linux-gnu-ar" RANLIB="$BIN/riscv32-unknown-linux-gnu-ranlib" \
         LD="$BIN/riscv32-unknown-linux-gnu-ld" STRIP="$BIN/riscv32-unknown-linux-gnu-strip" \
         CFLAGS="$CROSS_FLAGS -fcommon -Wno-error=array-bounds -I$SYSROOT/include" \
@@ -444,6 +446,9 @@ if [ {int(desktop)} = 1 ]; then
     unpack st-0.2.1.tar.gz st-0.2.1
     pushd "$SRC/st-0.2.1" >/dev/null
     sed -E 's/^#define (BOLDFONT|FONT) .*/#define \\1 "fixed"/' config.def.h > config.h
+    # Guard XCreateIC when XOpenIM fails and fall back to XLookupString in kpress() so st never segfaults on keypress.
+    sed -i 's/xw\.xic = XCreateIC(xw\.xim,/xw.xic = xw.xim ? XCreateIC(xw.xim,/; s/XNFocusWindow, xw\.win, NULL);/XNFocusWindow, xw.win, NULL) : NULL;/' st.c
+    sed -i 's/len = XmbLookupString(xw\.xic, e, buf, sizeof(buf), &ksym, &status);/len = xw.xic ? XmbLookupString(xw.xic, e, buf, sizeof(buf), \&ksym, \&status) : XLookupString(e, buf, sizeof(buf), \&ksym, NULL);/' st.c
     "$CROSS_CC" -D__linux -D_GNU_SOURCE -DVERSION='"0.2.1"' -Os -static st.c -o "$ROOTFS/usr/bin/st" -lX11 -lxcb -lXau -lXdmcp
     popd >/dev/null
 fi

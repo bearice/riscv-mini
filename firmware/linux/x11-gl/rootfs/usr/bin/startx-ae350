@@ -5,7 +5,40 @@ chmod 1777 /tmp/.X11-unix
 
 if ! pgrep -x Xfbdev >/dev/null 2>&1; then
     rm -f /tmp/.X0-lock /tmp/.X11-unix/X0
-    Xfbdev :0 -fb /dev/fb0 -noreset -nolisten tcp -ac -br -s 0 >/tmp/xfbdev.log 2>&1 &
+    KBD_OPT="-keybd keyboard"
+    KBD_DEV=$(awk '
+        /^$/ {
+            if (ev != "" && h ~ /kbd/ && h ~ /event[0-9]+/) {
+                match(h, /event[0-9]+/)
+                dev = "/dev/input/" substr(h, RSTART, RLENGTH)
+                if (best == "" || ev ~ /^1200/) best = dev
+            }
+            h = ""; ev = ""
+        }
+        /^H: Handlers=/ { h = $0 }
+        /^B: EV=/ { sub(/^B: EV=/, ""); ev = $0 }
+        END {
+            if (ev != "" && h ~ /kbd/ && h ~ /event[0-9]+/) {
+                match(h, /event[0-9]+/)
+                dev = "/dev/input/" substr(h, RSTART, RLENGTH)
+                if (best == "" || ev ~ /^1200/) best = dev
+            }
+            print best
+        }
+    ' /proc/bus/input/devices 2>/dev/null || true)
+    if [ -n "$KBD_DEV" ] && [ -c "$KBD_DEV" ]; then
+        KBD_OPT="-keybd evdev,,device=$KBD_DEV"
+    fi
+
+    # kdrive 1.19.7 sets FASYNC on input fds without installing a SIGIO handler.
+    # Ignore SIGIO (29) across exec so mouse/kbd FASYNC never terminates Xfbdev.
+    (
+        trap '' 29
+        exec Xfbdev :0 -fb /dev/fb0 \
+            -mouse ps2,5,device=/dev/input/mice \
+            $KBD_OPT \
+            -noreset -nolisten tcp -ac -br -s 0
+    ) >/tmp/xfbdev.log 2>&1 &
     i=0
     while [ ! -S /tmp/.X11-unix/X0 ] && [ "$i" -lt 100 ]; do
         usleep 100000 2>/dev/null || sleep 1
@@ -20,7 +53,7 @@ fi
 
 if [ -x /usr/bin/jwm ]; then
     if ! pgrep -x jwm >/dev/null; then
-        su tc -c 'cd /home/tc && DISPLAY=:0 exec jwm -f /etc/jwmrc' >/tmp/wm.log 2>&1 &
+        su tc -c 'cd /home/tc && DISPLAY=:0 XLOCALEDIR=/usr/share/X11/locale LANG=C exec jwm -f /etc/jwmrc' >/tmp/wm.log 2>&1 &
     fi
     i=0
     while ! pgrep -x st >/dev/null && [ "$i" -lt 50 ]; do

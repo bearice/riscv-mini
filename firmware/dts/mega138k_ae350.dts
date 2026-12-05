@@ -25,7 +25,7 @@
 	};
 
 	chosen {
-		bootargs = "earlycon console=tty0 console=ttyS0,115200 rdinit=/init consoleblank=0";
+		bootargs = "earlycon console=tty0 console=ttyS0,115200 root=/dev/mmcblk0p2 rootwait rw init=/init consoleblank=0";
 		stdout-path = "serial0:115200n8";
 	};
 
@@ -120,13 +120,13 @@
 			status = "disabled";
 		};
 
-		/* Linux has no driver for the AE350 SD and Ethernet blocks; U-Boot enables them. */
 		ethernet0: ethernet@f80a0000 {
 			compatible = "riscv-mini,ae350-eth";
 			reg = <AE350_ETH_BASE AE350_CSR_PAGE_BYTES>;
 			interrupt-parent = <&plic0>;
-			interrupts = <PLIC_EXT(AE350_EXT_INT_ETHERNET) IRQ_TYPE_EDGE_RISING>;
-			status = "disabled";
+			interrupts = <PLIC_EXT(AE350_EXT_INT_ETHERNET) IRQ_TYPE_LEVEL_HIGH>;
+			dma-noncoherent;
+			status = "okay";
 			local-mac-address = [20 12 03 14 05 06];
 		};
 
@@ -138,7 +138,8 @@
 			dmas = <&dmac0 AE350_SD_DMA_CHANNEL AE350_SD_TX_DMA_SEL>,
 			       <&dmac0 AE350_SD_DMA_CHANNEL AE350_SD_RX_DMA_SEL>;
 			dma-names = "tx", "rx";
-			status = "disabled";
+			dma-noncoherent;
+			status = "okay";
 		};
 
 		video0: lcd@f8030000 {
