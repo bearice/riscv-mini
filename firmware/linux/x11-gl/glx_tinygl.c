@@ -62,6 +62,8 @@ struct __GLXcontextRec {
 	unsigned long last_pixels_out;
 	unsigned long last_hw_cycles;
 	int submit_err_logged;
+	int async_ok;		/* kernel accepts AE350_GFX3D_SUBMIT_ASYNC */
+	int job_pending;	/* an async job of ours may still be running */
 	Display *mon_dpy;
 	Window mon_drawable;
 	Window mon_top;
@@ -90,6 +92,8 @@ static inline uint64_t prof_now_us(void)
 }
 
 static GLXContext g_cur_ctx = NULL;
+extern void (*tgl_finish_hook)(void);
+static void hw_finish_hook(void);
 static volatile int g_xerr_seen = 0;
 
 static int shm_err_handler(Display *dpy, XErrorEvent *ev)
@@ -134,10 +138,34 @@ static uint32_t rgb565_to_xrgb8888(uint16_t p)
 	return 0xFF000000u | (r8 << 16) | (g8 << 8) | b8;
 }
 
-static int hw_submit_cmdlist(GLXContext ctx, int present_direct, int dst_x, int dst_y)
+/*
+ * Completes our in-flight async job (if any). Must precede any CPU readback of
+ * the color mmap and any X request that reads pixels a direct present wrote.
+ */
+static void hw_wait(GLXContext ctx)
+{
+	struct ae350_gfx3d_wait w;
+
+	if (!ctx || !ctx->hw_mode || ctx->gfx_fd < 0 || !ctx->job_pending)
+		return;
+	memset(&w, 0, sizeof(w));
+	if (ioctl(ctx->gfx_fd, AE350_GFX3D_IOC_WAIT, &w) == 0) {
+		ctx->last_pixels_out += w.pixels_out;
+		ctx->last_hw_cycles += w.hw_cycles;
+	} else if (ctx->submit_err_logged < 3) {
+		fprintf(stderr, "ae350_glx: GFX3D async job failed errno=%d\n", errno);
+		ctx->submit_err_logged++;
+	}
+	ctx->job_pending = 0;
+}
+
+/* sync: return only after the job completed (the caller reads its output). */
+static int hw_submit_cmdlist(GLXContext ctx, int present_direct, int dst_x, int dst_y,
+			     int sync)
 {
 	struct ae350_gfx3d_submit_cmdlist sub;
 	uint32_t bytes;
+	int async;
 
 	if (!ctx || !ctx->hw_mode || ctx->gfx_fd < 0 || !ctx->cmd_staging)
 		return 0;
@@ -164,9 +192,19 @@ static int hw_submit_cmdlist(GLXContext ctx, int present_direct, int dst_x, int 
 		sub.present_w = (uint32_t)ctx->width;
 		sub.present_h = (uint32_t)ctx->height;
 	}
+	async = ctx->async_ok && !sync;
+	if (async)
+		sub.flags |= AE350_GFX3D_SUBMIT_ASYNC;
 	{
 		uint64_t t0 = ctx->profile_en ? prof_now_us() : 0;
 		int rc = ioctl(ctx->gfx_fd, AE350_GFX3D_IOC_SUBMIT_CMDLIST, &sub);
+		if (rc != 0 && async && errno == EINVAL) {
+			/* Kernel without async submit: stay synchronous. */
+			ctx->async_ok = 0;
+			async = 0;
+			sub.flags &= ~AE350_GFX3D_SUBMIT_ASYNC;
+			rc = ioctl(ctx->gfx_fd, AE350_GFX3D_IOC_SUBMIT_CMDLIST, &sub);
+		}
 		if (ctx->profile_en) {
 			ctx->prof_ioctl_us += prof_now_us() - t0;
 			ctx->prof_cmd_bytes += bytes;
@@ -175,10 +213,12 @@ static int hw_submit_cmdlist(GLXContext ctx, int present_direct, int dst_x, int 
 		if (rc == 0) {
 			ctx->last_pixels_out += sub.pixels_out;
 			ctx->last_hw_cycles += sub.hw_cycles;
+			ctx->job_pending = async;
 			ctx->cb.used_words = 0u;
 			return 0;
 		}
 	}
+	ctx->job_pending = 0;
 	{
 		int err = errno;
 		if (ctx->submit_err_logged < 3) {
@@ -196,7 +236,7 @@ static void hw_ensure_space(GLXContext ctx, uint32_t min_words)
 	if (!ctx || !ctx->cmd_staging)
 		return;
 	if (ctx->cb.cap_words - ctx->cb.used_words < min_words)
-		hw_submit_cmdlist(ctx, 0, 0, 0);
+		hw_submit_cmdlist(ctx, 0, 0, 0, 0);
 }
 
 static void hw_clear_hook(void *user, uint16_t color, int w, int h,
@@ -221,7 +261,7 @@ static void hw_set_tex(ZBuffer *zb, const uint16_t *tex, int w, int h)
 	if (!ctx || !ctx->hw_mode || ctx->gfx_fd < 0)
 		return;
 	if (ctx->cb.used_words > 0u)
-		hw_submit_cmdlist(ctx, 0, 0, 0);
+		hw_submit_cmdlist(ctx, 0, 0, 0, 0);
 	memset(&req, 0, sizeof(req));
 	if (!tex || w <= 0 || h <= 0) {
 		ctx->tex_cfg_cached = 0u;
@@ -320,7 +360,8 @@ static void release_surface(GLXContext ctx)
 	if (!ctx)
 		return;
 	if (ctx->cb.used_words > 0u)
-		hw_submit_cmdlist(ctx, 0, 0, 0);
+		hw_submit_cmdlist(ctx, 0, 0, 0, 0);
+	hw_wait(ctx);
 	if (ctx->zb) {
 		ZB_close(ctx->zb);
 		ctx->zb = NULL;
@@ -522,6 +563,11 @@ GLXContext glXCreateContext(Display *dpy, XVisualInfo *vis,
 					ctx->fb_height = info.fb_height;
 					ctx->fb_format = info.fb_format;
 					ctx->hw_mode = 1;
+					{
+						const char *as = getenv("AE350_GL_ASYNC");
+						ctx->async_ok = !(as && strcmp(as, "0") == 0);
+					}
+					tgl_finish_hook = hw_finish_hook;
 				} else {
 					if (cm != MAP_FAILED)
 						munmap(cm, info.color_mmap_bytes);
@@ -583,6 +629,11 @@ Bool glXMakeCurrent(Display *dpy, GLXDrawable drawable, GLXContext ctx)
 	int x, y;
 	unsigned int w = 0, h = 0, border = 0, depth = 0;
 
+	if (g_cur_ctx && g_cur_ctx != ctx) {
+		if (g_cur_ctx->cb.used_words > 0u)
+			hw_submit_cmdlist(g_cur_ctx, 0, 0, 0, 0);
+		hw_wait(g_cur_ctx);
+	}
 	if (!ctx || !dpy || !drawable) {
 		g_cur_ctx = NULL;
 		return True;
@@ -837,13 +888,15 @@ void glXSwapBuffers(Display *dpy, GLXDrawable drawable)
 			if (ctx->profile_en)
 				ctx->prof_xcheck_us += prof_now_us() - tx0;
 			if (ctx->cached_coords_ok && ctx->cached_unobstructed &&
-			    hw_submit_cmdlist(ctx, 1, ctx->cached_rx, ctx->cached_ry) == 0) {
+			    hw_submit_cmdlist(ctx, 1, ctx->cached_rx, ctx->cached_ry, 0) == 0) {
 				if (ctx->profile_en)
 					ctx->prof_direct_hits++;
 				return;
 			}
 		}
-		hw_submit_cmdlist(ctx, 0, 0, 0);
+		/* The CPU copies the color buffer next: completes synchronously. */
+		hw_submit_cmdlist(ctx, 0, 0, 0, 1);
+		hw_wait(ctx);
 		{
 			uint64_t tc0 = ctx->profile_en ? prof_now_us() : 0;
 			copy_hw_color_to_surface(ctx);
@@ -875,7 +928,16 @@ void glXSwapBuffers(Display *dpy, GLXDrawable drawable)
 	XSync(dpy, False);
 }
 
-void glXWaitGL(void) { hw_submit_cmdlist(g_cur_ctx, 0, 0, 0); }
+void glXWaitGL(void)
+{
+	hw_submit_cmdlist(g_cur_ctx, 0, 0, 0, 0);
+	hw_wait(g_cur_ctx);
+}
+
+static void hw_finish_hook(void)
+{
+	glXWaitGL();
+}
 void glXWaitX(void) {}
 GLXContext glXGetCurrentContext(void) { return g_cur_ctx; }
 GLXDrawable glXGetCurrentDrawable(void) { return g_cur_ctx ? g_cur_ctx->drawable : 0; }

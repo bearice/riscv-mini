@@ -58,13 +58,19 @@ class VideoPLL(LiteXModule):
                 # Stable names let STA exempt only the asynchronous PRESET
                 # inputs while checking the synchronizer's D path normally.
                 reset_meta = Signal()
+                # Kept net: STA exempts the asynchronous assertion through it,
+                # which also covers any PnR replica of the sync flop.
+                preset = Signal(name='hdmi_pixel_reset_async')
+                preset.attr.add(('syn_keep', 1))
+                self.comb += preset.eq(~self.locked | self.reset)
+                self.async_reset_nets = [preset]
                 for name, data, target in (
                     ('hdmi_pixel_reset_meta', 0, reset_meta),
                     ('hdmi_pixel_reset_sync', reset_meta, cd.rst),
                 ):
                     self.specials += Instance('DFFP', name=name,
                         attr={'syn_keep', 'syn_preserve'},
-                        i_CLK=cd.clk, i_D=data, i_PRESET=~self.locked | self.reset,
+                        i_CLK=cd.clk, i_D=data, i_PRESET=preset,
                         o_Q=target)
         # A quarter-VCO offset balances lane-local reset propagation against
         # both adjacent FCLK edges. Serializer recovery/removal remains timed.

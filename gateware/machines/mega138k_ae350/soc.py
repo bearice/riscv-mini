@@ -203,7 +203,13 @@ class DDRSoC(LiteXModule):
         self.cd_ddr = ClockDomain('ddr')
         self.cd_ddr.rst.attr.add(('syn_maxfan', 64))
         self.comb += self.cd_ddr.clk.eq(self.ddr.clk_out)
-        self.specials += AsyncResetSynchronizer(self.cd_ddr, ~self.ddr.pll_lock | ResetSignal('sys'))
+        # Kept asynchronous-assert net: STA exempts it by net so PnR replicas
+        # of the synchronizer's output flop do not need per-instance names.
+        ddr_reset_async = Signal(name='ddr_reset_async')
+        ddr_reset_async.attr.add(('syn_keep', 1))
+        self.comb += ddr_reset_async.eq(~self.ddr.pll_lock | ResetSignal('sys'))
+        self.specials += AsyncResetSynchronizer(self.cd_ddr, ddr_reset_async)
+        self.async_reset_nets = [ddr_reset_async, *self.crg.hdmi_pll.async_reset_nets]
         # The CPU data port, its interconnect and SD share the UI clock.
         if ae350_map.DATA_HZ * 4 != self.ddr_ck_hz:
             raise ValueError('clocks.data_memory_bus must equal the DDR UI clock (CK/4)')
@@ -317,6 +323,7 @@ class DDRSoC(LiteXModule):
         # Not self.platform: that attribute is the Gowin board platform.
         video = FabricVideo(runtime=True, hpd_supported=True,
                             hpd_debounce_cycles=ae350_map.FABRIC_HZ//500)
+        self.async_reset_nets.append(video.pipeline_reset)
         self.comb += video.hpd_input.eq(platform.request('hdmi_hpd'))
         self.sd_native = ClockDomainsRenamer('mem')(FabricSD(platform.request('sdcard'),platform.device,ae350_map.DATA_HZ,ae350_map.DDR_SIZE))
         self.sd = SDClockCrossing(self.sd_native)
@@ -368,7 +375,8 @@ class DDRSoC(LiteXModule):
                       self.crg.video_clock_reset.eq(video.clock_reset),
                       video.clock_locked.eq(self.crg.hdmi_pll.locked),
                       arbiter.cpu_pending.eq(self.ddr_port.ui_pending_ddr),
-                      arbiter.video_pending.eq(video.reader.pending | video.reader.reserve_next),
+                      arbiter.video_pending.eq(video.reader.pending | video.reader.reserve_next |
+                                               video.reader.wants_next),
                       video.cpu_commands.eq(arbiter.cpu_commands),
                       video.video_commands.eq(arbiter.video_commands),
                       video.max_wait.eq(arbiter.max_video_wait),
@@ -576,6 +584,10 @@ class DDRSoC(LiteXModule):
                 # uses clk50. Only the metastability catcher is exempt; the
                 # second stage and every status consumer remain timed.
                 'set_false_path -to [get_pins {%s}]' % self.lock_status.first_stage_pin,
+                # Asynchronous reset assertion into 2-FF synchronizers; their
+                # synchronous release (D chain) remains timed.
+                'set_false_path -through [get_nets {%s}]' % ' '.join(
+                    vns.get_name(s) for s in self.async_reset_nets),
                 *self.crg.pll.extra_constraints,
                 *self.crg.hdmi_clock_constraints,
                 *self.ethernet_phy.constraints,

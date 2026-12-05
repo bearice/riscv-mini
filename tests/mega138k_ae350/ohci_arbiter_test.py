@@ -253,6 +253,84 @@ def _run_gowin_backpressure_case(mode, cycles=6000):
         assert stats[key] == 0, (mode, key, stats)
 
 
+def _run_video_priority_case(latency=20, cycles=6000):
+    """Priority scanout must not alternate one-for-one with a saturating reader.
+
+    The video model mirrors VideoFrameReader: SEND raises pending with cmd_en,
+    READ announces the next block (wants_next) a few cycles after its previous
+    block left the sink, and one PUSH cycle keeps reserve_next. A FIFO-full
+    phase drops every request so the other reader must still progress.
+    """
+    dut = Module()
+    mem = DDR3UI()
+    cpu, vid, eth, usb, gfx = [DDR3UI() for _ in range(5)]
+    dut.submodules.arb = arb = DDRMemoryArbiter(mem, cpu, vid, eth, usb=usb, gfx2d=gfx,
+                                                video_priority=True)
+    stats = {'video': 0, 'gfx': 0, 'periods': []}
+
+    def bench():
+        yield mem.cmd_ready.eq(1); yield mem.wr_data_rdy.eq(1)
+        yield gfx.cmd.eq(1); yield gfx.cmd_en.eq(1); yield gfx.addr.eq(0x400)
+        yield vid.cmd.eq(1); yield vid.addr.eq(0x200)
+        state = 'SEND'; hold = 0; last_fire = None; outstanding = None
+        pipe = []; delivered = None; blocks = 0; idle = 0
+        for cyc in range(cycles):
+            seen = []
+            for n, p in (('video', vid), ('gfx', gfx), ('cpu', cpu), ('eth', eth), ('usb', usb)):
+                if (yield p.rd_data_valid):
+                    seen.append(n)
+            assert seen == ([] if delivered is None else [delivered]), (cyc, seen, delivered)
+            if seen:
+                expect = 0x5000 if delivered == 'video' else 0x6000
+                got = yield (vid.rd_data if delivered == 'video' else gfx.rd_data)
+                assert got == expect, (cyc, delivered, hex(got))
+            delivered = None
+            if (yield mem.rd_data_valid):
+                delivered = outstanding; outstanding = None
+            if (yield mem.cmd_en):
+                assert outstanding is None, (cyc, 'overlapping untagged reads')
+                outstanding = 'video' if (yield mem.addr) == 0x200 else 'gfx'
+                stats[outstanding] += 1
+                pipe.append((cyc + latency, outstanding))
+            vfire = (yield vid.cmd_ready) and (yield vid.cmd_en)
+            nxt = 0; data = 0
+            if pipe and pipe[0][0] <= cyc + 1:
+                _, who = pipe.pop(0); nxt = 1; data = 0x5000 if who == 'video' else 0x6000
+            yield mem.rd_data_valid.eq(nxt); yield mem.rd_data.eq(data)
+            vrd = yield vid.rd_data_valid
+            # Video reader model.
+            if state == 'IDLE':
+                idle -= 1
+                pend = 0
+                if idle == 0:
+                    state = 'SEND'
+            elif state == 'SEND':
+                pend = 1
+                if vfire:
+                    if last_fire is not None and blocks % 40:
+                        stats['periods'].append(cyc - last_fire)
+                    last_fire = cyc; blocks += 1; state = 'READ'; hold = 5
+            elif state == 'READ':
+                hold = max(0, hold - 1)
+                pend = 1 if hold == 0 else 0
+                if vrd:
+                    state = 'PUSH'
+            else:  # PUSH
+                pend = 1
+                state = 'SEND'
+                if blocks % 40 == 0:
+                    state = 'IDLE'; idle = 600; pend = 0
+            yield vid.cmd_en.eq(1 if state == 'SEND' else 0)
+            yield arb.video_pending.eq(pend)
+            yield
+    run_simulation(dut, bench())
+    worst = max(stats['periods'])
+    assert worst <= latency + 10, ('scanout interleaved with other reads', worst, latency)
+    assert stats['gfx'] > 50 and stats['video'] > 100, stats
+    return worst
+
+
+_run_video_priority_case()
 _run_gowin_backpressure_case('case1_rd_wr')
 _run_gowin_backpressure_case('case5_wr_wr')
 print('PASS four-way DDR arbitration: fairness and response ownership',counts)

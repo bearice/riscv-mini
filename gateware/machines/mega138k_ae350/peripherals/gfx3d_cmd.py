@@ -576,13 +576,16 @@ class Gfx3DEngine(Module):
         self.comb += pipe.zbuf.ext_wr_dat32.eq(tx_buf[0:32])
 
         ld_beat1_sh32_h = [Signal(name=f"g3d_ld_b1_h{k}") for k in range(8)]
-        sh_b1_16_h = [Signal(name=f"g3d_sh_b1_h{k}") for k in range(8)]
-        for _s in (*ld_beat1_sh32_h, *sh_b1_16_h):
+        for _s in ld_beat1_sh32_h:
             _s.attr.add(("syn_keep", 1))
-        self.comb += [
-            *[s.eq(ld_beat1_sh32) for s in ld_beat1_sh32_h],
-            *[s.eq(sh_b1_16) for s in sh_b1_16_h],
-        ]
+        # sh_b1_16 is a pure function of the FSM state (BLIT_STEP/BLIT_ALIGN/
+        # TMEM_UNPACK/TMEM_SKIP16).  Register per-slice replicas from the
+        # next-state bits so each 32-bit beat1 slice gets its own CE FF instead
+        # of one merged high-fanout LUT net.
+        sh_b1_16_h = [Signal(reset=0, reset_less=True, name=f"g3d_sh_b1_q{k}") for k in range(8)]
+        for _s in sh_b1_16_h:
+            _s.attr.add(("syn_preserve", 1))
+        self.comb += [s.eq(ld_beat1_sh32) for s in ld_beat1_sh32_h]
         self.sync += [
             If(ld_beat0_sh32,
                 beat0.eq(Cat(beat0[32:256], tx_buf[0:32])),
@@ -722,6 +725,9 @@ class Gfx3DEngine(Module):
 
         fsm = ExplicitOneHotFSM(reset_state="IDLE")
         self.submodules += fsm
+        _sh_b1_next = (fsm.next_ongoing("BLIT_STEP") | fsm.next_ongoing("BLIT_ALIGN")
+                       | fsm.next_ongoing("TMEM_UNPACK") | fsm.next_ongoing("TMEM_SKIP16"))
+        self.sync += [s.eq(_sh_b1_next) for s in sh_b1_16_h]
         busy_r = Signal(reset=0, name="g3d_busy_r")
         active_r = Signal(reset=0, name="g3d_active_r")
         busy_r.attr.add(("syn_maxfan", 16))

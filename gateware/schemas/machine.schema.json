@@ -1391,6 +1391,9 @@
     "rtl_hard": {
       "type": "object",
       "properties": {
+        "replicate_resources": {
+          "type": "boolean"
+        },
         "timing_probe": {
           "type": "boolean"
         },

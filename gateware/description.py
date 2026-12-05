@@ -303,9 +303,13 @@ class RTLDescription:
     audio_clock: Optional[str] = None
     l2_size_bytes: Optional[int] = None
     rtl_hierarchy: Optional[str] = None
+    replicate_resources: bool = False
 
     def implementation_options(self):
-        return dict(place_option=self.place_option, route_option=self.route_option)
+        options = dict(place_option=self.place_option, route_option=self.route_option)
+        if self.replicate_resources:
+            options['replicate_resources'] = 1
+        return options
 
 
 @dataclass(frozen=True)

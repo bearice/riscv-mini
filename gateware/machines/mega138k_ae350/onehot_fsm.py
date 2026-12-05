@@ -101,6 +101,15 @@ class ExplicitOneHotFSM(FSM):
     def __init__(self, reset_state=None):
         super().__init__(reset_state=reset_state)
         self._ongoing_signals = []
+        self._next_ongoing_signals = []
+
+    def next_ongoing(self, state):
+        """Combinational: FSM will be in ``state`` on the next cycle."""
+        if state not in self.actions:
+            self.actions[state] = []
+        sig = Signal()
+        self._next_ongoing_signals.append((state, sig))
+        return sig
 
     def ongoing(self, state):
         if state not in self.actions:
@@ -128,6 +137,8 @@ class ExplicitOneHotFSM(FSM):
 
         for state, sig in self._ongoing_signals:
             self.comb += sig.eq(self.state_bits[self.encoding[state]])
+        for state, sig in self._next_ongoing_signals:
+            self.comb += sig.eq(self.next_state_bits[self.encoding[state]])
 
         incoming = [[] for _ in range(nstates)]
         all_nv = []    # [(target, [(state_idx, ce, val), ...]), ...]

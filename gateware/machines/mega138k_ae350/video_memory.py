@@ -98,6 +98,8 @@ class DDRMemoryArbiter(LiteXModule):
         # Next state assuming no command this cycle. An accepted command
         # clears valid_next, so it only needs to gate readiness at the end.
         valid_idle=Signal();busy_idle=Signal()
+        video_preempt=Signal()
+        self.comb += video_preempt.eq(video_prio_q & busy_idle & (grant != 1))
         rr_oh = [Signal() for _ in ports]
         self.comb += [
             *[
@@ -125,6 +127,11 @@ class DDRMemoryArbiter(LiteXModule):
             valid_idle.eq(valid),grant_next.eq(grant),
             If(~valid & any_pending,valid_idle.eq(1),grant_next.eq(chosen)),
             If(valid & ~selected_pending,valid_idle.eq(0)),
+            # Priority video may withdraw another client's reservation while
+            # an earlier read is still outstanding. Such a reservation cannot
+            # have been offered yet (readiness requires ~busy_idle), so no
+            # client can observe the withdrawal.
+            If(valid & video_preempt,valid_idle.eq(0)),
             *[grant_next_oh[i].eq(Mux(~valid & any_pending, chosen_oh[i], grant == i)) for i in range(len(ports))],
             valid_next.eq(valid_idle & ~command),
             busy_idle.eq(busy & ~memory.rd_data_valid),
@@ -336,6 +343,7 @@ class VideoFrameReader(LiteXModule):
         # Registered source.block == 0, valid whenever source.valid is.
         self.first_block = Signal()
         self.reserve_next = Signal()
+        self.wants_next = Signal()
         self.address_error = Signal()
         self.timeout_error = Signal()
         self.frames = Signal(32)
@@ -483,6 +491,13 @@ class VideoFrameReader(LiteXModule):
         ]
         self.comb += self.reserve_next.eq(fsm.ongoing('PUSH') & source.ready &
                                          ~request.valid & ~last_block)
+        # While this block's read is in flight, the previous block has already
+        # left the sink (source.ready = consumer idle) and another block is
+        # due. Announcing it now lets the arbiter withdraw a reservation made
+        # for another client during the read, so scanout reads are not
+        # interleaved one-for-one with other clients' reads. A full FIFO keeps
+        # source.ready low, so a well-fed scanout never claims the grant.
+        self.comb += self.wants_next.eq(fsm.ongoing('READ') & source.ready & ~last_block)
         fsm.act('PUSH',
             request.ready.eq(1),
             If(request.valid,

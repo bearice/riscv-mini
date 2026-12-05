@@ -539,6 +539,8 @@ static int run_glxgears(int argc, char **argv)
 		glXSwapBuffers(dpy, win);
 	}
 
+	/* Async GFX3D: the timed frames include the last one's completion. */
+	glFinish();
 	uint64_t dt = now_ms() - t0;
 	if (dt == 0) dt = 1;
 	double fps = (double)f * 1000.0 / (double)dt;
@@ -546,6 +548,7 @@ static int run_glxgears(int argc, char **argv)
 	int colors = verify_window_pixels(dpy, win, w, h, &crc);
 	const char *backend = ae350_glx_backend_name();
 	unsigned long hw_px = ae350_glx_last_pixels_out();
+	unsigned long hw_cyc = ae350_glx_last_hw_cycles();
 
 	glXMakeCurrent(dpy, 0, NULL);
 	glXDestroyContext(dpy, ctx);
@@ -558,8 +561,7 @@ static int run_glxgears(int argc, char **argv)
 		return 1;
 	}
 	printf("GLXGEARS PASS backend=%s frames=%d elapsed_ms=%llu fps=%.2f crc=%08x colors=%d hw_pixels=%lu hw_cycles=%lu\n",
-	       backend, f, (unsigned long long)dt, fps, crc, colors, hw_px,
-	       ae350_glx_last_hw_cycles());
+	       backend, f, (unsigned long long)dt, fps, crc, colors, hw_px, hw_cyc);
 	return 0;
 }
 
@@ -715,6 +717,8 @@ static int run_glxmesh(int argc, char **argv)
 		glXSwapBuffers(dpy, win);
 	}
 
+	/* Async GFX3D: the timed frames include the last one's completion. */
+	glFinish();
 	uint64_t dt = now_ms() - t0;
 	if (dt == 0) dt = 1;
 	double fps = (double)f * 1000.0 / (double)dt;
@@ -722,6 +726,7 @@ static int run_glxmesh(int argc, char **argv)
 	int colors = verify_window_pixels(dpy, win, w, h, &crc);
 	const char *backend = ae350_glx_backend_name();
 	unsigned long hw_px = ae350_glx_last_pixels_out();
+	unsigned long hw_cyc = ae350_glx_last_hw_cycles();
 
 	glXMakeCurrent(dpy, 0, NULL);
 	glXDestroyContext(dpy, ctx);
@@ -734,8 +739,7 @@ static int run_glxmesh(int argc, char **argv)
 		return 1;
 	}
 	printf("GLXMESH PASS backend=%s tris=1000 frames=%d elapsed_ms=%llu fps=%.2f crc=%08x colors=%d hw_pixels=%lu hw_cycles=%lu\n",
-	       backend, f, (unsigned long long)dt, fps, crc, colors, hw_px,
-	       ae350_glx_last_hw_cycles());
+	       backend, f, (unsigned long long)dt, fps, crc, colors, hw_px, hw_cyc);
 	return 0;
 }
 
@@ -1475,6 +1479,7 @@ static int test_v2_overlap_and_direct(void)
 	}
 	XSync(dpy, False);
 
+	glFinish();
 	fg_cols = v2_verify_rect_pixels(dpy, root, fg_rx, fg_ry, 120, 100, &fg_crc_after);
 	glXMakeCurrent(dpy, 0, NULL);
 	glXDestroyContext(dpy, ctx);
@@ -1538,6 +1543,7 @@ static int test_v2_overlap_and_direct(void)
 		glXSwapBuffers(dpy, win_dir);
 	}
 	unsigned long px_out = ae350_glx_last_pixels_out();
+	glFinish();
 	dir_cols = v2_verify_rect_pixels(dpy, root, rx, ry, 160, 120, &dir_crc);
 
 	glXMakeCurrent(dpy, 0, NULL);

@@ -67,10 +67,8 @@ def build(store, run, args, dry):
     with working(store, run, 'mega138k_ae350', 'linux', digest(recipe)) as workspace:
         # The managed vendor tree may have been prepared by an older build.
         if args.source is None and source.exists():
-            from firmware.linux.install import (
-                ae350_audio_driver, ae350_eth_driver, ae350_sd_driver, install_drivers,
-            )
-            install_drivers(source, [ae350_audio_driver, ae350_sd_driver, ae350_eth_driver])
+            from firmware.linux.install import refresh_overlays
+            refresh_overlays(source, 'mega138k_ae350')
         prepare(store, run, 'linux', source)
         output.mkdir(parents=True, exist_ok=True)
         config_path = output/'.config'

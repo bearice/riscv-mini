@@ -7,6 +7,7 @@
  * the GFX2D accelerator for fillrect/copyarea/imageblit (fbcon text).
  */
 #include <linux/atomic.h>
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma-map-ops.h>
 #include <linux/fb.h>
@@ -24,6 +25,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
+#include <linux/workqueue.h>
 
 #include "riscv_mini_ae350_regs.h"
 #include "ae350_gfx3d_uapi.h"
@@ -61,11 +63,25 @@ struct ae350_fb {
 	struct miscdevice gfx3d_misc;
 	bool gfx3d_registered;
 	u32 gfx3d_hw_version;
-	void *gfx3d_cmd_cpu;
+	void *gfx3d_cmd_cpu;	/* two halves of gfx3d_cmd_bytes / 2 */
 	dma_addr_t gfx3d_cmd_dma;
 	size_t gfx3d_cmd_bytes;
 	u32 gfx3d_clients;
 	struct ae350_gfx3d_ctx *tmem_owner;
+	/*
+	 * The single in-flight job (gfx3d_lock). Its command half stays
+	 * untouched until completion; the next submit fills the other half
+	 * while the job runs. gfx3d_active stays set for its whole life, so
+	 * GFX2D users fall back to software until it is completed.
+	 */
+	bool g3d_inflight;
+	struct ae350_gfx3d_ctx *g3d_job_ctx;
+	u32 g3d_job_buf;
+	u32 g3d_job_present;
+	u32 g3d_job_rect[4];	/* x, y (slot-adjusted), w, h */
+	u32 g3d_job_inval_bytes;
+	unsigned long g3d_job_deadline;
+	struct delayed_work g3d_reap;
 };
 
 static void ae350_fb_clean(struct ae350_fb *fb, u32 slot)
@@ -617,7 +633,106 @@ struct ae350_gfx3d_ctx {
 	u32 tex_cfg;
 	u32 tex_count;
 	bool tex_valid;
+	/* Completed but unreported job statistics (gfx3d_lock). */
+	u32 done_pixels;
+	u32 done_cycles;
+	u32 done_jobs;
+	int async_err;
 };
+
+/*
+ * Retire the in-flight job. With wait, poll until the engine is idle (sleeping
+ * once the job has run for a while); otherwise return -EBUSY if it is still
+ * running. Caller holds gfx3d_lock. Statistics and errors go to the owning
+ * client; the CPU's view of the written pixels is invalidated here.
+ */
+static int ae350_gfx3d_complete_locked(struct ae350_fb *fb, bool wait)
+{
+	struct ae350_gfx3d_ctx *jc = fb->g3d_job_ctx;
+	void __iomem *gfx = fb->gfx;
+	unsigned long irq_flags;
+	u32 st, polls = 0;
+	int rc = 0;
+
+	if (!fb->g3d_inflight)
+		return 0;
+	for (;;) {
+		st = readl(gfx + AE350_G3D_STATUS);
+		if (!(st & AE350_G3D_STATUS_BUSY))
+			break;
+		if (!wait)
+			return -EBUSY;
+		if (time_after(jiffies, fb->g3d_job_deadline)) {
+			rc = -ETIMEDOUT;
+			break;
+		}
+		cpu_relax();
+		if ((++polls & 1023u) == 0u)
+			cond_resched();
+	}
+	if (!rc && (st & AE350_G3D_STATUS_ERR_PARAM))
+		rc = -EIO;
+	if (rc) {
+		dev_err_ratelimited(fb->dev,
+			"gfx3d job err rc=%d st=%08x buf=%u px=%u cyc=%u\n",
+			rc, st, fb->g3d_job_buf,
+			readl(gfx + AE350_G3D_PIXELS_OUT),
+			readl(gfx + AE350_G3D_CYCLES));
+	}
+	if (jc) {
+		if (rc) {
+			jc->async_err = rc;
+		} else {
+			jc->done_pixels += readl(gfx + AE350_G3D_PIXELS_OUT);
+			jc->done_cycles += readl(gfx + AE350_G3D_CYCLES);
+			jc->done_jobs++;
+		}
+	}
+	if (fb->g3d_job_present)
+		ae350_fb_inval_rect(fb, fb->g3d_job_rect[0], fb->g3d_job_rect[1],
+				    fb->g3d_job_rect[2], fb->g3d_job_rect[3]);
+	else if (jc && fb->g3d_job_inval_bytes)
+		ae350_cache_inval_range((u32)(uintptr_t)jc->color_cpu,
+					fb->g3d_job_inval_bytes);
+	/*
+	 * A timed-out engine is still busy: keep 2D away from it. Later
+	 * submits fail its pre-launch idle check instead of overlapping it.
+	 */
+	fb->g3d_inflight = false;
+	fb->g3d_job_ctx = NULL;
+	if (rc != -ETIMEDOUT) {
+		spin_lock_irqsave(&fb->gfx_lock, irq_flags);
+		atomic_set(&fb->gfx3d_active, 0);
+		spin_unlock_irqrestore(&fb->gfx_lock, irq_flags);
+	}
+	return rc;
+}
+
+/* Retires an idle in-flight job when its client stops submitting. */
+static void ae350_gfx3d_reap_work(struct work_struct *work)
+{
+	struct ae350_fb *fb = container_of(to_delayed_work(work),
+					   struct ae350_fb, g3d_reap);
+	bool again;
+
+	mutex_lock(&fb->gfx3d_lock);
+	again = ae350_gfx3d_complete_locked(fb, false) == -EBUSY;
+	mutex_unlock(&fb->gfx3d_lock);
+	if (again)
+		schedule_delayed_work(&fb->g3d_reap, 1);
+}
+
+static void ae350_gfx3d_take_stats(struct ae350_gfx3d_ctx *ctx,
+				   u32 *pixels, u32 *cycles, u32 *jobs)
+{
+	*pixels = ctx->done_pixels;
+	*cycles = ctx->done_cycles;
+	if (jobs)
+		*jobs = ctx->done_jobs;
+	ctx->done_pixels = 0u;
+	ctx->done_cycles = 0u;
+	ctx->done_jobs = 0u;
+}
 
 static int ae350_gfx3d_validate_user_cmdlist(const u32 *cmd, u32 cmd_bytes,
 					     u32 width, u32 height,
@@ -783,8 +898,10 @@ static int ae350_gfx3d_release(struct inode *inode, struct file *filp)
 	}
 
 	mutex_lock(&fb->gfx3d_lock);
-	if (fb->gfx)
+	if (fb->gfx) {
+		ae350_gfx3d_complete_locked(fb, true);
 		ae350_gfx3d_wait_idle(fb->gfx, 0x200000u);
+	}
 	if (fb->tmem_owner == ctx)
 		fb->tmem_owner = NULL;
 	if (fb->gfx3d_clients)
@@ -925,10 +1042,12 @@ static long ae350_gfx3d_ioctl(struct file *filp, unsigned int cmd,
 		u32 *cmd_ring;
 		u32 *tail;
 		u32 end_off = 0, total_bytes = 0, stride_bytes;
-		u32 slot = READ_ONCE(fb->active_slot);
-		u32 st = 0, polls = 0;
-		unsigned long irq_flags, deadline;
-		int rc = 0;
+		u32 slot = 0, buf_idx;
+		u32 half_bytes = (u32)(fb->gfx3d_cmd_bytes / 2u);
+		dma_addr_t cmd_dma;
+		unsigned long irq_flags;
+		bool async;
+		int rc = 0, prev_rc;
 
 		if (copy_from_user(&req, argp, sizeof(req)))
 			return -EFAULT;
@@ -939,7 +1058,8 @@ static long ae350_gfx3d_ioctl(struct file *filp, unsigned int cmd,
 		if (!req.cmd_bytes || (req.cmd_bytes & 31u) ||
 		    req.cmd_bytes > AE350_GFX3D_USER_CMD_MAX_BYTES)
 			return -EINVAL;
-		if ((req.flags & ~AE350_GFX3D_SUBMIT_DIRECT_EXCLUSIVE) ||
+		if ((req.flags & ~(AE350_GFX3D_SUBMIT_DIRECT_EXCLUSIVE |
+				   AE350_GFX3D_SUBMIT_ASYNC)) ||
 		    req.present_en > 1u || req.reserved != 0u)
 			return -EINVAL;
 		if (!req.cmd_ptr || (req.cmd_ptr >> 32) != 0)
@@ -961,13 +1081,21 @@ static long ae350_gfx3d_ioctl(struct file *filp, unsigned int cmd,
 			    req.present_h > fb->height - req.present_dst_y)
 				return -EINVAL;
 		}
+		async = !!(req.flags & AE350_GFX3D_SUBMIT_ASYNC);
 
 		stride_bytes = ALIGN(req.width, 16u) * 2u;
-		cmd_ring = (u32 *)fb->gfx3d_cmd_cpu;
 
-		/* Hold gfx3d_lock from copy_from_user through completion (no TOCTOU). */
+		/*
+		 * Hold gfx3d_lock from copy_from_user through launch: the kernel
+		 * copy is what the engine reads, so there is no TOCTOU window.
+		 * The half not used by the in-flight job is free to fill while
+		 * that job still runs.
+		 */
 		mutex_lock(&fb->gfx3d_lock);
 		gfx = READ_ONCE(fb->gfx);
+		buf_idx = fb->g3d_inflight ? (fb->g3d_job_buf ^ 1u) : 0u;
+		cmd_ring = (u32 *)((u8 *)fb->gfx3d_cmd_cpu + buf_idx * half_bytes);
+		cmd_dma = fb->gfx3d_cmd_dma + buf_idx * half_bytes;
 		if (copy_from_user((u8 *)cmd_ring + 32u,
 				   u64_to_user_ptr(req.cmd_ptr),
 				   req.cmd_bytes)) {
@@ -991,8 +1119,25 @@ static long ae350_gfx3d_ioctl(struct file *filp, unsigned int cmd,
 		cmd_ring[6] = ctx->tex_valid ? (ctx->tex_cfg & 0x01FFFFFFu) : 0u;
 		cmd_ring[7] = 0xFF000000u;
 
-		/* Kernel-owned tail starting at end_off (overwrites any user CMD_END). */
+		/* Kernel-owned tail starting at end_off; the slot is filled after
+		 * the previous job retires, since it may still flip pages. */
 		tail = cmd_ring + (end_off >> 2);
+		total_bytes = end_off + (req.present_en == 1u ? 64u : 32u);
+		memset(tail, 0, total_bytes - end_off);
+		ae350_cache_clean_range((u32)(uintptr_t)cmd_ring, end_off);
+
+		/* Retire the previous job (overlapped with the copy above). */
+		prev_rc = ae350_gfx3d_complete_locked(fb, true);
+		if (prev_rc == -ETIMEDOUT) {
+			rc = prev_rc;
+			goto out_unlock;
+		}
+		if (ctx->async_err) {
+			rc = ctx->async_err;
+			ctx->async_err = 0;
+			goto out_unlock;
+		}
+
 		if (req.present_en == 1u) {
 			slot = READ_ONCE(fb->active_slot);
 			tail[0] = 5u; /* CMD_BLIT_RGB565 */
@@ -1006,14 +1151,8 @@ static long ae350_gfx3d_ioctl(struct file *filp, unsigned int cmd,
 				  ((req.present_h & 0xFFFFu) << 16);
 			tail[7] = (req.present_src_x & 0xFFFFu) |
 				  ((req.present_src_y & 0xFFFFu) << 16);
-			memset(tail + 8, 0, 32u);
-			total_bytes = end_off + 64u;
-		} else {
-			memset(tail, 0, 32u);
-			total_bytes = end_off + 32u;
 		}
-
-		ae350_cache_clean_range((u32)(uintptr_t)cmd_ring, total_bytes);
+		ae350_cache_clean_range((u32)(uintptr_t)tail, total_bytes - end_off);
 		if (req.present_en == 1u)
 			ae350_fb_clean_rect(fb, req.present_dst_x,
 					    req.present_dst_y + slot * fb->height,
@@ -1031,66 +1170,67 @@ static long ae350_gfx3d_ioctl(struct file *filp, unsigned int cmd,
 				"gfx3d pre-launch idle err rc=%d g2d_st=%08x g3d_st=%08x\n",
 				rc, readl(gfx + AE350_G_STATUS),
 				readl(gfx + AE350_G3D_STATUS));
-			goto out_resume_2d;
+			spin_lock_irqsave(&fb->gfx_lock, irq_flags);
+			atomic_set(&fb->gfx3d_active, 0);
+			spin_unlock_irqrestore(&fb->gfx_lock, irq_flags);
+			goto out_unlock;
 		}
 
 		ae350_gfx3d_load_tmem(fb, ctx);
 
-		writel((u32)fb->gfx3d_cmd_dma, gfx + AE350_G3D_CMD_ADDR);
+		fb->g3d_inflight = true;
+		fb->g3d_job_ctx = ctx;
+		fb->g3d_job_buf = buf_idx;
+		fb->g3d_job_present = req.present_en;
+		fb->g3d_job_rect[0] = req.present_dst_x;
+		fb->g3d_job_rect[1] = req.present_dst_y + slot * fb->height;
+		fb->g3d_job_rect[2] = req.present_w;
+		fb->g3d_job_rect[3] = req.present_h;
+		/* Direct blit wrote to fb0; userspace does not read color_mmap. */
+		fb->g3d_job_inval_bytes = req.present_en == 1u ? 0u :
+					  stride_bytes * req.height;
+		fb->g3d_job_deadline = jiffies + msecs_to_jiffies(2000u);
+
+		writel((u32)cmd_dma, gfx + AE350_G3D_CMD_ADDR);
 		writel(total_bytes, gfx + AE350_G3D_CMD_BYTES);
 		writel(1u, gfx + AE350_G3D_CTRL);
 
-		deadline = jiffies + msecs_to_jiffies(2000u);
-		for (;;) {
-			st = readl(gfx + AE350_G3D_STATUS);
-			if (!(st & AE350_G3D_STATUS_BUSY))
-				break;
-			if (time_after(jiffies, deadline)) {
-				rc = -ETIMEDOUT;
-				break;
-			}
-			cpu_relax();
-			if ((++polls & 1023u) == 0u)
-				cond_resched();
-		}
-		if (!rc && (st & AE350_G3D_STATUS_ERR_PARAM))
-			rc = -EIO;
-		if (rc) {
-			dev_err_ratelimited(fb->dev,
-				"gfx3d submit err rc=%d st=%08x cmd_dma=%08x total=%u end_off=%u user_bytes=%u wh=%ux%u col=%08x z=%08x hw_cmd=%08x/%u px=%u cyc=%u w0=%08x w1=%08x w8=%08x w16=%08x\n",
-				rc, st, (u32)fb->gfx3d_cmd_dma, total_bytes, end_off,
-				req.cmd_bytes, req.width, req.height,
-				(u32)ctx->color_dma, (u32)ctx->z_dma,
-				readl(gfx + AE350_G3D_CMD_ADDR),
-				readl(gfx + AE350_G3D_CMD_BYTES),
-				readl(gfx + AE350_G3D_PIXELS_OUT),
-				readl(gfx + AE350_G3D_CYCLES),
-				cmd_ring[0], cmd_ring[1], cmd_ring[8], cmd_ring[16]);
-			goto out_resume_2d;
-		}
-
-		req.pixels_out = readl(gfx + AE350_G3D_PIXELS_OUT);
-		req.hw_cycles = readl(gfx + AE350_G3D_CYCLES);
-
-		if (req.present_en == 1u) {
-			/* Direct blit wrote to fb0; userspace does not read color_mmap. */
-			ae350_fb_inval_rect(fb, req.present_dst_x,
-					    req.present_dst_y + slot * fb->height,
-					    req.present_w, req.present_h);
+		if (async) {
+			schedule_delayed_work(&fb->g3d_reap, 1);
 		} else {
-			ae350_cache_inval_range((u32)(uintptr_t)ctx->color_cpu,
-						stride_bytes * req.height);
+			rc = ae350_gfx3d_complete_locked(fb, true);
+			if (!rc && ctx->async_err)
+				rc = ctx->async_err;
+			ctx->async_err = 0;
 		}
-
-out_resume_2d:
-		spin_lock_irqsave(&fb->gfx_lock, irq_flags);
-		atomic_set(&fb->gfx3d_active, 0);
-		spin_unlock_irqrestore(&fb->gfx_lock, irq_flags);
+		if (!rc)
+			ae350_gfx3d_take_stats(ctx, &req.pixels_out,
+					       &req.hw_cycles, NULL);
 out_unlock:
 		mutex_unlock(&fb->gfx3d_lock);
 		if (rc)
 			return rc;
 		if (copy_to_user(argp, &req, sizeof(req)))
+			return -EFAULT;
+		return 0;
+	}
+	case AE350_GFX3D_IOC_WAIT: {
+		struct ae350_gfx3d_wait w = { 0 };
+		int rc;
+
+		mutex_lock(&fb->gfx3d_lock);
+		rc = ae350_gfx3d_complete_locked(fb, true);
+		if (rc == -ETIMEDOUT || rc == -EIO)
+			rc = 0;	/* reported through the owner's async_err */
+		if (ctx->async_err) {
+			rc = ctx->async_err;
+			ctx->async_err = 0;
+		}
+		ae350_gfx3d_take_stats(ctx, &w.pixels_out, &w.hw_cycles, &w.jobs);
+		mutex_unlock(&fb->gfx3d_lock);
+		if (rc)
+			return rc;
+		if (copy_to_user(argp, &w, sizeof(w)))
 			return -EFAULT;
 		return 0;
 	}
@@ -1115,7 +1255,7 @@ static ssize_t dma_status_show(struct device *dev,
 	struct ae350_fb *fb = info->par;
 
 	return sysfs_emit(buf,
-		"frames=%u reads=%u underflows=%u missing=%u errors=%u hpd=%08x mode=%u format=%u gfx=%s enable=%u completed=%u address_error=%u state=%u\n",
+		"frames=%u reads=%u underflows=%u missing=%u errors=%u hpd=%08x mode=%u format=%u gfx=%s enable=%u completed=%u address_error=%u state=%u fifo_min=%u max_wait=%u\n",
 		readl(fb->csr + AE350_V_FRAMES), readl(fb->csr + AE350_V_READS),
 		readl(fb->csr + AE350_V_UNDERFLOWS),
 		readl(fb->csr + AE350_V_MISSING),
@@ -1126,7 +1266,9 @@ static ssize_t dma_status_show(struct device *dev,
 		readl(fb->csr + AE350_V_FRAMES),
 		readl(fb->csr + AE350_V_ADDRESS_ERROR),
 		readl(fb->csr + AE350_V_STATUS) &
-		(AE350_V_STATUS_STOPPED | 1u));
+		(AE350_V_STATUS_STOPPED | 1u),
+		readl(fb->csr + AE350_V_FIFO_MIN),
+		readl(fb->csr + AE350_V_MAX_WAIT));
 }
 static DEVICE_ATTR_RO(dma_status);
 
@@ -1283,6 +1425,7 @@ static int ae350_fb_probe(struct platform_device *pdev)
 	fb->active_slot = 0;
 	mutex_init(&fb->gfx3d_lock);
 	atomic_set(&fb->gfx3d_active, 0);
+	INIT_DELAYED_WORK(&fb->g3d_reap, ae350_gfx3d_reap_work);
 	/* Optional second register range: GFX2D accelerator (+GFX3D engine). */
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
 	if (res) {
@@ -1301,7 +1444,7 @@ static int ae350_fb_probe(struct platform_device *pdev)
 				 "unexpected GFX3D HW version %u (expected %u); skipping /dev/ae350-gfx3d\n",
 				 fb->gfx3d_hw_version, AE350_G3D_ABI_VERSION_HW);
 		} else {
-			fb->gfx3d_cmd_bytes = PAGE_ALIGN(AE350_GFX3D_CMD_MAX_BYTES);
+			fb->gfx3d_cmd_bytes = 2u * PAGE_ALIGN(AE350_GFX3D_CMD_MAX_BYTES);
 			fb->gfx3d_cmd_cpu = dma_alloc_coherent(dev, fb->gfx3d_cmd_bytes,
 							       &fb->gfx3d_cmd_dma,
 							       GFP_KERNEL);

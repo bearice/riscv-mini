@@ -284,7 +284,10 @@ class FabricVideo(LiteXModule):
         self.clock_reset = Signal()
         self.clock_locked = Signal(reset=1)
         self.mode_hold = Signal()
-        self.pipeline_reset = Signal()
+        # Asynchronous assertion into the video_ddr/video_pix synchronizers
+        # only; kept so STA can exempt it by net (covers PnR replicas).
+        self.pipeline_reset = Signal(name='video_pipeline_reset')
+        self.pipeline_reset.attr.add(('syn_keep', 1))
         self.off = Signal(12)
         self.write = Signal()
         self.wdata = Signal(32)

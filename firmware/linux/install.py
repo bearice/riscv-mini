@@ -60,6 +60,31 @@ def install_drivers(src, selection):
             if stanza + extra not in config_text:
                 kconfig.write_text(config_text.replace(stanza, stanza + extra))
 
+def _sync(destination, source):
+    contents = source.read_bytes().replace(b'\r\n', b'\n')
+    if not destination.exists() or destination.read_bytes() != contents:
+        destination.write_bytes(contents)
+
+
+def refresh_overlays(src, machine):
+    """Re-copy every repository-owned source into an already prepared tree.
+
+    install() runs once when the managed tree is extracted; later builds must
+    still pick up edited drivers and shared headers. Files are rewritten only
+    when their contents differ, so unchanged objects are not rebuilt.
+    """
+    install_drivers(src, drivers + ([ae350_audio_driver, ae350_sd_driver, ae350_eth_driver]
+                                    if machine == 'mega138k_ae350' else []))
+    _sync(src / 'drivers/usb/host/riscv_mini_usb_port.h', port / 'riscv_mini_usb_port.h')
+    fb = src / 'drivers/video/fbdev'
+    for name in ('riscv_mini_fb.c', 'riscv_mini_ae350_regs.h', 'ae350_gfx3d_uapi.h',
+                 'riscv_mini_ae350_fb.c'):
+        _sync(fb / name, port / name)
+    drm = src / 'drivers/gpu/drm/tiny'
+    for name in ('riscv_mini_ae350_regs.h', 'riscv_mini_ae350_drm.c'):
+        _sync(drm / name, port / name)
+
+
 def install(src, machine):
     selection = drivers + ([ae350_audio_driver, ae350_sd_driver, ae350_eth_driver]
                            if machine == 'mega138k_ae350' else [])

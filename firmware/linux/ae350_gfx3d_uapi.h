@@ -15,6 +15,17 @@
 
 /* Submit flags */
 #define AE350_GFX3D_SUBMIT_DIRECT_EXCLUSIVE (1u << 0)
+/*
+ * Return once the job is launched instead of after it completes. The kernel
+ * copies the command list before returning, so the caller may reuse its
+ * buffer at once. At most one job is in flight; the next submit (from any
+ * client) first completes it. pixels_out/hw_cycles report the jobs of this
+ * client that completed since its previous report, so an async submit reports
+ * the job before it. AE350_GFX3D_IOC_WAIT completes the in-flight job; call it
+ * before reading the color mmap or any pixels a direct present produced.
+ * Kernels without async support reject this flag with -EINVAL.
+ */
+#define AE350_GFX3D_SUBMIT_ASYNC            (1u << 1)
 
 struct ae350_gfx3d_info {
 	__u32 version;
@@ -57,8 +68,17 @@ struct ae350_gfx3d_submit_cmdlist {
 	__u32 reserved;
 };
 
+/* Completes the in-flight job; reports this client's unreported completions. */
+struct ae350_gfx3d_wait {
+	__u32 pixels_out;
+	__u32 hw_cycles;
+	__u32 jobs;
+	__u32 reserved;
+};
+
 #define AE350_GFX3D_IOC_INFO           _IOR('G', 0x01, struct ae350_gfx3d_info)
 #define AE350_GFX3D_IOC_UPLOAD_TEX     _IOW('G', 0x03, struct ae350_gfx3d_tex)
 #define AE350_GFX3D_IOC_SUBMIT_CMDLIST _IOWR('G', 0x06, struct ae350_gfx3d_submit_cmdlist)
+#define AE350_GFX3D_IOC_WAIT           _IOR('G', 0x07, struct ae350_gfx3d_wait)
 
 #endif /* _AE350_GFX3D_UAPI_H */

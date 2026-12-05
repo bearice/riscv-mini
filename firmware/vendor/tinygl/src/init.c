@@ -156,4 +156,6 @@ void glDepthFunc(GLenum func) { (void)func; }
 void glDepthMask(GLboolean flag) { g_ctx.depth_write = flag ? 1 : 0; }
 void glShadeModel(GLenum mode) { g_ctx.shade_model = mode; }
 void glFlush(void) {}
-void glFinish(void) {}
+/* Set by the GLX binding when rendering is asynchronous to the CPU. */
+void (*tgl_finish_hook)(void);
+void glFinish(void) { if (tgl_finish_hook) tgl_finish_hook(); }
