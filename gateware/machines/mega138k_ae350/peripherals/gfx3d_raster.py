@@ -147,6 +147,7 @@ class TrapRasterizer(Module):
         fb_w_m1_r = Signal(12, reset=639)
         fb_empty_r = Signal(reset=0)
         row_empty_r = Signal(reset_less=True)
+        row_empty_r.attr.add(("syn_maxfan", 16))
         vis_x1_m1_r = Signal(12, reset_less=True)
         x_at_end_r = Signal(reset_less=True)
         x_at_end_r.attr.add(("syn_maxfan", 32))
@@ -242,9 +243,15 @@ class TrapRasterizer(Module):
             _rsig.attr.add(("syn_preserve", 1))
 
         cur_load_en = Signal()
+        cur_load_en.attr.add(("syn_maxfan", 16))
         cur_step_en = Signal()
-        cur_load_rgbz = Signal(name="g3d_cur_ld_rgbz")
-        cur_load_stq = Signal(name="g3d_cur_ld_stq")
+        cur_load_z = Signal(name="g3d_cur_ld_z")
+        cur_load_r = Signal(name="g3d_cur_ld_r")
+        cur_load_g = Signal(name="g3d_cur_ld_g")
+        cur_load_b = Signal(name="g3d_cur_ld_b")
+        cur_load_s = Signal(name="g3d_cur_ld_s")
+        cur_load_t = Signal(name="g3d_cur_ld_t")
+        cur_load_q = Signal(name="g3d_cur_ld_q")
         cur_ce_z = Signal(name="g3d_cur_ce_z")
         cur_ce_r = Signal(name="g3d_cur_ce_r")
         cur_ce_g = Signal(name="g3d_cur_ce_g")
@@ -253,15 +260,22 @@ class TrapRasterizer(Module):
         cur_ce_t = Signal(name="g3d_cur_ce_t")
         cur_ce_q = Signal(name="g3d_cur_ce_q")
         for _ce_sig in (
-            cur_load_rgbz, cur_load_stq,
+            cur_load_z, cur_load_r, cur_load_g, cur_load_b,
+            cur_load_s, cur_load_t, cur_load_q,
             cur_ce_z, cur_ce_r, cur_ce_g, cur_ce_b,
             cur_ce_s, cur_ce_t, cur_ce_q,
         ):
             _ce_sig.attr.add(("syn_keep", 1))
+            _ce_sig.attr.add(("syn_maxfan", 16))
         self.comb += [
             row_ce_comb.eq(row_load_init | row_step1_en | row_step2_en),
-            cur_load_rgbz.eq(cur_load_en),
-            cur_load_stq.eq(cur_load_en),
+            cur_load_z.eq(cur_load_en),
+            cur_load_r.eq(cur_load_en),
+            cur_load_g.eq(cur_load_en),
+            cur_load_b.eq(cur_load_en),
+            cur_load_s.eq(cur_load_en),
+            cur_load_t.eq(cur_load_en),
+            cur_load_q.eq(cur_load_en),
             cur_ce_z.eq(cur_load_en | cur_step_en),
             cur_ce_r.eq(cur_load_en | cur_step_en),
             cur_ce_g.eq(cur_load_en | cur_step_en),
@@ -313,25 +327,25 @@ class TrapRasterizer(Module):
                     (row_q + Mux(row_s1_stq_q, self.dq_step0, self.dq_dx))[0:32])),
             ),
             If(cur_ce_z,
-                cur_z.eq(Mux(cur_load_rgbz, row_z, (cur_z + self.dz_dx)[0:32])),
+                cur_z.eq(Mux(cur_load_z, row_z, (cur_z + self.dz_dx)[0:32])),
             ),
             If(cur_ce_r,
-                cur_r.eq(Mux(cur_load_rgbz, row_r[0:21], (cur_r + dr_dx_e)[0:21])),
+                cur_r.eq(Mux(cur_load_r, row_r[0:21], (cur_r + dr_dx_e)[0:21])),
             ),
             If(cur_ce_g,
-                cur_g.eq(Mux(cur_load_rgbz, row_g[0:21], (cur_g + dg_dx_e)[0:21])),
+                cur_g.eq(Mux(cur_load_g, row_g[0:21], (cur_g + dg_dx_e)[0:21])),
             ),
             If(cur_ce_b,
-                cur_b.eq(Mux(cur_load_rgbz, row_b[0:21], (cur_b + db_dx_e)[0:21])),
+                cur_b.eq(Mux(cur_load_b, row_b[0:21], (cur_b + db_dx_e)[0:21])),
             ),
             If(cur_ce_s,
-                cur_s.eq(Mux(cur_load_stq, row_s[0:32], (cur_s + self.ds_dx)[0:32])),
+                cur_s.eq(Mux(cur_load_s, row_s[0:32], (cur_s + self.ds_dx)[0:32])),
             ),
             If(cur_ce_t,
-                cur_t.eq(Mux(cur_load_stq, row_t[0:32], (cur_t + self.dt_dx)[0:32])),
+                cur_t.eq(Mux(cur_load_t, row_t[0:32], (cur_t + self.dt_dx)[0:32])),
             ),
             If(cur_ce_q,
-                cur_q.eq(Mux(cur_load_stq, row_q[0:32], (cur_q + self.dq_dx)[0:32])),
+                cur_q.eq(Mux(cur_load_q, row_q[0:32], (cur_q + self.dq_dx)[0:32])),
             ),
         ]
 

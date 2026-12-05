@@ -396,7 +396,10 @@ class SDPHYDATAR(LiteXModule):
         drop_byte   = Signal()
         crc_count   = Signal(max=17)
         crc_len     = Signal(max=17)
-        crc_correct = Signal()
+        crc_chk_vld = Signal()
+        crc_chk_exp = Signal(len(pads_in.data.i))
+        crc_chk_obs = Signal(len(pads_in.data.i))
+        crc_chk_err = Signal()
         crc_error   = Signal()
         data_done   = Signal()
         data_len    = Signal(max=9)
@@ -435,7 +438,7 @@ class SDPHYDATAR(LiteXModule):
             crc_len.eq(2),
             data_len.eq(1),
             datar_valid.eq(datar_1x.converter.sink.valid),
-            crc_correct.eq(crc16.data_pads_out[0] == pads_in.data.i[0]),
+            crc_chk_err.eq(crc_chk_exp[0] != crc_chk_obs[0]),
         ]
 
         # SD_PHY_SPEED_4X.
@@ -450,7 +453,7 @@ class SDPHYDATAR(LiteXModule):
                 crc_len.eq(8),
                 data_len.eq(4),
                 datar_valid.eq(datar_4x.converter.sink.valid),
-                crc_correct.eq(crc16.data_pads_out[:4] == pads_in.data.i[:4]),
+                crc_chk_err.eq(crc_chk_exp[:4] != crc_chk_obs[:4]),
             ]
 
         # SD_PHY_SPEED_8X.
@@ -471,6 +474,11 @@ class SDPHYDATAR(LiteXModule):
         self.comb += Case(data_width, datar_cases)
 
         self.fsm = fsm = FSM(reset_state="IDLE")
+        self.sync += [
+            crc_chk_vld.eq(fsm.ongoing("DATA") & pads_in.valid & data_done & (crc_count < 16)),
+            crc_chk_exp.eq(crc16.data_pads_out),
+            crc_chk_obs.eq(pads_in.data.i),
+        ]
         fsm.act("IDLE",
             NextValue(count, 0),
             NextValue(crc_count, 0),
@@ -502,7 +510,7 @@ class SDPHYDATAR(LiteXModule):
         fsm.act("DATA",
             pads_out.clk.eq(1),
             source.valid.eq(datar_source.valid),
-            source.status.eq(Mux(crc_error, SDCARD_STREAM_STATUS_CRCERROR, SDCARD_STREAM_STATUS_OK)),
+            source.status.eq(Mux(crc_error | (crc_chk_vld & crc_chk_err), SDCARD_STREAM_STATUS_CRCERROR, SDCARD_STREAM_STATUS_OK)),
             source.first.eq(count == 0),
             source.last.eq(last_byte), # registered for the current byte
             source.drop.eq(drop_byte), # registered CRC/payload boundary
@@ -528,9 +536,9 @@ class SDPHYDATAR(LiteXModule):
             ),
             If(pads_in.valid & data_done & (crc_count < 16),
                 NextValue(crc_count, crc_count + 1),
-                If(~crc_correct,
-                    NextValue(crc_error, 1),
-                )
+            ),
+            If(crc_chk_vld & crc_chk_err,
+                NextValue(crc_error, 1),
             ),
             NextValue(timeout, timeout - 1),
             NextValue(timeout_zero, timeout == 1),

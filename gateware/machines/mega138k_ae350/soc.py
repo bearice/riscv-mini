@@ -327,8 +327,14 @@ class DDRSoC(LiteXModule):
         self.usb_registers = USBRegisterBridge(self.usb.bus, config.clocks.usb, identity=0xae350c02)
         self.specials += MultiReg(Cat(self.usb.rx_dp, self.usb.rx_dn, self.usb.tx_oe, self.usb_clock.locked),
                                   self.usb_registers.raw_status, 'sys')
-        self.usb_registers.irq = Signal()
-        self.specials += MultiReg(self.usb.interrupt, self.usb_registers.irq, 'sys')
+        self.usb_registers.irq = Signal(name="usb_irq_sync_q")
+        usb_irq_meta = Signal(name="usb_irq_sync_meta")
+        usb_irq_meta.attr.update({("syn_preserve", 1), ("syn_keep", 1)})
+        self.usb_registers.irq.attr.update({("syn_preserve", 1), ("syn_keep", 1)})
+        self.sync.sys += [
+            usb_irq_meta.eq(self.usb.interrupt),
+            self.usb_registers.irq.eq(usb_irq_meta),
+        ]
         usb_pads = platform.request('soft_usb')
         for name, output in (('tx_dp', self.usb.tx_dp),
                              ('tx_dn', self.usb.tx_dn)):
@@ -351,7 +357,7 @@ class DDRSoC(LiteXModule):
                                flash=self.cpu.flash_apb, usb=self.usb_registers, ethernet=self.ethernet_dma,
                                sfp=self.sfp, gfx2d=self.gfx2d)
         self.video_arbiter = arbiter = ClockDomainsRenamer('ddr')(
-            DDRMemoryArbiter(self.ddr.ui,cpu_ui,video.ui,self.ethernet_dma.memory.ui,self.usb.dma.memory.ui,gfx2d=self.gfx2d.ui))
+            DDRMemoryArbiter(self.ddr.ui,cpu_ui,video.ui,self.ethernet_dma.memory.ui,self.usb.dma.memory.ui,gfx2d=self.gfx2d.ui,video_priority=True))
         self.comb += [arbiter.network_pending.eq(self.ethernet_dma.memory.pending),
                       arbiter.usb_pending.eq(self.usb.dma.memory.pending)]
         self.comb += [self.crg.hdmi_pll.mode.eq(video.mode),

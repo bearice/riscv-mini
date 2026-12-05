@@ -445,6 +445,8 @@ class Gfx3DEngine(Module):
         # Command fetcher state & shared packet/beat registers
         # beat0/1/2 double as DMA staging for CMD_BLIT_RGB565 & CMD_LOAD_TMEM when no trap runs.
         cmd_cur_blk = Signal(26, reset_less=True)
+        cmd_cur_blk_p1 = Signal(26, reset_less=True)
+        self.sync += cmd_cur_blk_p1.eq(cmd_cur_blk + 1)
         cmd_beats_rem = Signal(27, reset_less=True)
         beat0 = Signal(256, reset_less=True)
         beat1 = Signal(256, reset_less=True)
@@ -573,15 +575,31 @@ class Gfx3DEngine(Module):
 
         self.comb += pipe.zbuf.ext_wr_dat32.eq(tx_buf[0:32])
 
+        ld_beat1_sh32_h = [Signal(name=f"g3d_ld_b1_h{k}") for k in range(8)]
+        sh_b1_16_h = [Signal(name=f"g3d_sh_b1_h{k}") for k in range(8)]
+        for _s in (*ld_beat1_sh32_h, *sh_b1_16_h):
+            _s.attr.add(("syn_keep", 1))
+        self.comb += [
+            *[s.eq(ld_beat1_sh32) for s in ld_beat1_sh32_h],
+            *[s.eq(sh_b1_16) for s in sh_b1_16_h],
+        ]
         self.sync += [
             If(ld_beat0_sh32,
                 beat0.eq(Cat(beat0[32:256], tx_buf[0:32])),
             ),
-            If(ld_beat1_sh32,
-                beat1.eq(Cat(beat1[32:256], tx_buf[0:32])),
-            ).Elif(sh_b1_16,
-                beat1.eq(Cat(beat1[16:256], Constant(0, 16))),
-            ),
+            *[
+                If(ld_beat1_sh32_h[k],
+                    beat1[32*k:32*(k+1)].eq(
+                        tx_buf[0:32] if k == 7 else beat1[32*(k+1):32*(k+2)]
+                    ),
+                ).Elif(sh_b1_16_h[k],
+                    beat1[32*k:32*(k+1)].eq(
+                        Cat(beat1[240:256], Constant(0, 16)) if k == 7
+                        else beat1[32*k+16:32*(k+1)+16]
+                    ),
+                )
+                for k in range(8)
+            ],
             If(ld_beat2_sh32,
                 beat2.eq(Cat(beat2[32:256], tx_buf[0:32])),
             ),
@@ -824,7 +842,7 @@ class Gfx3DEngine(Module):
             self.ui_cmd_en.eq(1),
             If(self.ui_cmd_ready,
                 enter_rd_wait.eq(1),
-                NextValue(cmd_cur_blk, cmd_cur_blk + 1),
+                NextValue(cmd_cur_blk, cmd_cur_blk_p1),
                 NextValue(cmd_beats_rem, cmd_beats_rem - 1),
                 NextState("FETCH_B0_WAIT"),
             ),
@@ -888,7 +906,7 @@ class Gfx3DEngine(Module):
             self.ui_cmd_en.eq(1),
             If(self.ui_cmd_ready,
                 enter_rd_wait.eq(1),
-                NextValue(cmd_cur_blk, cmd_cur_blk + 1),
+                NextValue(cmd_cur_blk, cmd_cur_blk_p1),
                 NextValue(cmd_beats_rem, cmd_beats_rem - 1),
                 NextState("FETCH_BN_WAIT"),
             ),

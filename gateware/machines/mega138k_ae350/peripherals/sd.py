@@ -117,7 +117,7 @@ class SDDataPath(LiteXModule):
         self.tx_fifo = WordFIFO()
         # Register each word before the distributed FIFO's sixteen write
         # enables. The AHB/byte-converter decode must not fan out to every bit.
-        self.rx_entry = stream.Buffer([('data',32)],pipe_ready=False)
+        self.rx_entry = stream.Buffer([('data',32)],pipe_ready=True)
         self.tx_entry = stream.Buffer([('data',32)],pipe_ready=False)
         self.tx_input = self.tx_entry.sink
         self.rx_convert = stream.Converter(8,32,reverse=True)

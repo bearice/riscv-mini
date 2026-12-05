@@ -944,17 +944,18 @@ class Gfx2DEngine(LiteXModule):
 
         src_format_comb = Signal(4)
         src_format = Signal(4, reset_less=True)
-        dst_format = Signal(4)
+        dst_format = Signal(4, reset_less=True)
+        dst_format.attr.add(("syn_maxfan", 16))
         # The descriptor is stable before start (see height_m1_q), so the
-        # widely used 32-bit format decode and src_format are registered.
+        # widely used 32-bit format decode, dst_format and src_format are registered.
         fmt32 = Signal(reset_less=True)
         fmt32.attr.add(("syn_maxfan", 64))
         self.sync += [
             fmt32.eq(fmt == FMT_XRGB8888),
+            dst_format.eq(fmt[0:4]),
             src_format.eq(src_format_comb),
         ]
         self.comb += [
-            dst_format.eq(fmt[0:4]),
             src_format_comb.eq(Mux((op >= OP_SHADER) & src_fmt_override,
                                    shader_cfg[12:16], fmt[0:4])),
         ]
@@ -990,6 +991,9 @@ class Gfx2DEngine(LiteXModule):
         row_step = Signal(32, reset_less=True)
         row_alu = Signal(16, reset_less=True)
         rows_left = Signal(32, reset_less=True)
+        rows_left_m1 = Signal(32, reset_less=True)
+        rows_left_eq2 = Signal(reset_less=True)
+        self.sync += [rows_left_m1.eq(rows_left - 1), rows_left_eq2.eq(rows_left == 2)]
         last_row = Signal(reset_less=True)
         beat = Signal(32, reset_less=True)
         beats = Signal(16, reset_less=True)
@@ -1107,9 +1111,14 @@ class Gfx2DEngine(LiteXModule):
         self.comb += fill_pattern.eq(Cat(*[fill_word] * 8))
 
         blit_pix_per_beat = Signal(5, reset_less=True)
+        fg_blit_q = Signal(32, reset_less=True)
+        bg_blit_q = Signal(32, reset_less=True)
+        for _s in (fg_blit_q, bg_blit_q):
+            _s.attr.update({("syn_preserve", 1), ("syn_maxfan", 8)})
+        self.sync += [fg_blit_q.eq(fg[:32]), bg_blit_q.eq(bg[:32])]
         blit_expanded = Signal(256)
-        blit_pix_16 = [Mux(bit_buf[23 - j], fg[:16], bg[:16]) for j in range(16)]
-        blit_pix_32 = [Mux(bit_buf[23 - j], fg[:32], bg[:32]) for j in range(8)]
+        blit_pix_16 = [Mux(bit_buf[23 - j], fg_blit_q[:16], bg_blit_q[:16]) for j in range(16)]
+        blit_pix_32 = [Mux(bit_buf[23 - j], fg_blit_q[:32], bg_blit_q[:32]) for j in range(8)]
         self.comb += blit_expanded.eq(
             Mux(fmt32, Cat(*blit_pix_32), Cat(*blit_pix_16)))
         blit_exp_reg = Signal(256, reset_less=True)
@@ -1964,8 +1973,8 @@ class Gfx2DEngine(LiteXModule):
         fsm.act('ROW_INC',
                 self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
                 NextValue(row, row_step),
-                NextValue(rows_left, rows_left - 1),
-                NextValue(last_row, rows_left == 2),
+                NextValue(rows_left, rows_left_m1),
+                NextValue(last_row, rows_left_eq2),
                 NextValue(beat, 0),
                 NextValue(row_start, nxt_row_start_reg),
                 NextValue(src_row_start, nxt_src_row_start_reg),

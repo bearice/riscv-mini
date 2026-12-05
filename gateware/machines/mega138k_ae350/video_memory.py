@@ -17,7 +17,7 @@ class DDRMemoryArbiter(LiteXModule):
     registers, never on the controller's ready or another client's command.
     A port is regranted at most every other cycle either way.
     """
-    def __init__(self,memory,cpu,video,network,usb=None,gfx2d=None):
+    def __init__(self,memory,cpu,video,network,usb=None,gfx2d=None,video_priority=False):
         from migen import Array, Cat, Case
         ports=[cpu,video,network]
         self.cpu_pending,self.video_pending,self.network_pending=[Signal() for _ in ports]
@@ -41,7 +41,10 @@ class DDRMemoryArbiter(LiteXModule):
         # grant logic sees them one cycle late. A stale level at most offers
         # one unused grant, which the next cycle withdraws.
         pend_q=[Signal() for _ in pending]
-        self.sync += [q.eq(p) for q,p in zip(pend_q,pending)]
+        video_prio_q=Signal()
+        video_prio_q.attr.add(("syn_preserve", 1))
+        self.sync += [video_prio_q.eq(self.video_pending if video_priority else 0),
+                      *[q.eq(p) for q,p in zip(pend_q,pending)]]
         pending=pend_q
         def _choice_match(previous, target):
             rank = (target - previous - 1) % len(ports)
@@ -95,9 +98,14 @@ class DDRMemoryArbiter(LiteXModule):
         # Next state assuming no command this cycle. An accepted command
         # clears valid_next, so it only needs to gate readiness at the end.
         valid_idle=Signal();busy_idle=Signal()
+        rr_oh = [Signal() for _ in ports]
         self.comb += [
             *[
-                Case(last, {prev: chosen_oh[i].eq(_choice_match(prev, i)) for prev in range(len(ports))})
+                Case(last, {prev: rr_oh[i].eq(_choice_match(prev, i)) for prev in range(len(ports))})
+                for i in range(len(ports))
+            ],
+            *[
+                chosen_oh[i].eq(Mux(video_prio_q, Constant(1 if i == 1 else 0, 1), rr_oh[i]))
                 for i in range(len(ports))
             ],
         ]
@@ -309,9 +317,13 @@ class VideoFrameReader(LiteXModule):
             self.rows = Signal(12, reset=height)
             row_bytes, height = self.row_bytes, self.rows
             blocks_per_row = Signal(11)
+            rows_q = Signal(12)
+            blocks_per_row.attr.add(("syn_preserve", 1))
+            rows_q.attr.add(("syn_preserve", 1))
             blocks = Signal(23)
             self.sync += [blocks_per_row.eq(self.row_bytes >> 5),
-                          blocks.eq(blocks_per_row * self.rows)]
+                          rows_q.eq(self.rows),
+                          blocks.eq(blocks_per_row * rows_q)]
         else:
             row_bytes = width * 2
             blocks_per_row = width // 16
@@ -339,6 +351,7 @@ class VideoFrameReader(LiteXModule):
         wrap_end = Signal(32)
         wrap_enabled = Signal()
         wrap_valid = Signal()
+        wrap_valid_pre = Signal()
         wrap_span = Signal(32)
         wrap_limit = Signal(32)
         wrapped_row = Signal(32)
@@ -381,6 +394,11 @@ class VideoFrameReader(LiteXModule):
             fsm.act('EXTENT',
                 NextValue(wrap_span, wrap_end - wrap_start),
                 NextValue(wrap_limit, wrap_end - row_bytes),
+                NextValue(wrap_valid_pre,
+                    (wrap_start[:5] == 0) & (wrap_end[:5] == 0) &
+                    (wrap_start >= min_base) & (wrap_end <= ram_bytes) &
+                    (wrap_end > wrap_start) & (base >= wrap_start)
+                ),
                 NextState('BOUND')
             )
             fsm.act('BOUND',
@@ -388,11 +406,7 @@ class VideoFrameReader(LiteXModule):
                 layout_check,
                 NextValue(wrap_enabled, wrap_end != 0),
                 NextValue(wrap_valid,
-                    (wrap_start[:5] == 0) & (wrap_end[:5] == 0) &
-                    (wrap_start >= min_base) & (wrap_end <= ram_bytes) &
-                    (wrap_end > wrap_start) &
-                    (wrap_span >= stride) &
-                    (base >= wrap_start) & (base <= wrap_limit)
+                    wrap_valid_pre & (wrap_span >= stride) & (base <= wrap_limit)
                 ),
                 NextState('CHECK')
             )
@@ -401,17 +415,18 @@ class VideoFrameReader(LiteXModule):
                 NextValue(end, base + (height-1)*stride + row_bytes),
                 NextValue(wrap_span, wrap_end - wrap_start),
                 NextValue(wrap_limit, wrap_end - row_bytes),
+                NextValue(wrap_valid_pre,
+                    (wrap_start[:5] == 0) & (wrap_end[:5] == 0) &
+                    (wrap_start >= min_base) & (wrap_end <= ram_bytes) &
+                    (wrap_end > wrap_start) & (base >= wrap_start)
+                ),
                 NextState('BOUND')
             )
             fsm.act('BOUND',
                 layout_check,
                 NextValue(wrap_enabled, wrap_end != 0),
                 NextValue(wrap_valid,
-                    (wrap_start[:5] == 0) & (wrap_end[:5] == 0) &
-                    (wrap_start >= min_base) & (wrap_end <= ram_bytes) &
-                    (wrap_end > wrap_start) &
-                    (wrap_span >= stride) &
-                    (base >= wrap_start) & (base <= wrap_limit)
+                    wrap_valid_pre & (wrap_span >= stride) & (base <= wrap_limit)
                 ),
                 NextState('CHECK')
             )

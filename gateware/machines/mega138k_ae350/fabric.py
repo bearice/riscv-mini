@@ -355,7 +355,7 @@ class AE350Fabric(LiteXModule):
             }),
             Case(off, {
                 0: irq_data.eq(amap.IRQ_ID),4: irq_data.eq(amap.ABI_VERSION),
-                8: irq_data.eq(amap.CAP_EXT_IRQ),0x10: irq_data.eq(self.irq_pending),
+                8: irq_data.eq(amap.CAP_EXT_IRQ),0x10: irq_data.eq(Cat(self.irq_pending, Constant(0, 13), getattr(usb, 'irq', 0))),
                 0x14: irq_data.eq(self.irq_pending),0x18: irq_data.eq(self.irq_enable),
                 0x20: irq_data.eq(1),
             }),

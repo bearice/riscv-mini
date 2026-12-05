@@ -43,11 +43,14 @@ class OHCIHost(LiteXModule):
         self.dma = ClockDomainsRenamer({'sys': 'usb'})(OHCIDDRPort(dma, ram_bytes))
         self.rx_dp, self.rx_dn, self.tx_dp, self.tx_dn = [Signal() for _ in range(4)]
         dp_oe, dn_oe = Signal(), Signal()
-        self.tx_oe, self.interrupt = Signal(), Signal()
+        self.tx_oe, self.interrupt = Signal(), Signal(name="ohci_irq_usb_q")
+        self.interrupt.attr.update({("syn_preserve", 1), ("syn_keep", 1)})
+        raw_interrupt = Signal()
+        self.sync.usb += self.interrupt.eq(raw_interrupt)
         self.comb += self.tx_oe.eq((dp_oe | dn_oe) & ~ResetSignal('usb'))
         ports = dict(i_phy_clk=ClockSignal('usb'), i_phy_reset=ResetSignal('usb'),
             i_ctrl_clk=ClockSignal('usb'), i_ctrl_reset=ResetSignal('usb'),
-            o_io_interrupt=self.interrupt, i_io_usb_0_dp_read=self.rx_dp,
+            o_io_interrupt=raw_interrupt, i_io_usb_0_dp_read=self.rx_dp,
             i_io_usb_0_dm_read=self.rx_dn, o_io_usb_0_dp_write=self.tx_dp,
             o_io_usb_0_dm_write=self.tx_dn, o_io_usb_0_dp_writeEnable=dp_oe,
             o_io_usb_0_dm_writeEnable=dn_oe)

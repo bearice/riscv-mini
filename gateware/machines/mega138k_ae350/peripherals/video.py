@@ -637,22 +637,27 @@ class FabricVideo(LiteXModule):
             wrap_span.eq(wrap_end - wrap_start),
             wrap_limit.eq(wrap_end - row_bytes),
         ]
+        base_ok = Signal()
+        stride_ok = Signal()
+        wrap_bounds_ok = Signal()
         self.sync += [
             wrap_len_ok.eq(wrap_span >= stride),
             wrap_row_ok.eq(selected_base <= wrap_limit),
+            base_ok.eq((selected_base >= 0x100000) & (selected_base[:5] == 0)),
+            stride_ok.eq((stride >= row_bytes) & (stride < 65536) & (stride[:5] == 0)),
+            wrap_bounds_ok.eq((wrap_start[:5] == 0) & (wrap_end[:5] == 0) &
+                              (wrap_start >= 0x100000) & (wrap_end <= (1 << 30)) &
+                              (wrap_end > wrap_start) &
+                              (selected_base >= wrap_start)),
         ]
         valid_config = Signal()
+        valid_config.attr.add(("syn_maxfan", 16))
         self.comb += [
             selected_base.eq(Mux(control[1], base1, base0)),
             last_byte.eq(selected_base + frame_span),
             wrap_enabled.eq(wrap_end != 0),
-            wrap_valid.eq((wrap_start[:5] == 0) & (wrap_end[:5] == 0) &
-                          (wrap_start >= 0x100000) & (wrap_end <= (1 << 30)) &
-                          (wrap_end > wrap_start) &
-                          wrap_len_ok & wrap_row_ok &
-                          (selected_base >= wrap_start)),
-            valid_config.eq(~control[0] | ((selected_base >= 0x100000) & (selected_base[:5] == 0) &
-                (stride >= row_bytes) & (stride < 65536) & (stride[:5] == 0) &
+            wrap_valid.eq(wrap_bounds_ok & wrap_len_ok & wrap_row_ok),
+            valid_config.eq(~control[0] | (base_ok & stride_ok &
                 Mux(wrap_enabled, wrap_valid, last_byte <= (1 << 30)))),
         ]
         reg = amap.VIDEO_REGS
