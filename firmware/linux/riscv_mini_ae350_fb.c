@@ -242,11 +242,21 @@ static void ae350_fb_cctl_rect(struct ae350_fb *fb, u32 x, u32 y,
 		height = fb->height * 2 - y;
 	bytes = width * fb->bpp;
 
+	/* Fast path: full-width rect within a single buffer slot is contiguous. */
+	if (x == 0 && bytes == fb->stride &&
+	    (y < fb->height ? (y + height <= fb->height) : true)) {
+		u32 addr = (u32)(uintptr_t)ae350_cpu_addr(fb, 0, y);
+
+		ae350_cache_cctl_range(addr, height * fb->stride, cmd);
+		return;
+	}
+
 	for (r = 0; r < height; r++) {
 		u32 addr = (u32)(uintptr_t)ae350_cpu_addr(fb, x, y + r);
 
-		ae350_cache_cctl_range(addr, bytes, cmd);
+		ae350_cache_cctl_range_nofence(addr, bytes, cmd);
 	}
+	asm volatile("fence" ::: "memory");
 }
 
 static inline void ae350_fb_clean_rect(struct ae350_fb *fb, u32 x, u32 y,
@@ -661,16 +671,12 @@ static int ae350_gfx3d_validate_user_cmdlist(const u32 *cmd, u32 cmd_bytes,
 			/* CMD_TRAP_TEX (128 B): check reserved bits and y bounds. */
 			u32 y_start = (w0 >> 8) & 0xFFFu;
 			u32 y_count = (w0 >> 20) & 0xFFFu;
-			u32 i;
 
 			if (limit - off < 128u)
 				return -EINVAL;
-			if ((w[14] & 0x00FFFFC0u) || (w[15] & ~0x01FFFFFFu))
+			if ((w[14] & 0x00FFFFC0u) || (w[15] & ~0x01FFFFFFu) ||
+			    (w[25] | w[26] | w[27] | w[28] | w[29] | w[30] | w[31]))
 				return -EINVAL;
-			for (i = 25u; i < 32u; i++) {
-				if (w[i] != 0u)
-					return -EINVAL;
-			}
 			if (y_start > height || y_count > height - y_start)
 				return -EINVAL;
 			off += 128u;
@@ -1066,12 +1072,15 @@ static long ae350_gfx3d_ioctl(struct file *filp, unsigned int cmd,
 		req.pixels_out = readl(gfx + AE350_G3D_PIXELS_OUT);
 		req.hw_cycles = readl(gfx + AE350_G3D_CYCLES);
 
-		ae350_cache_inval_range((u32)(uintptr_t)ctx->color_cpu,
-					stride_bytes * req.height);
-		if (req.present_en == 1u)
+		if (req.present_en == 1u) {
+			/* Direct blit wrote to fb0; userspace does not read color_mmap. */
 			ae350_fb_inval_rect(fb, req.present_dst_x,
 					    req.present_dst_y + slot * fb->height,
 					    req.present_w, req.present_h);
+		} else {
+			ae350_cache_inval_range((u32)(uintptr_t)ctx->color_cpu,
+						stride_bytes * req.height);
+		}
 
 out_resume_2d:
 		spin_lock_irqsave(&fb->gfx_lock, irq_flags);

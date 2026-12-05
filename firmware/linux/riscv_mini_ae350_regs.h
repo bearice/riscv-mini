@@ -423,7 +423,7 @@ static inline int ae350_video_set_custom_mode(
  * use the S/U twins ucctlbeginaddr/ucctlcommand (0x80b/0x80c),
  * which require CCTL_SUEN (bit 8 of mcache_ctl) set by M-mode
  * firmware (BIOS runtime init). Command 1 = L1D_VA_WB clean. */
-static inline void ae350_cache_cctl_range(u32 addr, u32 bytes, u32 cmd)
+static inline void ae350_cache_cctl_range_nofence(u32 addr, u32 bytes, u32 cmd)
 {
 	u32 end;
 
@@ -434,7 +434,7 @@ static inline void ae350_cache_cctl_range(u32 addr, u32 bytes, u32 cmd)
 	asm volatile("" ::: "memory");
 	while (addr < end) {
 		unsigned long flags;
-		u32 batch = 64u;
+		u32 batch = 256u;
 
 		raw_local_irq_save(flags);
 		while (addr < end && batch--) {
@@ -446,6 +446,13 @@ static inline void ae350_cache_cctl_range(u32 addr, u32 bytes, u32 cmd)
 		}
 		raw_local_irq_restore(flags);
 	}
+}
+
+static inline void ae350_cache_cctl_range(u32 addr, u32 bytes, u32 cmd)
+{
+	if (!bytes)
+		return;
+	ae350_cache_cctl_range_nofence(addr, bytes, cmd);
 	asm volatile("fence" ::: "memory");
 }
 

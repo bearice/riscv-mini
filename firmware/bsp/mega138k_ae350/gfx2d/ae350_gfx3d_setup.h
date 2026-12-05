@@ -153,29 +153,40 @@ static inline int32_t ae350_g3d_ceil_int(float x) {
 
 /* Freestanding round-half-to-even matching Python int(round(x)) for fixed-point setup. */
 static inline int32_t ae350_g3d_round_i32(double x) {
+#if defined(__riscv) && defined(__riscv_flen) && (__riscv_flen >= 64)
+    int32_t r;
+    __asm__ ("fcvt.w.d %0, %1, rne" : "=r"(r) : "f"(x));
+    return r;
+#else
     if (x >= 2147483647.0) return 2147483647;
     if (x <= -2147483648.0) return (-2147483647 - 1);
     if (x >= 0.0) {
-        int64_t f = (int64_t)x;
+        int32_t f = (int32_t)x;
         double frac = x - (double)f;
         if (frac > 0.5 || (frac == 0.5 && (f & 1))) f++;
-        return (int32_t)f;
+        return f;
     } else {
-        int64_t f = (int64_t)x;
+        int32_t f = (int32_t)x;
         double frac = (double)f - x;
         if (frac > 0.5 || (frac == 0.5 && (f & 1))) f--;
-        return (int32_t)f;
+        return f;
     }
+#endif
 }
 
 static inline uint32_t ae350_g3d_round_u32(double x) {
+#if defined(__riscv) && defined(__riscv_flen) && (__riscv_flen >= 64)
+    uint32_t r;
+    __asm__ ("fcvt.wu.d %0, %1, rne" : "=r"(r) : "f"(x));
+    return r;
+#else
     if (x <= 0.0) return 0u;
     if (x >= 4294967295.0) return 0xFFFFFFFFu;
-    uint64_t f = (uint64_t)x;
+    uint32_t f = (uint32_t)x;
     double frac = x - (double)f;
     if (frac > 0.5 || (frac == 0.5 && (f & 1u))) f++;
-    if (f > 0xFFFFFFFFu) f = 0xFFFFFFFFu;
-    return (uint32_t)f;
+    return f;
+#endif
 }
 
 static inline void ae350_g3d_pack_rgb_q10_11(
@@ -317,11 +328,13 @@ typedef struct {
     float x0, y0, z0, r0, g0, b0, s0, t0, q0;
     float dzx, dzy, drx, dry, dgx, dgy, dbx, dby;
     float dsx, dsy, dtx, dty, dqx, dqy;
+    int32_t dz_dx_i;
+    uint32_t rgb_dx_lo, rgb_dx_hi;
+    uint32_t rgb_flat_lo, rgb_flat_hi;
+    int32_t ds_dx_i, dt_dx_i, dq_dx_i;
+    uint32_t w0_base, w14, w15;
     int clip_x0, clip_y0, clip_x1, clip_y1;
-    int is_tex, gouraud_en, persp_en;
-    int ov_z_cfg, ov_tex_cfg;
-    uint8_t z_cfg, alpha_const;
-    uint32_t tex_cfg;
+    int is_tex, gouraud_en;
 } Ae350G3dSetupCtx_;
 
 static inline int ae350_g3d_emit_seg_(
@@ -329,95 +342,97 @@ static inline int ae350_g3d_emit_seg_(
     int32_t y_start, int32_t y_end,
     float xa_l, float dxl, float xa_r, float dxr, float y_ref,
     int clamped_left) {
-    Ae350G3dTrapRaw t;
-    double yc = (double)y_start + 0.5;
-    int32_t k;
-    int32_t x_anchor;
+    uint32_t nwords = c->is_tex ? 32u : 16u;
+    uint32_t *w;
+    double yc;
+    int32_t xL_start, dxL_dy, xR_start, dxR_dy;
+    int32_t k, x_anchor;
+    double dx_a, dy_a, fk;
 
     if (y_end < y_start) return 0;
 
+    w = ae350_g3d_cmdbuf_alloc(b, nwords);
+    if (!w) return -1;
+
+    yc = (double)y_start + 0.5;
     if (clamped_left) {
-        t.xL_start = (int32_t)(((uint32_t)c->clip_x0 << 16) + 0xFFFFu);
-        t.dxL_dy = 0;
+        xL_start = (int32_t)(((uint32_t)c->clip_x0 << 16) + 0xFFFFu);
+        dxL_dy = 0;
         k = 0;
         x_anchor = c->clip_x0;
     } else {
         double xl_v = (double)xa_l + (yc - (double)y_ref) * (double)dxl - 0.5;
-        t.dxL_dy = ae350_g3d_round_i32((double)dxl * 65536.0);
-        t.xL_start = ae350_g3d_round_i32(xl_v * 65536.0) + 0xFFFF;
-        k = ae350_g3d_asr16(t.dxL_dy);
-        x_anchor = ae350_g3d_asr16(t.xL_start);
+        dxL_dy = ae350_g3d_round_i32((double)dxl * 65536.0);
+        xL_start = ae350_g3d_round_i32(xl_v * 65536.0) + 0xFFFF;
+        k = ae350_g3d_asr16(dxL_dy);
+        x_anchor = ae350_g3d_asr16(xL_start);
     }
 
-    double xr_v = (double)xa_r + (yc - (double)y_ref) * (double)dxr - 0.5;
-    t.dxR_dy = ae350_g3d_round_i32((double)dxr * 65536.0);
-    t.xR_start = ae350_g3d_round_i32(xr_v * 65536.0) - 1;
+    {
+        double xr_v = (double)xa_r + (yc - (double)y_ref) * (double)dxr - 0.5;
+        dxR_dy = ae350_g3d_round_i32((double)dxr * 65536.0);
+        xR_start = ae350_g3d_round_i32(xr_v * 65536.0) - 1;
+    }
 
-    double dx_a = ((double)x_anchor + 0.5) - (double)c->x0;
-    double dy_a = yc - (double)c->y0;
-    double fk = (double)k;
+    dx_a = ((double)x_anchor + 0.5) - (double)c->x0;
+    dy_a = yc - (double)c->y0;
+    fk = (double)k;
 
-    t.is_tex = (uint8_t)(c->is_tex != 0);
-    t.gouraud_en = (uint8_t)(c->gouraud_en != 0);
-    t.persp_en = (uint8_t)((c->is_tex && c->persp_en) ? 1u : 0u);
-    t.ov_z_cfg = (uint8_t)(c->ov_z_cfg != 0);
-    t.ov_tex_cfg = (uint8_t)((c->is_tex && c->ov_tex_cfg) ? 1u : 0u);
-    t.alpha_const = c->alpha_const;
-    t.z_cfg = c->z_cfg;
-    t.tex_cfg = c->tex_cfg;
-    t.y_start = (uint16_t)y_start;
-    t.y_count = (uint16_t)(y_end - y_start + 1);
-
-    t.z_init   = ae350_g3d_round_u32(((double)c->z0 + dx_a * c->dzx + dy_a * c->dzy) * 65536.0);
-    t.dz_dx    = ae350_g3d_round_i32((double)c->dzx * 65536.0);
-    t.dz_step0 = ae350_g3d_round_i32(((double)c->dzy + fk * (double)c->dzx) * 65536.0);
+    w[0] = c->w0_base
+         | (((uint32_t)y_start & 0xFFFu) << 8)
+         | (((uint32_t)(y_end - y_start + 1) & 0xFFFu) << 20);
+    w[1] = (uint32_t)xL_start;
+    w[2] = (uint32_t)dxL_dy;
+    w[3] = (uint32_t)xR_start;
+    w[4] = (uint32_t)dxR_dy;
+    w[5] = ae350_g3d_round_u32(((double)c->z0 + dx_a * c->dzx + dy_a * c->dzy) * 65536.0);
+    w[6] = (uint32_t)c->dz_dx_i;
+    w[7] = (uint32_t)ae350_g3d_round_i32(((double)c->dzy + fk * (double)c->dzx) * 65536.0);
 
     if (c->gouraud_en) {
-        t.r_init   = ae350_g3d_round_i32(((double)c->r0 + dx_a * c->drx + dy_a * c->dry) * 2048.0);
-        t.dr_dx    = ae350_g3d_round_i32((double)c->drx * 2048.0);
-        t.dr_step0 = ae350_g3d_round_i32(((double)c->dry + fk * (double)c->drx) * 2048.0);
-        t.g_init   = ae350_g3d_round_i32(((double)c->g0 + dx_a * c->dgx + dy_a * c->dgy) * 2048.0);
-        t.dg_dx    = ae350_g3d_round_i32((double)c->dgx * 2048.0);
-        t.dg_step0 = ae350_g3d_round_i32(((double)c->dgy + fk * (double)c->dgx) * 2048.0);
-        t.b_init   = ae350_g3d_round_i32(((double)c->b0 + dx_a * c->dbx + dy_a * c->dby) * 2048.0);
-        t.db_dx    = ae350_g3d_round_i32((double)c->dbx * 2048.0);
-        t.db_step0 = ae350_g3d_round_i32(((double)c->dby + fk * (double)c->dbx) * 2048.0);
+        int32_t r_init   = ae350_g3d_round_i32(((double)c->r0 + dx_a * c->drx + dy_a * c->dry) * 2048.0);
+        int32_t g_init   = ae350_g3d_round_i32(((double)c->g0 + dx_a * c->dgx + dy_a * c->dgy) * 2048.0);
+        int32_t b_init   = ae350_g3d_round_i32(((double)c->b0 + dx_a * c->dbx + dy_a * c->dby) * 2048.0);
+        int32_t dr_step0 = ae350_g3d_round_i32(((double)c->dry + fk * (double)c->drx) * 2048.0);
+        int32_t dg_step0 = ae350_g3d_round_i32(((double)c->dgy + fk * (double)c->dgx) * 2048.0);
+        int32_t db_step0 = ae350_g3d_round_i32(((double)c->dby + fk * (double)c->dbx) * 2048.0);
+        ae350_g3d_pack_rgb_q10_11(r_init, g_init, b_init, &w[8], &w[9]);
+        w[10] = c->rgb_dx_lo;
+        w[11] = c->rgb_dx_hi;
+        ae350_g3d_pack_rgb_q10_11(dr_step0, dg_step0, db_step0, &w[12], &w[13]);
     } else {
-        t.r_init   = ae350_g3d_round_i32((double)c->r0 * 2048.0);
-        t.dr_dx = 0; t.dr_step0 = 0;
-        t.g_init   = ae350_g3d_round_i32((double)c->g0 * 2048.0);
-        t.dg_dx = 0; t.dg_step0 = 0;
-        t.b_init   = ae350_g3d_round_i32((double)c->b0 * 2048.0);
-        t.db_dx = 0; t.db_step0 = 0;
+        w[8]  = c->rgb_flat_lo;
+        w[9]  = c->rgb_flat_hi;
+        w[10] = 0u;
+        w[11] = 0u;
+        w[12] = 0u;
+        w[13] = 0u;
     }
+
+    w[14] = c->w14;
+    w[15] = c->w15;
 
     if (c->is_tex) {
-        t.s_init   = ae350_g3d_round_i32(((double)c->s0 + dx_a * c->dsx + dy_a * c->dsy) * 1048576.0);
-        t.ds_dx    = ae350_g3d_round_i32((double)c->dsx * 1048576.0);
-        t.ds_step0 = ae350_g3d_round_i32(((double)c->dsy + fk * (double)c->dsx) * 1048576.0);
-        t.t_init   = ae350_g3d_round_i32(((double)c->t0 + dx_a * c->dtx + dy_a * c->dty) * 1048576.0);
-        t.dt_dx    = ae350_g3d_round_i32((double)c->dtx * 1048576.0);
-        t.dt_step0 = ae350_g3d_round_i32(((double)c->dty + fk * (double)c->dtx) * 1048576.0);
-        t.q_init   = ae350_g3d_round_u32(((double)c->q0 + dx_a * c->dqx + dy_a * c->dqy) * 1073741824.0);
-        t.dq_dx    = ae350_g3d_round_i32((double)c->dqx * 1073741824.0);
-        t.dq_step0 = ae350_g3d_round_i32(((double)c->dqy + fk * (double)c->dqx) * 1073741824.0);
-    } else {
-        t.s_init = t.ds_dx = t.ds_step0 = 0;
-        t.t_init = t.dt_dx = t.dt_step0 = 0;
-        t.q_init = 0x40000000u; t.dq_dx = t.dq_step0 = 0;
+        w[16] = (uint32_t)ae350_g3d_round_i32(((double)c->s0 + dx_a * c->dsx + dy_a * c->dsy) * 1048576.0);
+        w[17] = (uint32_t)c->ds_dx_i;
+        w[18] = (uint32_t)ae350_g3d_round_i32(((double)c->dsy + fk * (double)c->dsx) * 1048576.0);
+        w[19] = (uint32_t)ae350_g3d_round_i32(((double)c->t0 + dx_a * c->dtx + dy_a * c->dty) * 1048576.0);
+        w[20] = (uint32_t)c->dt_dx_i;
+        w[21] = (uint32_t)ae350_g3d_round_i32(((double)c->dty + fk * (double)c->dtx) * 1048576.0);
+        w[22] = ae350_g3d_round_u32(((double)c->q0 + dx_a * c->dqx + dy_a * c->dqy) * 1073741824.0);
+        w[23] = (uint32_t)c->dq_dx_i;
+        w[24] = (uint32_t)ae350_g3d_round_i32(((double)c->dqy + fk * (double)c->dqx) * 1073741824.0);
+        w[25] = 0u; w[26] = 0u; w[27] = 0u; w[28] = 0u;
+        w[29] = 0u; w[30] = 0u; w[31] = 0u;
     }
-
-    return ae350_g3d_emit_trap_raw(b, &t);
+    return 0;
 }
 
-static inline int ae350_g3d_emit_span_(
+static inline int ae350_g3d_emit_span_clipped_(
     Ae350G3dCmdBuf *b, const Ae350G3dSetupCtx_ *c,
-    float ya, float yb, float xal, float dxl, float xar, float dxr,
+    int32_t ys, int32_t ye,
+    float ya, float xal, float dxl, float xar, float dxr,
     int fast_path) {
-    int32_t ys = ae350_g3d_ceil_int(ya - 0.5f);
-    int32_t ye = ae350_g3d_ceil_int(yb - 0.5f) - 1;
-    if (ys < c->clip_y0) ys = c->clip_y0;
-    if (ye > c->clip_y1 - 1) ye = c->clip_y1 - 1;
     if (ye < ys) return 0;
 
     if (fast_path) {
@@ -495,8 +510,21 @@ static inline int ae350_g3d_emit_triangle(
     float dy02 = p2->y - p0->y;
     if (dy02 <= 1e-6f) return 0;
 
+    int32_t ys_top = ae350_g3d_ceil_int(p0->y - 0.5f);
+    int32_t y_mid_ceil = ae350_g3d_ceil_int(p1->y - 0.5f);
+    int32_t ye_bot = ae350_g3d_ceil_int(p2->y - 0.5f) - 1;
+    int32_t ys_all = (ys_top < clip_y0) ? clip_y0 : ys_top;
+    int32_t ye_all = (ye_bot > clip_y1 - 1) ? (clip_y1 - 1) : ye_bot;
+    if (ye_all < ys_all) return 0;
+
     Ae350G3dSetupCtx_ ctx;
     float inv_a = 1.0f / area;
+    int persp = (is_tex && persp_en) ? 1 : 0;
+    uint32_t op = is_tex ? AE350_G3D_CMD_TRAP_TEX : AE350_G3D_CMD_TRAP_RGB;
+    uint32_t flags = (gouraud_en ? AE350_G3D_TRAP_GOURAUD : 0u)
+                   | (persp ? AE350_G3D_TRAP_PERSP : 0u)
+                   | (ov_z_cfg ? AE350_G3D_TRAP_OV_Z : 0u)
+                   | ((is_tex && ov_tex_cfg) ? AE350_G3D_TRAP_OV_TEX : 0u);
 
     ctx.clip_x0 = clip_x0;
     ctx.clip_y0 = clip_y0;
@@ -504,12 +532,9 @@ static inline int ae350_g3d_emit_triangle(
     ctx.clip_y1 = clip_y1;
     ctx.is_tex = is_tex;
     ctx.gouraud_en = gouraud_en;
-    ctx.persp_en = (is_tex && persp_en) ? 1 : 0;
-    ctx.ov_z_cfg = ov_z_cfg;
-    ctx.ov_tex_cfg = ov_tex_cfg;
-    ctx.z_cfg = z_cfg;
-    ctx.tex_cfg = tex_cfg;
-    ctx.alpha_const = v2_in->a;
+    ctx.w0_base = op | (flags << 4);
+    ctx.w14 = ((uint32_t)z_cfg & 0x3Fu) | ((uint32_t)v2_in->a << 24);
+    ctx.w15 = is_tex ? (tex_cfg & 0x1FFFFFFu) : 0u;
     ctx.x0 = p0->x;
     ctx.y0 = p0->y;
     ctx.z0 = p0->z;
@@ -518,6 +543,7 @@ static inline int ae350_g3d_emit_triangle(
         float dz1 = p1->z - p0->z, dz2 = p2->z - p0->z;
         ctx.dzx = (dz1 * dy2 - dz2 * dy1) * inv_a;
         ctx.dzy = (dx1 * dz2 - dx2 * dz1) * inv_a;
+        ctx.dz_dx_i = ae350_g3d_round_i32((double)ctx.dzx * 65536.0);
     }
 
     if (gouraud_en) {
@@ -531,24 +557,32 @@ static inline int ae350_g3d_emit_triangle(
         ctx.dgy = (dx1 * dg2 - dx2 * dg1) * inv_a;
         ctx.dbx = (db1 * dy2 - db2 * dy1) * inv_a;
         ctx.dby = (dx1 * db2 - dx2 * db1) * inv_a;
+        ae350_g3d_pack_rgb_q10_11(
+            ae350_g3d_round_i32((double)ctx.drx * 2048.0),
+            ae350_g3d_round_i32((double)ctx.dgx * 2048.0),
+            ae350_g3d_round_i32((double)ctx.dbx * 2048.0),
+            &ctx.rgb_dx_lo, &ctx.rgb_dx_hi);
     } else {
-        ctx.r0 = v2_in->r; ctx.g0 = v2_in->g; ctx.b0 = v2_in->b;
-        ctx.drx = ctx.dry = ctx.dgx = ctx.dgy = ctx.dbx = ctx.dby = 0.0f;
+        ae350_g3d_pack_rgb_q10_11(
+            ae350_g3d_round_i32((double)v2_in->r * 2048.0),
+            ae350_g3d_round_i32((double)v2_in->g * 2048.0),
+            ae350_g3d_round_i32((double)v2_in->b * 2048.0),
+            &ctx.rgb_flat_lo, &ctx.rgb_flat_hi);
     }
 
     if (is_tex) {
         float tw = (float)tex_w, th = (float)tex_h;
         float q0 = 1.0f, q1 = 1.0f, q2 = 1.0f;
-        if (ctx.persp_en) {
+        if (persp) {
             float w0 = (p0->w > 1e-6f) ? p0->w : 1e-6f;
             float w1 = (p1->w > 1e-6f) ? p1->w : 1e-6f;
             float w2 = (p2->w > 1e-6f) ? p2->w : 1e-6f;
             float wmin = w0;
             if (w1 < wmin) wmin = w1;
             if (w2 < wmin) wmin = w2;
-            q0 = wmin / w0;
-            q1 = wmin / w1;
-            q2 = wmin / w2;
+            q0 = (w0 == wmin) ? 1.0f : (wmin / w0);
+            q1 = (w1 == wmin) ? 1.0f : (wmin / w1);
+            q2 = (w2 == wmin) ? 1.0f : (wmin / w2);
         }
         float s0 = p0->u * tw * q0, s1 = p1->u * tw * q1, s2 = p2->u * tw * q2;
         float t0 = p0->v * th * q0, t1 = p1->v * th * q1, t2 = p2->v * th * q2;
@@ -556,22 +590,23 @@ static inline int ae350_g3d_emit_triangle(
         {
             float ds1 = s1 - s0, ds2 = s2 - s0;
             float dt1 = t1 - t0, dt2 = t2 - t0;
-            float dq1 = q1 - q0, dq2 = q2 - q0;
             ctx.dsx = (ds1 * dy2 - ds2 * dy1) * inv_a;
             ctx.dsy = (dx1 * ds2 - dx2 * ds1) * inv_a;
             ctx.dtx = (dt1 * dy2 - dt2 * dy1) * inv_a;
             ctx.dty = (dx1 * dt2 - dx2 * dt1) * inv_a;
-            if (ctx.persp_en) {
+            ctx.ds_dx_i = ae350_g3d_round_i32((double)ctx.dsx * 1048576.0);
+            ctx.dt_dx_i = ae350_g3d_round_i32((double)ctx.dtx * 1048576.0);
+            if (persp) {
+                float dq1 = q1 - q0, dq2 = q2 - q0;
                 ctx.dqx = (dq1 * dy2 - dq2 * dy1) * inv_a;
                 ctx.dqy = (dx1 * dq2 - dx2 * dq1) * inv_a;
+                ctx.dq_dx_i = ae350_g3d_round_i32((double)ctx.dqx * 1073741824.0);
             } else {
                 ctx.dqx = 0.0f;
                 ctx.dqy = 0.0f;
+                ctx.dq_dx_i = 0;
             }
         }
-    } else {
-        ctx.s0 = ctx.t0 = 0.0f; ctx.q0 = 1.0f;
-        ctx.dsx = ctx.dsy = ctx.dtx = ctx.dty = ctx.dqx = ctx.dqy = 0.0f;
     }
 
     int fast_path = (min_x >= (float)clip_x0 + 0.51f) ? 1 : 0;
@@ -580,21 +615,27 @@ static inline int ae350_g3d_emit_triangle(
     int left_is_mid = (p1->x < x_mid) ? 1 : 0;
 
     if (p1->y - p0->y > 1e-6f) {
-        float dx01 = (p1->x - p0->x) / (p1->y - p0->y);
-        float dxl = left_is_mid ? dx01 : dx02;
-        float dxr = left_is_mid ? dx02 : dx01;
-        if (ae350_g3d_emit_span_(b, &ctx, p0->y, p1->y, p0->x, dxl, p0->x, dxr, fast_path)) {
-            return -1;
+        int32_t ye_top = (y_mid_ceil - 1 > clip_y1 - 1) ? (clip_y1 - 1) : (y_mid_ceil - 1);
+        if (ye_top >= ys_all) {
+            float dx01 = (p1->x - p0->x) / (p1->y - p0->y);
+            float dxl = left_is_mid ? dx01 : dx02;
+            float dxr = left_is_mid ? dx02 : dx01;
+            if (ae350_g3d_emit_span_clipped_(b, &ctx, ys_all, ye_top, p0->y, p0->x, dxl, p0->x, dxr, fast_path)) {
+                return -1;
+            }
         }
     }
     if (p2->y - p1->y > 1e-6f) {
-        float dx12 = (p2->x - p1->x) / (p2->y - p1->y);
-        float xal = left_is_mid ? p1->x : x_mid;
-        float dxl = left_is_mid ? dx12 : dx02;
-        float xar = left_is_mid ? x_mid : p1->x;
-        float dxr = left_is_mid ? dx02 : dx12;
-        if (ae350_g3d_emit_span_(b, &ctx, p1->y, p2->y, xal, dxl, xar, dxr, fast_path)) {
-            return -1;
+        int32_t ys_bot = (y_mid_ceil < clip_y0) ? clip_y0 : y_mid_ceil;
+        if (ye_all >= ys_bot) {
+            float dx12 = (p2->x - p1->x) / (p2->y - p1->y);
+            float xal = left_is_mid ? p1->x : x_mid;
+            float dxl = left_is_mid ? dx12 : dx02;
+            float xar = left_is_mid ? x_mid : p1->x;
+            float dxr = left_is_mid ? dx02 : dx12;
+            if (ae350_g3d_emit_span_clipped_(b, &ctx, ys_bot, ye_all, p1->y, xal, dxl, xar, dxr, fast_path)) {
+                return -1;
+            }
         }
     }
     return 0;

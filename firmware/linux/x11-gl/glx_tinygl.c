@@ -14,6 +14,7 @@
 #include <sys/ipc.h>
 #include <sys/mman.h>
 #include <sys/shm.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <X11/Xlib.h>
@@ -27,8 +28,9 @@
 #include "ae350_gfx3d_setup.h"
 #include "ae350_gfx3d_uapi.h"
 
-#define AE350_PRESENT_X11    0
-#define AE350_PRESENT_DIRECT 1
+#define AE350_PRESENT_X11      0
+#define AE350_PRESENT_DIRECT   1
+#define AE350_PRESENT_X11_COPY 2
 
 struct __GLXcontextRec {
 	Display *dpy;
@@ -60,7 +62,32 @@ struct __GLXcontextRec {
 	unsigned long last_pixels_out;
 	unsigned long last_hw_cycles;
 	int submit_err_logged;
+	Display *mon_dpy;
+	Window mon_drawable;
+	Window mon_top;
+	int cached_rx;
+	int cached_ry;
+	int cached_coords_ok;
+	int cached_unobstructed;
+	int mon_dirty;
+	int profile_en;
+	uint64_t prof_setup_us;
+	uint64_t prof_ioctl_us;
+	uint64_t prof_xcheck_us;
+	uint64_t prof_copy_us;
+	uint64_t prof_tris;
+	uint64_t prof_cmd_bytes;
+	uint32_t prof_submits;
+	uint32_t prof_direct_hits;
+	uint32_t prof_copy_hits;
 };
+
+static inline uint64_t prof_now_us(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+}
 
 static GLXContext g_cur_ctx = NULL;
 static volatile int g_xerr_seen = 0;
@@ -137,11 +164,20 @@ static int hw_submit_cmdlist(GLXContext ctx, int present_direct, int dst_x, int 
 		sub.present_w = (uint32_t)ctx->width;
 		sub.present_h = (uint32_t)ctx->height;
 	}
-	if (ioctl(ctx->gfx_fd, AE350_GFX3D_IOC_SUBMIT_CMDLIST, &sub) == 0) {
-		ctx->last_pixels_out += sub.pixels_out;
-		ctx->last_hw_cycles += sub.hw_cycles;
-		ctx->cb.used_words = 0u;
-		return 0;
+	{
+		uint64_t t0 = ctx->profile_en ? prof_now_us() : 0;
+		int rc = ioctl(ctx->gfx_fd, AE350_GFX3D_IOC_SUBMIT_CMDLIST, &sub);
+		if (ctx->profile_en) {
+			ctx->prof_ioctl_us += prof_now_us() - t0;
+			ctx->prof_cmd_bytes += bytes;
+			ctx->prof_submits++;
+		}
+		if (rc == 0) {
+			ctx->last_pixels_out += sub.pixels_out;
+			ctx->last_hw_cycles += sub.hw_cycles;
+			ctx->cb.used_words = 0u;
+			return 0;
+		}
 	}
 	{
 		int err = errno;
@@ -213,17 +249,25 @@ static void hw_draw_tri(ZBuffer *zb, const ZBufferPoint *p0,
 	GLXContext ctx = g_cur_ctx;
 	Ae350G3dVert v0, v1, v2;
 	uint8_t z_cfg;
+	uint64_t t0 = 0;
 
 	if (!ctx || !ctx->hw_mode || ctx->gfx_fd < 0)
 		return;
+	if (ctx->profile_en) {
+		t0 = prof_now_us();
+		ctx->prof_tris++;
+	}
 	hw_ensure_space(ctx, 256u);
 
 	v0.x = p0->sx; v0.y = p0->sy; v0.z = p0->fz;
 	v1.x = p1->sx; v1.y = p1->sy; v1.z = p1->fz;
 	v2.x = p2->sx; v2.y = p2->sy; v2.z = p2->fz;
-	v0.u = p0->u;  v0.v = p0->v;  v0.w = p0->w;  v0.a = 0xFFu;
-	v1.u = p1->u;  v1.v = p1->v;  v1.w = p1->w;  v1.a = 0xFFu;
-	v2.u = p2->u;  v2.v = p2->v;  v2.w = p2->w;  v2.a = 0xFFu;
+	if (use_tex) {
+		v0.u = p0->u;  v0.v = p0->v;  v0.w = p0->w;
+		v1.u = p1->u;  v1.v = p1->v;  v1.w = p1->w;
+		v2.u = p2->u;  v2.v = p2->v;  v2.w = p2->w;
+	}
+	v2.a = 0xFFu;
 
 	if (use_tex && zb->tex_env_replace) {
 		v0.r = v0.g = v0.b = 255.0f;
@@ -267,6 +311,8 @@ static void hw_draw_tri(ZBuffer *zb, const ZBufferPoint *p0,
 			1, z_cfg,
 			use_tex ? 1 : 0, use_tex ? ctx->tex_cfg_cached : 0u);
 	}
+	if (ctx->profile_en)
+		ctx->prof_setup_us += prof_now_us() - t0;
 }
 
 static void release_surface(GLXContext ctx)
@@ -440,8 +486,16 @@ GLXContext glXCreateContext(Display *dpy, XVisualInfo *vis,
 	ctx->visual = vis->visual;
 	ctx->depth = vis->depth;
 	ctx->gfx_fd = -1;
-	ctx->present_mode = (pres_env && strcmp(pres_env, "direct") == 0) ?
-		AE350_PRESENT_DIRECT : AE350_PRESENT_X11;
+	{
+		const char *prof_env = getenv("AE350_GL_PROFILE");
+		ctx->profile_en = (prof_env && strcmp(prof_env, "1") == 0) ? 1 : 0;
+	}
+	if (pres_env && strcmp(pres_env, "direct") == 0)
+		ctx->present_mode = AE350_PRESENT_DIRECT;
+	else if (pres_env && (strcmp(pres_env, "x11-copy") == 0 || strcmp(pres_env, "copy") == 0))
+		ctx->present_mode = AE350_PRESENT_X11_COPY;
+	else
+		ctx->present_mode = AE350_PRESENT_X11;
 
 	if (env && strcmp(env, "0") == 0)
 		want_hw = 0;
@@ -479,6 +533,9 @@ GLXContext glXCreateContext(Display *dpy, XVisualInfo *vis,
 			}
 		}
 	}
+	if (ctx->hw_mode)
+		ctx->mon_dpy = XOpenDisplay(DisplayString(dpy));
+	ctx->mon_dirty = 1;
 	return ctx;
 }
 
@@ -487,6 +544,21 @@ void glXDestroyContext(Display *dpy, GLXContext ctx)
 	(void)dpy;
 	if (!ctx)
 		return;
+	if (ctx->profile_en) {
+		fprintf(stderr,
+			"AE350_GL_PROFILE tris=%llu submits=%u cmd_bytes=%llu "
+			"setup_ms=%.2f ioctl_ms=%.2f xcheck_ms=%.2f copy_ms=%.2f "
+			"direct=%u copy=%u\n",
+			(unsigned long long)ctx->prof_tris,
+			ctx->prof_submits,
+			(unsigned long long)ctx->prof_cmd_bytes,
+			(double)ctx->prof_setup_us / 1000.0,
+			(double)ctx->prof_ioctl_us / 1000.0,
+			(double)ctx->prof_xcheck_us / 1000.0,
+			(double)ctx->prof_copy_us / 1000.0,
+			ctx->prof_direct_hits,
+			ctx->prof_copy_hits);
+	}
 	if (g_cur_ctx == ctx)
 		g_cur_ctx = NULL;
 	release_surface(ctx);
@@ -496,6 +568,10 @@ void glXDestroyContext(Display *dpy, GLXContext ctx)
 	}
 	free(ctx->cmd_staging);
 	ctx->cmd_staging = NULL;
+	if (ctx->mon_dpy) {
+		XCloseDisplay(ctx->mon_dpy);
+		ctx->mon_dpy = NULL;
+	}
 	if (ctx->gfx_fd >= 0)
 		close(ctx->gfx_fd);
 	free(ctx);
@@ -570,6 +646,183 @@ static void copy_hw_color_to_surface(GLXContext ctx)
 	}
 }
 
+static Window find_top_ancestor(Display *dpy, Window root, Window w)
+{
+	Window cur = w, r = None, parent = None;
+	Window *children = NULL;
+	unsigned int nchildren = 0;
+
+	if (!XQueryTree(dpy, cur, &r, &parent, &children, &nchildren))
+		return None;
+	if (children)
+		XFree(children);
+	while (parent != None && parent != root) {
+		cur = parent;
+		children = NULL;
+		nchildren = 0;
+		if (!XQueryTree(dpy, cur, &r, &parent, &children, &nchildren))
+			return None;
+		if (children)
+			XFree(children);
+	}
+	return (parent == root) ? cur : None;
+}
+
+static int drawable_is_unobstructed(Display *dpy, Window root,
+				      GLXDrawable drawable,
+				      int rx, int ry, int w, int h,
+				      Window *top_out)
+{
+	Window cur = (Window)drawable;
+	Window top = None;
+	Window r = None, parent = None;
+	Window *children = NULL;
+	unsigned int nchildren = 0;
+	XWindowAttributes attr;
+	int rx2 = rx + w, ry2 = ry + h;
+	unsigned int i;
+	int found_top = 0;
+
+	if (top_out)
+		*top_out = None;
+	/* Drawable itself must be viewable and have no viewable child overlays. */
+	if (!XGetWindowAttributes(dpy, cur, &attr) || attr.map_state != IsViewable)
+		return 0;
+	if (!XQueryTree(dpy, cur, &r, &parent, &children, &nchildren))
+		return 0;
+	for (i = 0; i < nchildren; i++) {
+		XWindowAttributes ca;
+		if (XGetWindowAttributes(dpy, children[i], &ca) &&
+		    ca.map_state == IsViewable) {
+			XFree(children);
+			return 0;
+		}
+	}
+	if (children)
+		XFree(children);
+
+	/* Walk up to top-level ancestor directly under root (handles reparenting WMs). */
+	while (parent != None && parent != root) {
+		cur = parent;
+		children = NULL;
+		nchildren = 0;
+		if (!XQueryTree(dpy, cur, &r, &parent, &children, &nchildren))
+			return 0;
+		if (children)
+			XFree(children);
+	}
+	if (parent != root)
+		return 0;
+	top = cur;
+	if (top_out)
+		*top_out = top;
+
+	/* Check all top-level windows stacked above 'top' for bounding-box overlap. */
+	children = NULL;
+	nchildren = 0;
+	if (!XQueryTree(dpy, root, &r, &parent, &children, &nchildren))
+		return 0;
+	for (i = 0; i < nchildren; i++) {
+		if (!found_top) {
+			if (children[i] == top)
+				found_top = 1;
+			continue;
+		}
+		if (XGetWindowAttributes(dpy, children[i], &attr) &&
+		    attr.map_state == IsViewable) {
+			int wx0 = attr.x;
+			int wy0 = attr.y;
+			int wx1 = wx0 + attr.width + 2 * attr.border_width;
+			int wy1 = wy0 + attr.height + 2 * attr.border_width;
+			if (wx0 < rx2 && wx1 > rx && wy0 < ry2 && wy1 > ry) {
+				XFree(children);
+				return 0;
+			}
+		}
+	}
+	if (children)
+		XFree(children);
+	return found_top;
+}
+
+static void mon_refresh_present_state(GLXContext ctx, Display *dpy,
+				      GLXDrawable drawable)
+{
+	Display *md = ctx->mon_dpy ? ctx->mon_dpy : dpy;
+	Window root = RootWindow(md, ctx->screen);
+	Window child = None;
+	Window top = None;
+	int rx = 0, ry = 0;
+
+	ctx->cached_coords_ok = 0;
+	ctx->cached_unobstructed = 0;
+	if (XTranslateCoordinates(md, (Window)drawable, root,
+				  0, 0, &rx, &ry, &child) &&
+	    rx >= 0 && ry >= 0 &&
+	    (uint32_t)rx + (uint32_t)ctx->width <= ctx->fb_width &&
+	    (uint32_t)ry + (uint32_t)ctx->height <= ctx->fb_height) {
+		ctx->cached_rx = rx;
+		ctx->cached_ry = ry;
+		ctx->cached_coords_ok = 1;
+		if (ctx->present_mode == AE350_PRESENT_DIRECT) {
+			ctx->cached_unobstructed = 1;
+			top = find_top_ancestor(md, root, (Window)drawable);
+		} else {
+			ctx->cached_unobstructed = drawable_is_unobstructed(
+				md, root, drawable, rx, ry,
+				ctx->width, ctx->height, &top);
+		}
+	} else {
+		top = find_top_ancestor(md, root, (Window)drawable);
+	}
+
+	if (ctx->mon_dpy) {
+		if (ctx->mon_drawable != (Window)drawable) {
+			XSelectInput(ctx->mon_dpy, (Window)drawable,
+				     VisibilityChangeMask | StructureNotifyMask);
+			ctx->mon_drawable = (Window)drawable;
+		}
+		if (top != None && top != (Window)drawable && top != ctx->mon_top) {
+			XSelectInput(ctx->mon_dpy, top, StructureNotifyMask);
+			ctx->mon_top = top;
+		}
+		XFlush(ctx->mon_dpy);
+	}
+	ctx->mon_dirty = 0;
+}
+
+static void mon_poll_present_state(GLXContext ctx, Display *dpy,
+				   GLXDrawable drawable)
+{
+	int need_refresh = ctx->mon_dirty || (ctx->mon_drawable != (Window)drawable);
+
+	if (!ctx->mon_dpy) {
+		mon_refresh_present_state(ctx, dpy, drawable);
+		return;
+	}
+	if (!need_refresh) {
+		while (XEventsQueued(ctx->mon_dpy, QueuedAfterReading) > 0) {
+			XEvent ev;
+			XNextEvent(ctx->mon_dpy, &ev);
+			if (ev.type == VisibilityNotify &&
+			    ev.xvisibility.window == ctx->mon_drawable) {
+				if (ctx->present_mode != AE350_PRESENT_DIRECT) {
+					ctx->cached_unobstructed =
+						(ev.xvisibility.state == VisibilityUnobscured) ? 1 : 0;
+				}
+			} else if (ev.type == ConfigureNotify ||
+				   ev.type == ReparentNotify ||
+				   ev.type == MapNotify ||
+				   ev.type == UnmapNotify ||
+				   ev.type == GravityNotify) {
+				need_refresh = 1;
+			}
+		}
+	}
+	if (need_refresh)
+		mon_refresh_present_state(ctx, dpy, drawable);
+}
+
 void glXSwapBuffers(Display *dpy, GLXDrawable drawable)
 {
 	GLXContext ctx = g_cur_ctx;
@@ -577,22 +830,37 @@ void glXSwapBuffers(Display *dpy, GLXDrawable drawable)
 	if (!ctx || !ctx->ximg)
 		return;
 	if (ctx->hw_mode && ctx->gfx_fd >= 0 && ctx->color_mmap) {
-		if (ctx->present_mode == AE350_PRESENT_DIRECT &&
+		if (ctx->present_mode != AE350_PRESENT_X11_COPY &&
 		    ctx->fb_format == 0u) {
-			Window child = None;
-			int rx = 0, ry = 0;
-			if (XTranslateCoordinates(dpy, drawable,
-						  RootWindow(dpy, ctx->screen),
-						  0, 0, &rx, &ry, &child) &&
-			    rx >= 0 && ry >= 0 &&
-			    (uint32_t)rx + (uint32_t)ctx->width <= ctx->fb_width &&
-			    (uint32_t)ry + (uint32_t)ctx->height <= ctx->fb_height) {
-				if (hw_submit_cmdlist(ctx, 1, rx, ry) == 0)
-					return;
+			uint64_t tx0 = ctx->profile_en ? prof_now_us() : 0;
+			mon_poll_present_state(ctx, dpy, drawable);
+			if (ctx->profile_en)
+				ctx->prof_xcheck_us += prof_now_us() - tx0;
+			if (ctx->cached_coords_ok && ctx->cached_unobstructed &&
+			    hw_submit_cmdlist(ctx, 1, ctx->cached_rx, ctx->cached_ry) == 0) {
+				if (ctx->profile_en)
+					ctx->prof_direct_hits++;
+				return;
 			}
 		}
 		hw_submit_cmdlist(ctx, 0, 0, 0);
-		copy_hw_color_to_surface(ctx);
+		{
+			uint64_t tc0 = ctx->profile_en ? prof_now_us() : 0;
+			copy_hw_color_to_surface(ctx);
+			if (ctx->use_shm) {
+				XShmPutImage(dpy, drawable, ctx->gc, ctx->ximg, 0, 0, 0, 0,
+					     (unsigned)ctx->width, (unsigned)ctx->height, False);
+			} else {
+				XPutImage(dpy, drawable, ctx->gc, ctx->ximg, 0, 0, 0, 0,
+					  (unsigned)ctx->width, (unsigned)ctx->height);
+			}
+			XSync(dpy, False);
+			if (ctx->profile_en) {
+				ctx->prof_copy_us += prof_now_us() - tc0;
+				ctx->prof_copy_hits++;
+			}
+		}
+		return;
 	} else if (ctx->sw_pbuf) {
 		convert_pbuf_to_ximg(ctx->ximg, ctx->sw_pbuf, ctx->width, ctx->height);
 	}
