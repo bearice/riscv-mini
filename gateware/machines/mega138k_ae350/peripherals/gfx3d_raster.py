@@ -186,6 +186,18 @@ class TrapRasterizer(Module):
             ),
         ]
 
+        # xL/xR/y_cur only change in the start cycle and ROW_STEP1, and
+        # ROW_CHK_PREP always follows a quiet cycle (ROW_PRE / ROW_STEP2), so
+        # the intersection can be registered free-running.
+        vis_x0_q = Signal(12, reset_less=True)
+        vis_x1_q = Signal(12, reset_less=True)
+        row_empty_q = Signal(reset_less=True)
+        self.sync += [
+            vis_x0_q.eq(vis_x0_c),
+            vis_x1_q.eq(vis_x1_c),
+            row_empty_q.eq(row_empty_c),
+        ]
+
         # Output conversions
         r_u8, r_comb = _round_clamp_u8_q10_11(cur_r)
         g_u8, g_comb = _round_clamp_u8_q10_11(cur_g)
@@ -242,6 +254,17 @@ class TrapRasterizer(Module):
         ):
             _rsig.attr.add(("syn_preserve", 1))
 
+        # step_ok[ch] == WALK & ~x_at_end_r, registered per attribute channel
+        # so the walk step CE is a local ``ready & step_ok`` (see WALK).
+        step_ok = {ch: Signal(reset=0, name=f"g3d_step_ok_{ch}") for ch in "zrgbstq"}
+        for _s in step_ok.values():
+            _s.attr.add(("syn_preserve", 1))
+            _s.attr.add(("syn_maxfan", 24))
+        step_ok_set = Signal()      # ROW_SYNC -> WALK
+        step_ok_set_v = Signal()
+        step_ok_upd = Signal()      # WALK step accepted
+        step_ok_upd_v = Signal()
+        step_ok_hold = Signal()     # WALK stalled
         cur_load_en = Signal()
         cur_load_en.attr.add(("syn_maxfan", 16))
         cur_step_en = Signal()
@@ -276,13 +299,13 @@ class TrapRasterizer(Module):
             cur_load_s.eq(cur_load_en),
             cur_load_t.eq(cur_load_en),
             cur_load_q.eq(cur_load_en),
-            cur_ce_z.eq(cur_load_en | cur_step_en),
-            cur_ce_r.eq(cur_load_en | cur_step_en),
-            cur_ce_g.eq(cur_load_en | cur_step_en),
-            cur_ce_b.eq(cur_load_en | cur_step_en),
-            cur_ce_s.eq((cur_load_en | cur_step_en) & self.is_tex),
-            cur_ce_t.eq((cur_load_en | cur_step_en) & self.is_tex),
-            cur_ce_q.eq((cur_load_en | cur_step_en) & self.is_tex),
+            cur_ce_z.eq(cur_load_en | (self.ready & step_ok["z"])),
+            cur_ce_r.eq(cur_load_en | (self.ready & step_ok["r"])),
+            cur_ce_g.eq(cur_load_en | (self.ready & step_ok["g"])),
+            cur_ce_b.eq(cur_load_en | (self.ready & step_ok["b"])),
+            cur_ce_s.eq((cur_load_en | (self.ready & step_ok["s"])) & self.is_tex),
+            cur_ce_t.eq((cur_load_en | (self.ready & step_ok["t"])) & self.is_tex),
+            cur_ce_q.eq((cur_load_en | (self.ready & step_ok["q"])) & self.is_tex),
         ]
         self.sync += [
             row_ce_z_q.eq(row_ce_comb),
@@ -349,6 +372,16 @@ class TrapRasterizer(Module):
             ),
         ]
 
+        self.sync += [
+            If(step_ok_set,
+                *[s.eq(step_ok_set_v) for s in step_ok.values()],
+            ).Elif(step_ok_upd,
+                *[s.eq(step_ok_upd_v) for s in step_ok.values()],
+            ).Elif(~step_ok_hold,
+                *[s.eq(0) for s in step_ok.values()],
+            )
+        ]
+
         carry_sum = Signal(17)
         self.comb += carry_sum.eq(
             Cat(xL[0:16], Constant(0, 1)) + Cat(self.dxL_dy[0:16], Constant(0, 1))
@@ -371,9 +404,16 @@ class TrapRasterizer(Module):
                     NextValue(xL, self.xL_init),
                     NextValue(xR, self.xR_init),
                     row_load_init.eq(1),
-                    NextState("ROW_CHK_PREP"),
+                    NextState("ROW_PRE"),
                 ),
             ),
+        )
+
+        fsm.act("ROW_PRE",
+            self.done.eq(0),
+            self.valid_out.eq(0),
+            self.row_sync_req.eq(0),
+            NextState("ROW_CHK_PREP"),
         )
 
         fsm.act("ROW_CHK_PREP",
@@ -383,10 +423,9 @@ class TrapRasterizer(Module):
             If(fb_empty_r,
                 NextState("DONE"),
             ).Else(
-                NextValue(row_empty_r, row_empty_c),
-                NextValue(vis_x0_r, vis_x0_c),
-                NextValue(vis_x1_r, vis_x1_c),
-                NextValue(x_at_end_r, vis_x0_c == vis_x1_c),
+                NextValue(row_empty_r, row_empty_q),
+                NextValue(vis_x0_r, vis_x0_q),
+                NextValue(vis_x1_r, vis_x1_q),
                 NextState("ROW_CHECK"),
             ),
         )
@@ -404,6 +443,7 @@ class TrapRasterizer(Module):
             ).Else(
                 NextValue(x_cur, vis_x0_r),
                 NextValue(vis_x1_m1_r, vis_x1_r - 1),
+                NextValue(x_at_end_r, vis_x0_r == vis_x1_r),
                 cur_load_en.eq(1),
                 NextState("ROW_SYNC"),
             ),
@@ -414,6 +454,8 @@ class TrapRasterizer(Module):
             self.valid_out.eq(0),
             self.row_sync_req.eq(1),
             If(self.row_sync_ack,
+                step_ok_set.eq(1),
+                step_ok_set_v.eq(~x_at_end_r),
                 NextState("WALK"),
             ),
         )
@@ -422,7 +464,10 @@ class TrapRasterizer(Module):
             self.done.eq(0),
             self.row_sync_req.eq(0),
             self.valid_out.eq(1),
+            step_ok_hold.eq(~self.ready),
             If(self.ready,
+                step_ok_upd.eq(1),
+                step_ok_upd_v.eq(~x_at_end_r & (x_cur != vis_x1_m1_r)),
                 If(x_at_end_r,
                     If(y_last_r,
                         NextState("DONE"),

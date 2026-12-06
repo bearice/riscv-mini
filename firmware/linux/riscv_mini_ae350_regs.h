@@ -132,6 +132,10 @@ enum ae350_gfx2d_reg {
 #define AE350_G3D_CMD_ADDR		0x18Cu
 #define AE350_G3D_CMD_BYTES		0x190u
 #define AE350_G3D_CYCLES		0x194u
+/* Debug window (not part of the image ABI): write selects a counter, bit 31
+ * clears them all; read returns its snapshot from the last completion. */
+#define AE350_G3D_PERF			0x198u
+#define AE350_G3D_PERF_CLEAR		(1u << 31)
 
 #define AE350_G3D_ABI_VERSION_HW	2u
 #define AE350_G3D_STATUS_BUSY		BIT(0)

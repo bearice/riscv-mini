@@ -1272,6 +1272,55 @@ static ssize_t dma_status_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(dma_status);
 
+/* Order matches gfx3d_cmd.PERF_COUNTERS in the gateware. */
+static const char *const ae350_g3d_perf_names[] = {
+	"busy", "run_trap", "pixels", "fetch_wait", "fetch_other", "z_all",
+	"z_load_wait", "z_reads", "z_writes", "z_sync_chk", "z_hits", "z_lookups",
+	"clear", "tmem_blit", "barrier", "wb_stall", "raster_stall", "raster_idle",
+	"rd_reads", "rd_req_wait", "rd_inflight", "wr_req_wait",
+	"arb_ctrl_reads", "arb_ctrl_rd_lat", "arb_rd_busy", "arb_ctrl_stall",
+	"arb_resp_cpu", "arb_resp_video", "arb_resp_gfx", "arb_cmds",
+};
+
+static ssize_t g3d_perf_show(struct device *dev,
+			     struct device_attribute *attr, char *buf)
+{
+	struct fb_info *info = dev_get_drvdata(dev);
+	struct ae350_fb *fb = info->par;
+	ssize_t n = 0;
+	unsigned int i;
+
+	if (!fb->gfx)
+		return -ENODEV;
+	mutex_lock(&fb->gfx3d_lock);
+	for (i = 0; i < ARRAY_SIZE(ae350_g3d_perf_names); i++) {
+		writel(i, fb->gfx + AE350_G3D_PERF);
+		n += sysfs_emit_at(buf, n, "%s%s=%u", i ? " " : "",
+				   ae350_g3d_perf_names[i],
+				   readl(fb->gfx + AE350_G3D_PERF));
+	}
+	mutex_unlock(&fb->gfx3d_lock);
+	n += sysfs_emit_at(buf, n, "\n");
+	return n;
+}
+
+/* Any write clears the counters (ignored by the hardware while busy). */
+static ssize_t g3d_perf_store(struct device *dev,
+			      struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	struct fb_info *info = dev_get_drvdata(dev);
+	struct ae350_fb *fb = info->par;
+
+	if (!fb->gfx)
+		return -ENODEV;
+	mutex_lock(&fb->gfx3d_lock);
+	writel(AE350_G3D_PERF_CLEAR, fb->gfx + AE350_G3D_PERF);
+	mutex_unlock(&fb->gfx3d_lock);
+	return count;
+}
+static DEVICE_ATTR_RW(g3d_perf);
+
 static int ae350_fb_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1520,6 +1569,8 @@ static int ae350_fb_probe(struct platform_device *pdev)
 		unregister_framebuffer(info);
 		goto free1;
 	}
+	if (fb->gfx && device_create_file(dev, &dev_attr_g3d_perf))
+		dev_warn(dev, "g3d_perf attribute unavailable\n");
 	dev_info(dev, "fb%d: %ux%u %s double-buffered at %08x%s%s\n", info->node,
 		 fb->width, fb->height,
 		 fb->format == AE350_FMT_INDEX8 ? "INDEX8" :

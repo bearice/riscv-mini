@@ -8,7 +8,8 @@ from litex.gen import LiteXModule
 from gateware.machines.mega138k_ae350 import address_map as amap
 from gateware.machines.mega138k_ae350.ddr3_ahb import DDR3UI
 from gateware.machines.mega138k_ae350.onehot_fsm import ExplicitOneHotFSM, OneHotFSM
-from gateware.machines.mega138k_ae350.peripherals.gfx3d_cmd import Gfx3DEngine
+from gateware.machines.mega138k_ae350.peripherals.gfx3d_cmd import (
+    Gfx3DEngine, PERF_COUNTERS, N_ENGINE_PERF)
 
 ERR_NONE = 0
 ERR_UNSUPPORTED = 1
@@ -3180,6 +3181,17 @@ class Gfx2D(LiteXModule):
         self.g3d_err_param = Signal()
         self.g3d_pixels_out = Signal(32)
         self.g3d_cycles = Signal(32)
+        # Undocumented debug window at GFX3D CYCLES+4 (kept out of
+        # GFX3D_REGS so image_abi is unchanged): write selects a counter
+        # (bit 31 also clears them all), read returns the snapshot taken at
+        # the last completion.  Names: gfx3d_cmd.PERF_COUNTERS.
+        g3d_perf_sel = Signal(5)
+        g3d_perf_clr_req = Signal()
+        # DDR-domain counters from outside (the DDR arbiter), latched when
+        # GFX3D completes; perf_clear_ddr clears them with the engine's.
+        self.ext_perf = [Signal(32, name=f"g3d_ext_perf{k}")
+                         for k in range(len(PERF_COUNTERS) - N_ENGINE_PERF)]
+        self.perf_clear_ddr = Signal()
 
         g3d_fb_addr = Signal(32, reset_less=True)
         g3d_fb_stride = Signal(16, reset_less=True)
@@ -3331,7 +3343,7 @@ class Gfx2D(LiteXModule):
         reg3d = amap.GFX3D_REGS
         rdata_2d = Signal(32)
         rdata_3d = Signal(32)
-        words3d = [Constant(0, 32) for _ in range(38)]
+        words3d = [Constant(0, 32) for _ in range(39)]
         words3d[25] = (self.g3d_busy | (self.g3d_done << 1) |
                        (self.g3d_err_param << 2) | (2 << 8))
         words3d[26] = g3d_fb_addr
@@ -3345,9 +3357,16 @@ class Gfx2D(LiteXModule):
         words3d[35] = g3d_cmd_addr
         words3d[36] = g3d_cmd_bytes
         words3d[37] = self.g3d_cycles
+        g3d_ext_ddr_r = [Signal(32, reset_less=True, name=f"g3d_ext_ddr_r{k}")
+                         for k in range(len(self.ext_perf))]
+        g3d_perf_src = list(g3d_engine.perf) + g3d_ext_ddr_r
+        assert len(g3d_perf_src) == len(PERF_COUNTERS) <= 32
+        g3d_perf_sys = [Signal(32, reset_less=True, name=f"g3d_perf_sys{k}")
+                        for k in range(len(g3d_perf_src))]
+        words3d[38] = Array(g3d_perf_sys)[g3d_perf_sel]
 
         rdata3d_cases = {i: rdata_3d.eq(words3d[i])
-                         for i in range(25, 38) if i != 33}
+                         for i in range(25, 39) if i != 33}
         rdata3d_cases["default"] = rdata_3d.eq(0)
 
         rdata_cases_2d = {i: rdata_2d.eq(words[i])
@@ -3374,9 +3393,10 @@ class Gfx2D(LiteXModule):
                             (widx != 18) & (widx != 19)),
             write_ok.eq(is_write_reg & ((widx != 3) | self.wdata[0])),
             read_ok_3d.eq((self.off[0:2] == 0) & (self.off[8:12] == 1) &
-                          (widx >= 25) & (widx <= 37) & (widx != 33)),
+                          (widx >= 25) & (widx <= 38) & (widx != 33)),
             write_ok_3d.eq((self.off[0:2] == 0) & (self.off[8:12] == 1) &
-                           (widx >= 24) & (widx <= 36) & (widx != 25) & (widx != 34) &
+                           (((widx >= 24) & (widx <= 36) & (widx != 25) & (widx != 34)) |
+                            (widx == 38)) &
                            ((widx != 24) | self.wdata[0])),
             self.ok.eq(self.selected & Mux(
                 self.off[8],
@@ -3468,6 +3488,8 @@ class Gfx2D(LiteXModule):
                 self.g3d_err_param.eq(g3d_err_ddr),
                 self.g3d_pixels_out.eq(g3d_pix_ddr_r),
                 self.g3d_cycles.eq(g3d_cyc_ddr_r),
+                # The engine is idle from done until the next CTRL start.
+                *[d.eq(s) for d, s in zip(g3d_perf_sys, g3d_perf_src)],
             ),
         ]
 
@@ -3512,6 +3534,9 @@ class Gfx2D(LiteXModule):
                    g3d_tmem_addr.eq(g3d_tmem_addr + 1))],
             reg3d['CMD_ADDR']: [If(~self.g3d_busy, g3d_cmd_addr.eq(wdata_d))],
             reg3d['CMD_BYTES']: [If(~self.g3d_busy, g3d_cmd_bytes.eq(wdata_d))],
+            reg3d['CYCLES'] + 4: [
+                g3d_perf_sel.eq(wdata_d[0:5]),
+                If(~self.g3d_busy & wdata_d[31], g3d_perf_clr_req.eq(~g3d_perf_clr_req))],
         }))
 
         # --- GFX3D v2 DDR-domain CDC + TMEM write + Gfx3DEngine ---
@@ -3519,6 +3544,16 @@ class Gfx2D(LiteXModule):
         g3d_req_seen = Signal()
         tmem_sync = [Signal() for _ in range(2)]
         tmem_seen = Signal()
+        perf_clr_sync = [Signal() for _ in range(3)]
+        self.sync.ddr += [
+            perf_clr_sync[0].eq(g3d_perf_clr_req),
+            perf_clr_sync[1].eq(perf_clr_sync[0]),
+            perf_clr_sync[2].eq(perf_clr_sync[1]),
+        ]
+        self.comb += [
+            g3d_engine.perf_clear.eq(perf_clr_sync[2] != perf_clr_sync[1]),
+            self.perf_clear_ddr.eq(perf_clr_sync[2] != perf_clr_sync[1]),
+        ]
         tmem_wr_pulse = Signal()
         tmem_u = Signal(12)
         tmem_v = Signal(12)
@@ -3531,6 +3566,7 @@ class Gfx2D(LiteXModule):
                 g3d_err_ddr.eq(g3d_engine.err_param),
                 g3d_pix_ddr_r.eq(g3d_engine.pixels_out),
                 g3d_cyc_ddr_r.eq(g3d_engine.cycles),
+                *[d.eq(s) for d, s in zip(g3d_ext_ddr_r, self.ext_perf)],
             ).Elif(g3d_done_pend & ~ui_req_valid_ctrl,
                 g3d_done_pend.eq(0),
                 g3d_ack.eq(~g3d_ack),

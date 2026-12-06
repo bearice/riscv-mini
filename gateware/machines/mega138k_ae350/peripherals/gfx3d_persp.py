@@ -383,9 +383,12 @@ class ZBufferUnit(Module):
     sub-block per cycle. Fragment reads/writes touch one lane in memory
     ``x % parts``: an Early-Z read and a Late-Z write of different pixels never
     hit the same memory and address in one cycle (no BSRAM collision).
+
+    ``rows`` row slots share the memories; ``slot`` selects the slot every
+    pipeline and external access uses (address ``(slot, blk, sub)``).
     """
 
-    def __init__(self, max_width=2048, clock_domain="ddr", parts=4):
+    def __init__(self, max_width=2048, clock_domain="ddr", parts=4, rows=1):
         assert max_width >= 16 and max_width % 16 == 0
         assert parts in (2, 4, 8, 16)
         self.max_width = max_width
@@ -395,7 +398,12 @@ class ZBufferUnit(Module):
         self.part_bits = part_bits = (parts - 1).bit_length()
         self.blk_depth = max_width // 16
         self.blk_bits = max((self.blk_depth - 1).bit_length(), 1)
-        depth = self.blk_depth * subs
+        assert rows >= 1 and rows & (rows - 1) == 0
+        self.rows = rows
+        self.slot_bits = slot_bits = (rows - 1).bit_length()
+        # Blocks are padded to 2**blk_bits per slot so the address is a Cat.
+        depth = rows * (1 << self.blk_bits) * subs
+        self.slot = Signal(max(slot_bits, 1))
         width = 16 * parts
 
         self.mems = [Memory(16, depth, name=f"g3d_zlb_m{j}") for j in range(parts)]
@@ -451,16 +459,17 @@ class ZBufferUnit(Module):
             rd_sel_q.eq(rd_sel),
         )
 
-        abits = self.blk_bits + sub_bits
+        abits = self.blk_bits + sub_bits + slot_bits
+        slot = self.slot[:slot_bits]
         pipe_rd_adr = Signal(abits)
         pipe_wr_adr = Signal(abits)
         ext_rd_adr = Signal(abits)
         ext_wr_adr = Signal(abits)
         self.comb += [
-            pipe_rd_adr.eq(Cat(self.rd_x[part_bits:4], self.rd_x[4:4 + self.blk_bits])),
-            pipe_wr_adr.eq(Cat(self.out_x[part_bits:4], self.out_x[4:4 + self.blk_bits])),
-            ext_rd_adr.eq(Cat(self.ext_rd_sub[:sub_bits], self.ext_rd_blk)),
-            ext_wr_adr.eq(Cat(self.ext_wr_sub[:sub_bits], self.ext_wr_blk)),
+            pipe_rd_adr.eq(Cat(self.rd_x[part_bits:4], self.rd_x[4:4 + self.blk_bits], slot)),
+            pipe_wr_adr.eq(Cat(self.out_x[part_bits:4], self.out_x[4:4 + self.blk_bits], slot)),
+            ext_rd_adr.eq(Cat(self.ext_rd_sub[:sub_bits], self.ext_rd_blk, slot)),
+            ext_wr_adr.eq(Cat(self.ext_wr_sub[:sub_bits], self.ext_wr_blk, slot)),
         ]
 
         # Late-Z atomic writeback gating

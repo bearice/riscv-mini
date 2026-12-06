@@ -1,4 +1,6 @@
 """GFX3D v2 DMA Command Fetcher, Barrier, 8-Bank Z Sync & II=1 Color Write Combiner."""
+from functools import reduce
+from operator import or_
 from migen import *
 
 from gateware.machines.mega138k_ae350.onehot_fsm import ExplicitOneHotFSM
@@ -19,18 +21,38 @@ FMT_RGB565 = 0
 FMT_XRGB8888 = 1
 
 
+# Debug performance counters exposed at GFX3D CYCLES+4 (see gfx2d.Gfx2D).
+PERF_COUNTERS = [
+    "busy", "run_trap", "pixels", "fetch_wait", "fetch_other", "z_all",
+    "z_load_wait", "z_reads", "z_writes", "z_sync_chk", "z_hits", "z_lookups",
+    "clear", "tmem_blit", "barrier", "wb_stall", "raster_stall", "raster_idle",
+    # Engine DDR handshake: reads accepted, cycles a read request waited for
+    # the arbiter, cycles from acceptance to response, write request waits.
+    "rd_reads", "rd_req_wait", "rd_inflight", "wr_req_wait",
+    # DDRMemoryArbiter (all clients, latched when GFX3D completes): reads
+    # issued to the controller, controller read latency cycles, cycles any
+    # read was outstanding, controller back-pressure cycles, read responses
+    # per client, all controller commands.
+    "arb_ctrl_reads", "arb_ctrl_rd_lat", "arb_rd_busy", "arb_ctrl_stall",
+    "arb_resp_cpu", "arb_resp_video", "arb_resp_gfx", "arb_cmds",
+]
+N_ENGINE_PERF = PERF_COUNTERS.index("arb_ctrl_reads")
+
+
 class Gfx3DEngine(Module):
     """DDR-domain GFX3D v2 command-list engine driving Gfx3DPipeline + DDR3UI."""
 
-    def __init__(self, frag3d, ddr_size=1 << 30, z_max_width=1024):
+    def __init__(self, frag3d, ddr_size=1 << 30, z_max_width=1024, z_rows=8):
         assert z_max_width >= 16 and z_max_width % 16 == 0
+        assert z_rows >= 2 and z_rows & (z_rows - 1) == 0
         max_z_blks = z_max_width // 16
         z_blk_bits = (max_z_blks - 1).bit_length()
+        z_slot_bits = (z_rows - 1).bit_length()
 
         self.frag3d = frag3d
         self.submodules.pipe = pipe = Gfx3DPipeline(
             frag3d, z_max_width=z_max_width, clock_domain="ddr",
-            tmem_reg_wr=True, split_stall=True
+            tmem_reg_wr=True, split_stall=True, z_rows=z_rows
         )
 
         # Control / status (DDR domain)
@@ -347,6 +369,29 @@ class Gfx3DEngine(Module):
         z_dirty_min = Signal(z_blk_bits, reset_less=True)
         z_dirty_max = Signal(z_blk_bits, reset_less=True)
 
+        # Row cache: ``z_rows`` Z row slots (slot = y mod z_rows) share the
+        # ZBufferUnit memories.  The active row's metadata lives in the
+        # registers above; parked rows keep theirs in ``g3d_ztab``.  Dirty
+        # rows are written back only on eviction or at a barrier.
+        z_slot = Signal(z_slot_bits, reset_less=True)
+        self.comb += pipe.zbuf.slot.eq(z_slot)
+        z_tab_w = 12 + 2 * z_blk_bits + 1 + 26 + 2 * max_z_blks
+        # z_tab_q may be absorbed into the BSRAM output register; the
+        # restore/flush cones read the fabric copy z_tab_q2.
+        z_tab_q = Signal(z_tab_w, reset_less=True)
+        z_tab_q2 = Signal(z_tab_w, reset_less=True)
+        _o = [0]
+
+        def _tf(w):
+            s = z_tab_q2[_o[0]:_o[0] + w]
+            _o[0] += w
+            return s
+        tq_y, tq_dmin, tq_dmax, tq_dany, tq_dma = _tf(12), _tf(z_blk_bits), _tf(z_blk_bits), _tf(1), _tf(26)
+        tq_loaded = [_tf(1) for _ in range(max_z_blks)]
+        tq_dirty = [_tf(1) for _ in range(max_z_blks)]
+        assert _o[0] == z_tab_w
+        z_restore = Signal()     # load the active-row registers from z_tab_q
+
         z_inv_all = Signal()
         z_mark_row_valid = Signal()
         z_set_loaded_en = Signal()
@@ -380,7 +425,13 @@ class Gfx3DEngine(Module):
         z_blk_mid = max_z_blks // 2
         self.sync += [
             *[q.eq(z_inv_all) for q in z_inv_q],
-            If(z_inv_q[0],
+            If(z_restore,
+                z_row_valid.eq(1),
+                z_dirty_any.eq(tq_dany),
+                z_dirty_min.eq(tq_dmin),
+                z_dirty_max.eq(tq_dmax),
+                *[v.eq(t) for v, t in zip(z_blk_loaded[:z_blk_mid], tq_loaded[:z_blk_mid])],
+            ).Elif(z_inv_q[0],
                 z_row_valid.eq(0),
                 z_dirty_any.eq(0),
                 *[v.eq(0) for v in z_blk_loaded[:z_blk_mid]],
@@ -397,14 +448,18 @@ class Gfx3DEngine(Module):
                     If(~z_dirty_any | (z_out_blk_q > z_dirty_max), z_dirty_max.eq(z_out_blk_q)),
                 ),
             ),
-            If(z_inv_q[1],
+            If(z_restore,
+                *[v.eq(t) for v, t in zip(z_blk_loaded[z_blk_mid:], tq_loaded[z_blk_mid:])],
+            ).Elif(z_inv_q[1],
                 *[v.eq(0) for v in z_blk_loaded[z_blk_mid:]],
             ).Else(
                 If(z_set_loaded_en,
                     *[If(z_blk_idx == b, z_blk_loaded[b].eq(1)) for b in range(z_blk_mid, max_z_blks)],
                 ),
             ),
-            If(z_inv_q[2],
+            If(z_restore,
+                *[d.eq(t) for d, t in zip(z_blk_dirty[:z_blk_mid], tq_dirty[:z_blk_mid])],
+            ).Elif(z_inv_q[2],
                 *[d.eq(0) for d in z_blk_dirty[:z_blk_mid]],
             ).Else(
                 If(z_clr_dirty_en,
@@ -414,7 +469,9 @@ class Gfx3DEngine(Module):
                     *[If(z_out_blk_q == b, z_blk_dirty[b].eq(1)) for b in range(z_blk_mid)],
                 ),
             ),
-            If(z_inv_q[3],
+            If(z_restore,
+                *[d.eq(t) for d, t in zip(z_blk_dirty[z_blk_mid:], tq_dirty[z_blk_mid:])],
+            ).Elif(z_inv_q[3],
                 *[d.eq(0) for d in z_blk_dirty[z_blk_mid:]],
             ).Else(
                 If(z_clr_dirty_en,
@@ -487,7 +544,68 @@ class Gfx3DEngine(Module):
         # a later flush does not recompute (or re-multiply) its address.
         z_row_dma = Signal(26, reset_less=True)
         z_row_byte_addr = Signal(32)
+        # dma_blk/z_blk_idx are stable for the whole Z_FLUSH_PACK burst.
+        z_flush_blk = Signal(26, reset_less=True)
+        self.sync += z_flush_blk.eq(dma_blk + z_blk_idx)
         self.comb += z_row_byte_addr.eq(zbuf_addr + ymul_q)
+
+        # Parked-row table and per-slot valid/dirty flags.
+        z_park = Signal()        # write the active row into its slot
+        z_take = Signal()        # slot z_tab_radr leaves the table
+        z_inv_slots = Signal()   # drop every parked row
+        z_bar_mode = Signal(reset=0)   # barrier write-back scan in progress
+        z_bar_slot = Signal(z_slot_bits, reset_less=True)
+        z_tab_radr = Signal(z_slot_bits, reset_less=True)
+        z_slot_valid = Signal(z_rows, reset=0)
+        z_slot_dirty = Signal(z_rows, reset_less=True)
+        # Register file, written one cycle after Z_PARK through registered,
+        # replicated per-row enables (the active-row registers are unchanged
+        # until Z_FETCH4).  z_tab_q re-reads every cycle, so the entry is
+        # current by the time Z_FETCH3 samples it.
+        z_tab_rows = [Signal(z_tab_w, reset_less=True, name=f"g3d_ztab{i}")
+                      for i in range(z_rows)]
+        z_tab_wd = Signal(z_tab_w)
+        z_tab_reps = 4
+        z_tab_chunk = (z_tab_w + z_tab_reps - 1) // z_tab_reps
+        z_tab_we = [[Signal(reset=0, name=f"g3d_ztab_we{i}_{c}") for c in range(z_tab_reps)]
+                    for i in range(z_rows)]
+        for row in z_tab_we:
+            for s in row:
+                s.attr.add(("syn_preserve", 1))
+        self.sync += [
+            *[we.eq(z_park & (z_slot == i)) for i, row in enumerate(z_tab_we) for we in row],
+            *[If(z_tab_we[i][c],
+                  z_tab_rows[i][c * z_tab_chunk:(c + 1) * z_tab_chunk].eq(
+                      z_tab_wd[c * z_tab_chunk:(c + 1) * z_tab_chunk]))
+              for i in range(z_rows) for c in range(z_tab_reps)],
+        ]
+        z_sel_valid = Signal()
+        z_sel_dirty = Signal()
+        self.comb += [
+            z_tab_wd.eq(Cat(z_cur_y, z_dirty_min, z_dirty_max, z_dirty_any,
+                                  z_row_dma, *z_blk_loaded, *z_blk_dirty)),
+            z_sel_valid.eq(Array([z_slot_valid[i] for i in range(z_rows)])[z_tab_radr]),
+            z_sel_dirty.eq(Array([z_slot_dirty[i] for i in range(z_rows)])[z_tab_radr]),
+        ]
+        z_hit_r = Signal(reset_less=True)     # parked row_y in slot z_tab_radr
+        z_evict_r = Signal(reset_less=True)   # slot holds another dirty row
+        self.sync += [
+            z_tab_q.eq(Array(z_tab_rows)[z_tab_radr]),
+            z_tab_q2.eq(z_tab_q),
+            z_hit_r.eq(z_sel_valid & (z_tab_q[0:12] == pipe.tri.row_y)),
+            z_evict_r.eq(z_sel_valid & z_sel_dirty),
+            z_tab_radr.eq(Mux(z_bar_mode, z_bar_slot, pipe.tri.row_y[:z_slot_bits])),
+            If(z_inv_slots,
+                z_slot_valid.eq(0),
+            ).Else(*[
+                If(z_take & (z_tab_radr == i),
+                    z_slot_valid[i].eq(0),
+                ).Elif(z_park & (z_slot == i),
+                    z_slot_valid[i].eq(1),
+                    z_slot_dirty[i].eq(z_dirty_any),
+                ) for i in range(z_rows)
+            ]),
+        ]
 
         # Clear working registers (constant fields alias beat0 directly; beat0 untouched until FETCH_CHK)
         clr_color_en = beat0[4]
@@ -824,6 +942,8 @@ class Gfx3DEngine(Module):
         fsm.act("INIT",
             init_clear.eq(1),
             z_inv_all.eq(1),
+            z_inv_slots.eq(1),
+            NextValue(z_bar_mode, 0),
             NextValue(fb_addr, self.csr_fb_addr),
             NextValue(fb_stride_bytes, self.csr_fb_stride),
             NextValue(fb_w, 640),
@@ -1023,19 +1143,80 @@ class Gfx3DEngine(Module):
                 NextState("RUN_TRAP"),
             ).Else(
                 NextValue(z_sync_after_flush, 1),
-                If(z_row_mismatch_r,
-                    If(z_dirty_any,
-                        NextValue(dma_blk, z_row_dma),
-                        NextValue(z_blk_idx, z_dirty_min),
-                        NextValue(z_blk_end, z_dirty_max),
-                        NextState("Z_FLUSH_PROBE"),
-                    ).Else(
-                        z_inv_all.eq(1),
-                        NextState("Z_LOAD_INIT"),
-                    ),
-                ).Else(
+                If(z_row_valid & ~z_row_mismatch_r,
                     NextState("Z_LOAD_INIT"),
+                ).Else(
+                    # Park the active row, then look up the new row's slot.
+                    If(z_row_valid,
+                        NextState("Z_PARK"),
+                    ).Else(
+                        NextState("Z_FETCH"),
+                    ),
                 ),
+            ),
+        )
+        fsm.act("Z_PARK",
+            z_park.eq(1),
+            If(z_bar_mode,
+                NextState("Z_BAR_SCAN"),
+            ).Else(
+                NextState("Z_FETCH"),
+            ),
+        )
+        # z_tab_radr is the slot being looked up (row_y's, or z_bar_slot in
+        # the barrier scan).  Z_FETCH reads the table, z_tab_q holds the entry
+        # in Z_FETCH3 (decision registered), z_tab_q2 in Z_FETCH4.
+        fsm.act("Z_FETCH",
+            NextState("Z_FETCH2"),
+        )
+        fsm.act("Z_FETCH2",
+            NextState("Z_FETCH3"),
+        )
+        fsm.act("Z_FETCH3",
+            NextState("Z_FETCH4"),
+        )
+        # The entry is restored unconditionally: on a miss Z_LOAD_INIT/BASE
+        # rewrite z_cur_y/z_row_dma and the delayed z_inv_all clears the
+        # bitmaps before Z_LOAD_SCAN samples them.
+        fsm.act("Z_FETCH4",
+            z_take.eq(1),
+            z_restore.eq(1),
+            NextValue(z_slot, z_tab_radr),
+            NextValue(z_cur_y, tq_y),
+            NextValue(z_row_dma, tq_dma),
+            If(z_bar_mode | z_evict_r,
+                # Barrier write-back, or evict a dirty row before loading.
+                NextState("Z_EVICT"),
+            ).Elif(z_hit_r,
+                # Hit: resume the parked row (span may still need loads).
+                NextState("Z_SYNC_WAIT"),
+            ).Else(
+                z_inv_all.eq(1),
+                NextState("Z_LOAD_INIT"),
+            ),
+        )
+        # Write back the restored parked row (dirty span from z_tab_q2).
+        fsm.act("Z_EVICT",
+            NextValue(dma_blk, tq_dma),
+            NextValue(z_blk_idx, tq_dmin),
+            NextValue(z_blk_end, tq_dmax),
+            NextState("Z_FLUSH_PROBE"),
+        )
+        # Restored metadata reaches z_span_hit_r / z_row_mismatch_r.
+        fsm.act("Z_SYNC_WAIT",
+            NextState("Z_SYNC_CHK"),
+        )
+        # Barrier write-back: every dirty parked row, then drop all slots.
+        fsm.act("Z_BAR_SCAN",
+            If(Array([z_slot_valid[i] for i in range(z_rows)])[z_bar_slot] & Array([z_slot_dirty[i] for i in range(z_rows)])[z_bar_slot],
+                NextState("Z_FETCH"),
+            ).Elif(z_bar_slot == z_rows - 1,
+                z_inv_all.eq(1),
+                z_inv_slots.eq(1),
+                NextValue(z_bar_mode, 0),
+                NextState("BARRIER_DISPATCH"),
+            ).Else(
+                NextValue(z_bar_slot, z_bar_slot + 1),
             ),
         )
 
@@ -1056,15 +1237,15 @@ class Gfx3DEngine(Module):
                 ),
             ).Elif(wb_cur_valid,
                 wb_promote_req.eq(1),
-            ).Elif(z_row_valid & z_dirty_any,
-                NextValue(z_sync_after_flush, 0),
-                NextValue(dma_blk, z_row_dma),
-                NextValue(z_blk_idx, z_dirty_min),
-                NextValue(z_blk_end, z_dirty_max),
-                NextState("Z_FLUSH_PROBE"),
             ).Else(
-                z_inv_all.eq(1),
-                NextState("BARRIER_DISPATCH"),
+                NextValue(z_bar_mode, 1),
+                NextValue(z_bar_slot, 0),
+                NextValue(z_sync_after_flush, 0),
+                If(z_row_valid & z_dirty_any,
+                    NextState("Z_PARK"),
+                ).Else(
+                    NextState("Z_BAR_SCAN"),
+                ),
             ),
         )
         fsm.act("BARRIER_DISPATCH",
@@ -1087,12 +1268,11 @@ class Gfx3DEngine(Module):
                 NextValue(z_word_idx, 0),
                 NextState("Z_FLUSH_PACK"),
             ).Elif(z_blk_at_end_r,
+                z_inv_all.eq(1),
                 If(z_sync_after_flush,
-                    z_inv_all.eq(1),
                     NextState("Z_LOAD_INIT"),
                 ).Else(
-                    z_inv_all.eq(1),
-                    NextState("BARRIER_DISPATCH"),
+                    NextState("Z_BAR_SCAN"),
                 ),
             ).Else(
                 NextValue(z_blk_idx, z_blk_idx + 1),
@@ -1106,7 +1286,7 @@ class Gfx3DEngine(Module):
             tx_sh_z_in.eq(1),
             If(z_word_idx == 7,
                 tx_mask_all.eq(1),
-                NextValue(ui_req_blk_r, dma_blk + z_blk_idx),
+                NextValue(ui_req_blk_r, z_flush_blk),
                 NextState("Z_FLUSH_ISSUE"),
             ).Else(
                 pipe.zbuf.ext_rd_en.eq(1),
@@ -1130,7 +1310,7 @@ class Gfx3DEngine(Module):
                 If(z_sync_after_flush,
                     NextState("Z_LOAD_INIT"),
                 ).Else(
-                    NextState("BARRIER_DISPATCH"),
+                    NextState("Z_BAR_SCAN"),
                 ),
             ).Else(
                 NextValue(z_blk_idx, z_blk_idx + 1),
@@ -1558,3 +1738,67 @@ class Gfx3DEngine(Module):
             NextValue(active_r, 0),
             NextState("IDLE"),
         )
+
+        # Debug performance counters (accumulate across submissions until
+        # perf_clear).  Each counts a registered state-group flag, so they
+        # add no logic to the FSM cones.  Order matches PERF_COUNTERS.
+        self.perf_clear = Signal()
+        states = list(fsm.actions.keys())
+
+        def _in(*names, prefix=None):
+            sel = [n for n in states if n in names or (prefix and any(n.startswith(p) for p in prefix))]
+            assert sel, (names, prefix)
+            return reduce(or_, [fsm.ongoing(n) for n in sel])
+        run_trap = fsm.ongoing("RUN_TRAP")
+        z_fetch4 = fsm.ongoing("Z_FETCH4")
+        perf_flags = [
+            ~fsm.ongoing("IDLE"),                                           # busy
+            run_trap,                                                       # run_trap
+            we_col,                                                         # pixels
+            _in("FETCH_B0_WAIT", "FETCH_BN_WAIT"),                          # fetch_wait
+            _in("FETCH_CHK", "FETCH_B0_REQ", "FETCH_B0_CAP", "DECODE_B0",
+                "FETCH_BN_REQ", "FETCH_BN_CAP", "TRAP_WAIT_PIPE", "TRAP_START"),  # fetch_other
+            _in(prefix=("Z_",)),                                            # z_all
+            fsm.ongoing("Z_LOAD_WAIT"),                                     # z_load_wait
+            fsm.ongoing("Z_LOAD_REQ") & self.ui_cmd_ready,                  # z_reads
+            fsm.ongoing("Z_FLUSH_ISSUE") & self.ui_cmd_ready & self.ui_wr_data_rdy,  # z_writes
+            fsm.ongoing("Z_SYNC_CHK"),                                      # z_sync_chk
+            z_fetch4 & ~z_bar_mode & z_hit_r,                               # z_hits
+            z_fetch4 & ~z_bar_mode,                                         # z_lookups
+            _in("DO_CLEAR_INIT", prefix=("CLR_",)),                         # clear
+            _in("DO_TMEM_INIT", "DO_BLIT_INIT", prefix=("TMEM_", "BLIT_")), # tmem_blit
+            _in("INIT", "FINISH", "DO_SET_TARGET", prefix=("BARRIER_",)),  # barrier (Z_BAR_SCAN is in z_all)
+            run_trap & wb_pending_valid & ~(self.ui_cmd_ready & self.ui_wr_data_rdy),  # wb_stall
+            run_trap & pipe.tri.valid_out & ~pipe.tri.ready,                # raster_stall
+            run_trap & ~pipe.tri.valid_out,                                 # raster_idle
+        ]
+        rd_inflight = Signal(reset=0)
+        self.sync += If(init_clear | self.ui_rd_valid,
+            rd_inflight.eq(0),
+        ).Elif(enter_rd_wait,
+            rd_inflight.eq(1),
+        )
+        perf_flags += [
+            enter_rd_wait,                                                  # rd_reads
+            self.ui_cmd_en & self.ui_cmd & ~self.ui_cmd_ready,              # rd_req_wait
+            rd_inflight,                                                    # rd_inflight
+            self.ui_cmd_en & ~self.ui_cmd & ~(self.ui_cmd_ready & self.ui_wr_data_rdy),  # wr_req_wait
+        ]
+        assert len(perf_flags) == N_ENGINE_PERF
+        self.perf = []
+        for k, flag in enumerate(perf_flags):
+            fq = Signal(reset=0, name=f"g3d_perf_f{k}")
+            lo = Signal(17, reset_less=True, name=f"g3d_perf_lo{k}")
+            hi = Signal(16, reset_less=True, name=f"g3d_perf_hi{k}")
+            v = Signal(32, name=f"g3d_perf{k}")
+            self.sync += [
+                fq.eq(flag),
+                If(self.perf_clear,
+                    lo.eq(0), hi.eq(0),
+                ).Else(
+                    lo.eq(lo[:16] + fq),
+                    If(lo[16], hi.eq(hi + 1)),
+                ),
+            ]
+            self.comb += v.eq(Cat(lo[:16], hi))
+            self.perf.append(v)

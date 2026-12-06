@@ -246,8 +246,25 @@ def _run_gowin_backpressure_case(mode, cycles=6000):
 
             yield  # step posedge sys_clk and propagate combinational signals
 
-    run_simulation(dut_mod, gowin_bench())
+    def bench_with_perf():
+        yield from gowin_bench()
+        stats['perf_end'] = []
+        for v in arb.perf:
+            stats['perf_end'].append((yield v))
+        stats['model_end'] = (stats['rd_cmds'], stats['wr_cmds'])
+
+    run_simulation(dut_mod, bench_with_perf())
     assert stats['wr_cmds'] > 500 and stats['gfx_ops'] > 500 and stats['cpu_ops'] > 50, stats
+    # Debug counters: [ctrl_reads, ctrl_rd_lat, rd_busy, ctrl_stall,
+    # resp_cpu, resp_video, resp_gfx, cmds]; each lags its event by 2 cycles.
+    p = stats['perf_end']
+    rd, wr = stats['model_end']
+    assert abs(p[0] - rd) <= 2 and abs(p[7] - (rd + wr)) <= 2, (mode, p, rd, wr)
+    if rd:
+        # >= the model's 10-cycle pipe; queued writes in its FIFO add more.
+        assert 9 * rd <= p[1] <= p[2], (mode, p, rd)
+        assert abs(p[4] - rd) <= 2, (mode, p, rd)
+    assert p[5] == 0 and p[6] == 0, (mode, p)
     assert stats['wr_cmds'] == stats['wr_data'], stats
     for key in ('overflows', 'wr_mismatches', 'bad_rd', 'unexp_rd', 'wr_empty_pop', 'wr_drop_on_full'):
         assert stats[key] == 0, (mode, key, stats)

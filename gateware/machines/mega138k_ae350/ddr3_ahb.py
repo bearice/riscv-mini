@@ -653,7 +653,6 @@ class DDR3AHB(LiteXModule):
                 ).Else(
                     NextValue(self.write_fault, 1),
                     NextValue(self.recovering, 1),
-                    NextValue(drain, 0),
                     NextState("DRAIN"),
                 ),
             ]
@@ -897,13 +896,19 @@ class DDR3AHB(LiteXModule):
         # DDR accesses meanwhile return ERROR; SRAM traffic is unaffected.
         fsm.act("ERROR2",
             bus.resp.eq(1),
-            NextValue(drain, 0),
             NextValue(self.recovering, 1),
             # A valid address presented at this completion edge is accepted by
             # the interconnect; remember whether a data phase will be pending.
             NextValue(pending, bus.trans[1]),
             NextState("DRAIN"),
             ready_d.eq(0),
+        )
+        # drain counts DRAIN cycles from 0; free-running so its clear does
+        # not depend on the fault-detection cone.
+        self.sync += If(fsm.ongoing("DRAIN"),
+            drain.eq(drain + 1),
+        ).Else(
+            drain.eq(0),
         )
         # HREADY is held low for the whole recovery: the master cannot
         # complete or present a new data phase, so no address is silently
@@ -914,7 +919,6 @@ class DDR3AHB(LiteXModule):
             bus.resp.eq(0),
             NextValue(rline_valid, 0),
             resp.re.eq(resp.readable),
-            NextValue(drain, drain + 1),
             If(bus.trans[1] & ~owned, *capture()),
             If(incoming, NextValue(pending, 1)),
             If(drain >= 8,

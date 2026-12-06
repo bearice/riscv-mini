@@ -16,7 +16,8 @@ class Gfx3DPipeline(Module):
     """Complete GFX3D v2 raster + perspective + TMEM + Z-buffer front-end."""
 
     def __init__(self, frag3d, tmem_depth_per_bank=1024, z_max_width=1024,
-                 clock_domain="ddr", tmem_reg_wr=False, split_stall=False):
+                 clock_domain="ddr", tmem_reg_wr=False, split_stall=False,
+                 z_rows=1):
         self.frag3d = frag3d
 
         self.tri = TrapRasterizer()
@@ -26,7 +27,7 @@ class Gfx3DPipeline(Module):
                               clock_domain=clock_domain, reg_wr=tmem_reg_wr)
         self.sampler = TmemSampler(self.tmem)
         self.zbuf = ZBufferUnit(max_width=z_max_width,
-                                clock_domain=clock_domain)
+                                clock_domain=clock_domain, rows=z_rows)
 
         self.submodules += [
             self.tri,

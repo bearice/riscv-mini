@@ -205,6 +205,43 @@ class DDRMemoryArbiter(LiteXModule):
                 rd_valid_q[i].eq(memory.rd_data_valid & own[i]),
                 hit[i].eq(port_fire),
                 If(hit[i],counts[i].eq(counts[i]+1))]
+        # Debug counters (read through the GFX3D perf window; cleared with
+        # it). Each counts a registered flag.
+        self.perf_clear = Signal()
+        ctrl_rd_out = Signal(reset=0)
+        self.sync += If(memory.rd_data_valid,
+            ctrl_rd_out.eq(0),
+        ).Elif(memory.cmd_en & out_read,
+            ctrl_rd_out.eq(1),
+        )
+        gfx_i = len(ports) - 1 if gfx2d is not None else None
+        perf_flags = [
+            memory.cmd_en & out_read,                                   # arb_ctrl_reads
+            ctrl_rd_out,                                                # arb_ctrl_rd_lat
+            busy,                                                       # arb_rd_busy
+            out_valid_mem & ~(memory.cmd_ready & (out_read | memory.wr_data_rdy)),  # arb_ctrl_stall
+            rd_valid_q[0],                                              # arb_resp_cpu
+            rd_valid_q[1],                                              # arb_resp_video
+            rd_valid_q[gfx_i] if gfx_i is not None else Constant(0, 1), # arb_resp_gfx
+            memory.cmd_en,                                              # arb_cmds
+        ]
+        self.perf = []
+        for k, flag in enumerate(perf_flags):
+            fq = Signal(reset=0, name=f"arb_perf_f{k}")
+            lo = Signal(17, reset_less=True, name=f"arb_perf_lo{k}")
+            hi = Signal(16, reset_less=True, name=f"arb_perf_hi{k}")
+            v = Signal(32, name=f"arb_perf{k}")
+            self.sync += [
+                fq.eq(flag),
+                If(self.perf_clear,
+                    lo.eq(0), hi.eq(0),
+                ).Else(
+                    lo.eq(lo[:16] + fq),
+                    If(lo[16], hi.eq(hi + 1)),
+                ),
+            ]
+            self.comb += v.eq(Cat(lo[:16], hi))
+            self.perf.append(v)
         video_waiting = Signal()
         self.sync += video_waiting.eq(self.video_pending | own[1])
         waited=Signal(24)
