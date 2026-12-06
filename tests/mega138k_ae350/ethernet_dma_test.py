@@ -25,16 +25,16 @@ def desc(addr,buf,n):put(addr,struct.pack('<8I',buf,1536,n,0x80000000,0xabcdef01
 
 @passive
 def memory():
-    cycle=0;pending=None;previous=False
+    # The controller queues reads and returns them in command order; the
+    # data is that of the read's position in the command stream.
+    cycle=0;pending=[];previous=False
     while True:
         ready=cycle%5!=1;wready=cycle%7!=2
         yield ui.rd_data_valid.eq(0)
-        if pending:
-            delay,addr=pending
-            if delay==0:
-                yield ui.rd_data.eq(int.from_bytes(get(addr,32),'little'))
-                yield ui.rd_data_valid.eq(1);pending=None
-            else:pending=(delay-1,addr)
+        if pending and pending[0][0]<=cycle:
+            _,data=pending.pop(0)
+            yield ui.rd_data.eq(data)
+            yield ui.rd_data_valid.eq(1)
         if (yield ui.cmd_en) and (yield ui.cmd_ready):
             assert (yield ui.cmd) in (0,1)
             addr=(yield ui.addr)*4
@@ -47,8 +47,9 @@ def memory():
                     if not (mask>>i)&1:old[i]=data[i]
                 put(addr,old);writes.append((addr,mask))
             else:
-                assert pending is None,'multiple outstanding untagged reads'
-                pending=(3,addr)
+                assert len(pending)<8,'controller read queue overflow'
+                pending.append((max(cycle+4,pending[-1][0]+1 if pending else 0),
+                                int.from_bytes(get(addr,32),'little')))
         yield ui.cmd_ready.eq(ready);yield ui.wr_data_rdy.eq(wready)
         cycle+=1
         yield

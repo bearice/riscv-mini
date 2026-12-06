@@ -12,6 +12,14 @@ class DDRMemoryArbiter(LiteXModule):
     cascaded arbiters. An accepted untagged read keeps its owner until its
     actual response, regardless of a client's subsequent pending level.
 
+    Each port has at most one read in flight, and a port with an
+    outstanding read is not granted again until that read returns, so every
+    client sees the same per-port ordering as with a single global read.
+    Different ports' reads and writes overlap in the controller's command
+    queue. The controller returns reads in command order, so each read takes
+    a sequence number at issue and a return counter selects the owner of
+    each response.
+
     Accepted commands are posted into one output register that alone drives
     the DDR controller. Client readiness therefore depends only on arbiter
     registers, never on the controller's ready or another client's command.
@@ -45,7 +53,11 @@ class DDRMemoryArbiter(LiteXModule):
         video_prio_q.attr.add(("syn_preserve", 1))
         self.sync += [video_prio_q.eq(self.video_pending if video_priority else 0),
                       *[q.eq(p) for q,p in zip(pend_q,pending)]]
-        pending=pend_q
+        # A port with a read in flight is not eligible for a grant; its
+        # reservation would only block the others until the response.
+        own=[Signal() for _ in ports]
+        pending=[Signal() for _ in ports]
+        self.comb += [e.eq(q & ~o) for e,q,o in zip(pending,pend_q,own)]
         def _choice_match(previous, target):
             rank = (target - previous - 1) % len(ports)
             higher = [(previous + 1 + r) % len(ports) for r in range(rank)]
@@ -57,6 +69,12 @@ class DDRMemoryArbiter(LiteXModule):
         grant_next_oh = [Signal() for _ in ports]
         self.max_video_wait=Signal(32);self.unexpected_response=Signal()
         self.read_pending=busy=Signal()
+        self.comb += busy.eq(Cat(*own)!=0)
+        # Sequence numbers distinguish up to 2**seq_bits outstanding reads;
+        # with one read per port that is at least the port count.
+        seq_bits=max(1,(len(ports)-1).bit_length())
+        issue_seq=Signal(seq_bits);ret_seq=Signal(seq_bits)
+        seq=[Signal(seq_bits) for _ in ports];match=[Signal() for _ in ports]
         id_bits=(len(ports)-1).bit_length()
         grant,owner,last=Signal(id_bits),Signal(id_bits),Signal(id_bits,reset=2)
         valid=Signal();chosen=Signal(id_bits)
@@ -78,7 +96,7 @@ class DDRMemoryArbiter(LiteXModule):
         # Per-port readiness and response ownership are registered from the
         # next arbiter state, so each client's handshake starts at arbiter
         # registers.
-        ready=[Signal() for _ in ports];own=[Signal() for _ in ports]
+        ready=[Signal() for _ in ports]
         ready_q=[Signal() for _ in ports]
         ready_q_rdy=[Signal() for _ in ports]
         for s in ready_q_rdy:
@@ -90,16 +108,18 @@ class DDRMemoryArbiter(LiteXModule):
         for s in grant_sel:
             s.attr.add(("syn_maxfan", 32))
         valid_next=Signal();grant_next=Signal(id_bits)
-        busy_next=Signal();out_valid_next=Signal()
+        out_valid_next=Signal()
         raw_cmd = Signal(name="arb_raw_cmd")
         out_vld_nxt_rdy = [Signal(name=f"arb_ov_nxt_rdy{i}") for i in range(len(ports))]
         for s in out_vld_nxt_rdy:
             s.attr.add(("syn_keep", 1))
         # Next state assuming no command this cycle. An accepted command
         # clears valid_next, so it only needs to gate readiness at the end.
-        valid_idle=Signal();busy_idle=Signal()
-        video_preempt=Signal()
-        self.comb += video_preempt.eq(video_prio_q & busy_idle & (grant != 1))
+        valid_idle=Signal()
+        # Priority applies only while video can be granted; a video read in
+        # flight must not hold the grant away from the other clients.
+        video_prio=Signal()
+        self.comb += video_prio.eq(video_prio_q & ~own[1])
         rr_oh = [Signal() for _ in ports]
         self.comb += [
             *[
@@ -107,7 +127,7 @@ class DDRMemoryArbiter(LiteXModule):
                 for i in range(len(ports))
             ],
             *[
-                chosen_oh[i].eq(Mux(video_prio_q, Constant(1 if i == 1 else 0, 1), rr_oh[i]))
+                chosen_oh[i].eq(Mux(video_prio, Constant(1 if i == 1 else 0, 1), rr_oh[i]))
                 for i in range(len(ports))
             ],
         ]
@@ -127,17 +147,8 @@ class DDRMemoryArbiter(LiteXModule):
             valid_idle.eq(valid),grant_next.eq(grant),
             If(~valid & any_pending,valid_idle.eq(1),grant_next.eq(chosen)),
             If(valid & ~selected_pending,valid_idle.eq(0)),
-            # Priority video may withdraw another client's reservation while
-            # an earlier read is still outstanding. Such a reservation cannot
-            # have been offered yet (readiness requires ~busy_idle), so no
-            # client can observe the withdrawal.
-            If(valid & video_preempt,valid_idle.eq(0)),
             *[grant_next_oh[i].eq(Mux(~valid & any_pending, chosen_oh[i], grant == i)) for i in range(len(ports))],
             valid_next.eq(valid_idle & ~command),
-            busy_idle.eq(busy & ~memory.rd_data_valid),
-            busy_next.eq(busy),
-            If(command & read,busy_next.eq(1)),
-            If(busy & memory.rd_data_valid,busy_next.eq(0)),
             # A command is only possible with the slot empty, and the slot
             # can only issue when full, so each side needs one term only.
             raw_cmd.eq(Cat(*[q & p.cmd_en for q,p in zip(ready_q,ports)])!=0),
@@ -190,30 +201,38 @@ class DDRMemoryArbiter(LiteXModule):
         # in the following cycle without client enables reaching the register.
         # Without a command the slot's next state is out_valid & ~issued, so
         # the same gate also covers a slot still waiting for the controller.
+        self.sync += [
+            If(command & read,issue_seq.eq(issue_seq+1)),
+            If(memory.rd_data_valid,ret_seq.eq(ret_seq+1))]
         for i,p in enumerate(ports):
             # Once granted, this port's command is the selected command.
             port_fire = Signal()
+            # Readiness also assumes the port has no read in flight. A grant
+            # only goes to a port without one, so this term only matters on
+            # the cycle the port's own read is accepted.
+            own_idle = Signal()
             self.comb += [ready[i].eq(ready_q[i] & ~out_valid_rdy[i]),
                 port_fire.eq(ready_q[i] & ~out_valid_ctrl & p.cmd_en),
+                match[i].eq(own[i] & (seq[i] == ret_seq)),
+                own_idle.eq(own[i] & ~(memory.rd_data_valid & match[i])),
                 p.cmd_ready.eq(ready[i]),p.wr_data_rdy.eq(ready[i]),
                 p.rd_data.eq(rd_data_q),p.rd_data_valid.eq(rd_valid_q[i])]
             self.sync += [
-                ready_q[i].eq(valid_idle & ~busy_idle & grant_next_oh[i]),
-                ready_q_rdy[i].eq(valid_idle & ~busy_idle & grant_next_oh[i]),
-                If(port_fire & (p.cmd == 1), own[i].eq(1))
-                .Elif(memory.rd_data_valid,own[i].eq(0)),
-                rd_valid_q[i].eq(memory.rd_data_valid & own[i]),
+                ready_q[i].eq(valid_idle & ~own_idle & grant_next_oh[i]),
+                ready_q_rdy[i].eq(valid_idle & ~own_idle & grant_next_oh[i]),
+                If(port_fire & (p.cmd == 1), own[i].eq(1), seq[i].eq(issue_seq))
+                .Elif(memory.rd_data_valid & match[i],own[i].eq(0)),
+                rd_valid_q[i].eq(memory.rd_data_valid & match[i]),
                 hit[i].eq(port_fire),
                 If(hit[i],counts[i].eq(counts[i]+1))]
         # Debug counters (read through the GFX3D perf window; cleared with
         # it). Each counts a registered flag.
         self.perf_clear = Signal()
-        ctrl_rd_out = Signal(reset=0)
-        self.sync += If(memory.rd_data_valid,
-            ctrl_rd_out.eq(0),
-        ).Elif(memory.cmd_en & out_read,
-            ctrl_rd_out.eq(1),
-        )
+        # Reads accepted by the controller and not yet returned; summed per
+        # cycle it gives total controller read latency.
+        ctrl_rd_out = Signal(seq_bits + 1, reset=0)
+        self.sync += ctrl_rd_out.eq(ctrl_rd_out + (memory.cmd_en & out_read)
+                                    - memory.rd_data_valid)
         gfx_i = len(ports) - 1 if gfx2d is not None else None
         perf_flags = [
             memory.cmd_en & out_read,                                   # arb_ctrl_reads
@@ -227,7 +246,7 @@ class DDRMemoryArbiter(LiteXModule):
         ]
         self.perf = []
         for k, flag in enumerate(perf_flags):
-            fq = Signal(reset=0, name=f"arb_perf_f{k}")
+            fq = Signal(len(flag), reset=0, name=f"arb_perf_f{k}")
             lo = Signal(17, reset_less=True, name=f"arb_perf_lo{k}")
             hi = Signal(16, reset_less=True, name=f"arb_perf_hi{k}")
             v = Signal(32, name=f"arb_perf{k}")
@@ -246,9 +265,9 @@ class DDRMemoryArbiter(LiteXModule):
         self.sync += video_waiting.eq(self.video_pending | own[1])
         waited=Signal(24)
         self.sync += [
-            valid.eq(valid_next),grant.eq(grant_next),busy.eq(busy_next),
+            valid.eq(valid_next),grant.eq(grant_next),
             If(command,last.eq(grant),If(read,owner.eq(grant))),
-            If(memory.rd_data_valid & ~busy,self.unexpected_response.eq(1)),
+            If(memory.rd_data_valid & (Cat(*match)==0),self.unexpected_response.eq(1)),
             If(video.rd_data_valid | ~video_waiting,waited.eq(0))
             .Elif(waited!=0xffffff,waited.eq(waited+1)),
             If(waited>self.max_video_wait,self.max_video_wait.eq(waited))]

@@ -19,7 +19,8 @@ def bench():
         yield p.cmd_en.eq(1)
     yield memory.cmd_ready.eq(1)
     yield memory.wr_data_rdy.eq(1)
-    outstanding=None;delay=0;expected=None;delivered=None
+    # The controller returns reads in command order after a fixed latency.
+    queue=[];delivered=None;max_inflight=0
     for cycle in range(800):
         # Clients see a response one cycle after the controller returns it.
         seen=[]
@@ -30,24 +31,24 @@ def bench():
         assert seen==([] if delivered is None else [delivered]),(seen,delivered)
         delivered=None
         if (yield memory.rd_data_valid):
-            counts[outstanding]+=1
-            delivered=outstanding
-            outstanding=None
+            owner=queue.pop(0)[1]
+            counts[owner]+=1
+            delivered=owner
         yield memory.rd_data_valid.eq(0)
-        if delay:
-            delay-=1
-            if not delay:
-                yield memory.rd_data.eq(expected)
-                yield memory.rd_data_valid.eq(1)
+        if queue and queue[0][0]==cycle:
+            yield memory.rd_data.eq(0x12340000+queue[0][1])
+            yield memory.rd_data_valid.eq(1)
         if (yield memory.cmd_en):
-            assert outstanding is None,'another client stole an outstanding read'
-            outstanding=(yield memory.addr)//8
-            assert 0<=outstanding<4
-            expected=0x12340000+outstanding
-            delay=3
+            client=(yield memory.addr)//8
+            assert 0<=client<4
+            assert client not in [c for _,c in queue],'client has two reads in flight'
+            queue.append((cycle+12,client))
+            max_inflight=max(max_inflight,len(queue))
         yield
     assert min(counts)>10,counts
     assert max(counts)-min(counts)<=1,counts
+    # Different clients' reads overlap in the controller.
+    assert max_inflight>=3,max_inflight
 run_simulation(m,bench())
 
 
@@ -289,7 +290,7 @@ def _run_video_priority_case(latency=20, cycles=6000):
         yield mem.cmd_ready.eq(1); yield mem.wr_data_rdy.eq(1)
         yield gfx.cmd.eq(1); yield gfx.cmd_en.eq(1); yield gfx.addr.eq(0x400)
         yield vid.cmd.eq(1); yield vid.addr.eq(0x200)
-        state = 'SEND'; hold = 0; last_fire = None; outstanding = None
+        state = 'SEND'; hold = 0; last_fire = None; outstanding = []
         pipe = []; delivered = None; blocks = 0; idle = 0
         for cyc in range(cycles):
             seen = []
@@ -303,12 +304,14 @@ def _run_video_priority_case(latency=20, cycles=6000):
                 assert got == expect, (cyc, delivered, hex(got))
             delivered = None
             if (yield mem.rd_data_valid):
-                delivered = outstanding; outstanding = None
+                delivered = outstanding.pop(0)
             if (yield mem.cmd_en):
-                assert outstanding is None, (cyc, 'overlapping untagged reads')
-                outstanding = 'video' if (yield mem.addr) == 0x200 else 'gfx'
-                stats[outstanding] += 1
-                pipe.append((cyc + latency, outstanding))
+                who = 'video' if (yield mem.addr) == 0x200 else 'gfx'
+                assert who not in outstanding, (cyc, 'client has two reads in flight')
+                outstanding.append(who)
+                stats[who] += 1
+                stats['overlap'] = max(stats.get('overlap', 0), len(outstanding))
+                pipe.append((cyc + latency, who))
             vfire = (yield vid.cmd_ready) and (yield vid.cmd_en)
             nxt = 0; data = 0
             if pipe and pipe[0][0] <= cyc + 1:
@@ -344,6 +347,8 @@ def _run_video_priority_case(latency=20, cycles=6000):
     worst = max(stats['periods'])
     assert worst <= latency + 10, ('scanout interleaved with other reads', worst, latency)
     assert stats['gfx'] > 50 and stats['video'] > 100, stats
+    # GFX reads proceed while a scanout read is in flight.
+    assert stats['overlap'] == 2, stats
     return worst
 
 
