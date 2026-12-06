@@ -150,6 +150,11 @@ class Gfx3DEngine(Module):
         # BLIT 1-pixel/cycle writeback interface (shared with wb_cur)
         bl_emit_px = Signal()
         bl_d_blk = Signal(26, reset_less=True)
+        # bl_d_blk changes only in BLIT_ROW_START / BLIT_WR_NEXT and BLIT_STEP
+        # always sits between, so a free-running +1 keeps the 26-bit
+        # increment off the FSM update path.
+        bl_d_blk_inc = Signal(26, reset_less=True)
+        self.sync += bl_d_blk_inc.eq(bl_d_blk + 1)
         bl_d_px = Signal(4, reset_less=True)
         b1_h16 = Signal(16)
 
@@ -478,7 +483,9 @@ class Gfx3DEngine(Module):
         dma_blk = Signal(26, reset_less=True)
         z_blk_end = Signal(z_blk_bits, reset_less=True)
         z_word_idx = Signal(3, reset_less=True)
-        z_flush_y = Signal(12, reset_less=True)
+        # DMA block base of the resident Z row, captured when it is loaded so
+        # a later flush does not recompute (or re-multiply) its address.
+        z_row_dma = Signal(26, reset_less=True)
         z_row_byte_addr = Signal(32)
         self.comb += z_row_byte_addr.eq(zbuf_addr + ymul_q)
 
@@ -573,7 +580,17 @@ class Gfx3DEngine(Module):
             *[tx_buf_ce_h[h].eq(tx_load_wb_h[h] | tx_load_rd_h[h] | tx_sh_clr_q[h]) for h in range(16)],
         ]
 
-        self.comb += pipe.zbuf.ext_wr_dat32.eq(tx_buf[0:32])
+        z_parts, z_subs = pipe.zbuf.parts, pipe.zbuf.subs
+        z_sw = 16 * z_parts
+        self.comb += pipe.zbuf.ext_wr_dat.eq(
+            Array([tx_buf[z_sw * q:z_sw * (q + 1)] for q in range(z_subs)])[pipe.zbuf.ext_wr_sub])
+        # Z flush keeps tx_buf's 32-bit top shift-in: word w (lanes 2w, 2w+1)
+        # is the (w % (parts/2))-th 32-bit slice of sub-block w // (parts/2).
+        z_wps = z_parts // 2
+        z_flush_w32 = Signal(32)
+        self.comb += z_flush_w32.eq(
+            Array([pipe.zbuf.ext_rd_dat[32 * i:32 * (i + 1)] for i in range(z_wps)])[z_word_idx[:max((z_wps - 1).bit_length(), 1)]]
+            if z_wps > 1 else pipe.zbuf.ext_rd_dat[0:32])
 
         ld_beat1_sh32_h = [Signal(name=f"g3d_ld_b1_h{k}") for k in range(8)]
         for _s in ld_beat1_sh32_h:
@@ -619,7 +636,7 @@ class Gfx3DEngine(Module):
                                 clr_pat32[16 * (h & 1):16 * ((h & 1) + 1)],
                                 tx_buf[16 * (h + 2):16 * (h + 3)] if h < 14
                                 else Mux(tx_sh_z_in_h[h],
-                                         pipe.zbuf.ext_rd_dat32[16 * (h & 1):16 * ((h & 1) + 1)],
+                                         z_flush_w32[16 * (h & 1):16 * ((h & 1) + 1)],
                                          Constant(0, 16)),
                             ),
                         ),
@@ -996,6 +1013,11 @@ class Gfx3DEngine(Module):
             ),
         )
         fsm.act("Z_SYNC_CHK",
+            # Start the new row's address multiply now; flush no longer uses
+            # the multiplier, so Z_LOAD_INIT can skip its wait state.
+            mul_en.eq(1),
+            mul_y.eq(pipe.tri.row_y),
+            mul_s.eq(zbuf_stride_bytes),
             If(z_span_hit_r,
                 pipe.tri.row_sync_ack.eq(1),
                 NextState("RUN_TRAP"),
@@ -1003,10 +1025,10 @@ class Gfx3DEngine(Module):
                 NextValue(z_sync_after_flush, 1),
                 If(z_row_mismatch_r,
                     If(z_dirty_any,
-                        NextValue(z_flush_y, z_cur_y),
+                        NextValue(dma_blk, z_row_dma),
                         NextValue(z_blk_idx, z_dirty_min),
                         NextValue(z_blk_end, z_dirty_max),
-                        NextState("Z_FLUSH_MUL"),
+                        NextState("Z_FLUSH_PROBE"),
                     ).Else(
                         z_inv_all.eq(1),
                         NextState("Z_LOAD_INIT"),
@@ -1036,10 +1058,10 @@ class Gfx3DEngine(Module):
                 wb_promote_req.eq(1),
             ).Elif(z_row_valid & z_dirty_any,
                 NextValue(z_sync_after_flush, 0),
-                NextValue(z_flush_y, z_cur_y),
+                NextValue(dma_blk, z_row_dma),
                 NextValue(z_blk_idx, z_dirty_min),
                 NextValue(z_blk_end, z_dirty_max),
-                NextState("Z_FLUSH_MUL"),
+                NextState("Z_FLUSH_PROBE"),
             ).Else(
                 z_inv_all.eq(1),
                 NextState("BARRIER_DISPATCH"),
@@ -1057,24 +1079,11 @@ class Gfx3DEngine(Module):
         )
 
         # --- Z-Buffer Flush Dirty Blocks (8-cycle 32-bit shift per dirty block) ---
-        fsm.act("Z_FLUSH_MUL",
-            mul_en.eq(1),
-            mul_y.eq(z_flush_y),
-            mul_s.eq(zbuf_stride_bytes),
-            NextState("Z_FLUSH_WAIT"),
-        )
-        fsm.act("Z_FLUSH_WAIT",
-            NextState("Z_FLUSH_BASE"),
-        )
-        fsm.act("Z_FLUSH_BASE",
-            NextValue(dma_blk, z_row_byte_addr[5:31]),
-            NextState("Z_FLUSH_SCAN"),
-        )
         fsm.act("Z_FLUSH_SCAN",
             If(z_cur_dirty_hit_r,
                 pipe.zbuf.ext_rd_en.eq(1),
                 pipe.zbuf.ext_rd_blk.eq(z_blk_idx),
-                pipe.zbuf.ext_rd_word.eq(0),
+                pipe.zbuf.ext_rd_sub.eq(0),
                 NextValue(z_word_idx, 0),
                 NextState("Z_FLUSH_PACK"),
             ).Elif(z_blk_at_end_r,
@@ -1102,7 +1111,7 @@ class Gfx3DEngine(Module):
             ).Else(
                 pipe.zbuf.ext_rd_en.eq(1),
                 pipe.zbuf.ext_rd_blk.eq(z_blk_idx),
-                pipe.zbuf.ext_rd_word.eq(z_word_idx + 1),
+                pipe.zbuf.ext_rd_sub.eq((z_word_idx + 1) >> max((z_wps - 1).bit_length(), 0)),
                 NextValue(z_word_idx, z_word_idx + 1),
             ),
         )
@@ -1137,13 +1146,11 @@ class Gfx3DEngine(Module):
             NextValue(z_cur_y, pipe.tri.row_y),
             NextValue(z_blk_idx, span_lo),
             NextValue(z_blk_end, span_hi),
-            NextState("Z_LOAD_MUL"),
-        )
-        fsm.act("Z_LOAD_MUL",
             NextState("Z_LOAD_BASE"),
         )
         fsm.act("Z_LOAD_BASE",
             NextValue(dma_blk, z_row_byte_addr[5:31]),
+            NextValue(z_row_dma, z_row_byte_addr[5:31]),
             NextState("Z_LOAD_SCAN"),
         )
         fsm.act("Z_LOAD_SCAN",
@@ -1175,12 +1182,13 @@ class Gfx3DEngine(Module):
                 NextState("Z_LOAD_UNPACK"),
             ),
         )
+        # tx_buf captured the 256-bit beat on ui_rd_valid; store it as
+        # 16*parts-bit sub-blocks.
         fsm.act("Z_LOAD_UNPACK",
             pipe.zbuf.ext_wr_en.eq(1),
             pipe.zbuf.ext_wr_blk.eq(z_blk_idx),
-            pipe.zbuf.ext_wr_word.eq(z_word_idx),
-            tx_sh_z_out.eq(1),
-            If(z_word_idx == 7,
+            pipe.zbuf.ext_wr_sub.eq(z_word_idx),
+            If(z_word_idx == z_subs - 1,
                 z_set_loaded_en.eq(1),
                 If(z_blk_at_end_r,
                     z_mark_row_valid.eq(1),
@@ -1382,7 +1390,6 @@ class Gfx3DEngine(Module):
         next_sh_z_out = (
             (fsm.ongoing("FETCH_B0_WAIT") & self.ui_rd_valid)
             | (fsm.ongoing("FETCH_BN_WAIT") & self.ui_rd_valid & (fetch_beat_idx != 3))
-            | (fsm.ongoing("Z_LOAD_WAIT") & self.ui_rd_valid)
             | (fsm.ongoing("TMEM_RD_WAIT") & self.ui_rd_valid)
             | (tx_sh_z_out_q & (z_word_idx != 7))
         )
@@ -1461,7 +1468,7 @@ class Gfx3DEngine(Module):
                     NextState("BLIT_ROW_START"),
                 ),
             ).Else(
-                NextValue(bl_d_blk, bl_d_blk + 1),
+                NextValue(bl_d_blk, bl_d_blk_inc),
                 NextValue(bl_d_px, 0),
                 NextState("BLIT_STEP"),
             ),

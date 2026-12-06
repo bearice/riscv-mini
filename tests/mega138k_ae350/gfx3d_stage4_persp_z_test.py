@@ -198,13 +198,13 @@ class Stage4PerspZTest(unittest.TestCase):
             f"({len(obs)} px, max_err_u={max_err_u:.5f}, max_err_v={max_err_v:.5f})"
         )
 
-    def test_2bank_32bit_zbuf_8cycle_load_store_and_late_z(self):
+    def test_zbuf_sub_block_load_store_and_late_z(self):
         dut = LateZ8BankHarness()
         zbuf = dut.zbuf
         eng = dut.eng
 
-        # Load a 256-bit beat (16 Z values) into blk=1 via 8-cycle ext_wr,
-        # stream Early-Z comparisons over pixels 16..23, then read back in 8 cycles!
+        # Load a 256-bit beat (16 Z values) into blk=1 as sub-blocks,
+        # stream Early-Z comparisons over pixels 16..23, then read it back.
         z_init = [0x8000 + i * 0x100 for i in range(16)]
         words32 = [z_init[2 * w] | (z_init[2 * w + 1] << 16) for w in range(8)]
         out_beat = [0]
@@ -217,12 +217,14 @@ class Stage4PerspZTest(unittest.TestCase):
             yield zbuf.z_func.eq(Z_LESS)
             yield zbuf.color_write_en.eq(1)
 
-            # 8-cycle 32-bit load of blk=1
+            # Sub-block load of blk=1 (16*parts bits per cycle)
+            beat = sum(w << (32 * i) for i, w in enumerate(words32))
+            sw = 16 * zbuf.parts
             yield zbuf.ext_wr_en.eq(1)
             yield zbuf.ext_wr_blk.eq(1)
-            for w in range(8):
-                yield zbuf.ext_wr_word.eq(w)
-                yield zbuf.ext_wr_dat32.eq(words32[w])
+            for sub in range(zbuf.subs):
+                yield zbuf.ext_wr_sub.eq(sub)
+                yield zbuf.ext_wr_dat.eq((beat >> (sw * sub)) & ((1 << sw) - 1))
                 yield
             yield zbuf.ext_wr_en.eq(0)
             yield
@@ -258,19 +260,18 @@ class Stage4PerspZTest(unittest.TestCase):
                 for _ in range(4):
                     yield
 
-            # 8-cycle 32-bit readback of blk=1
+            # Sub-block readback of blk=1 (data valid the cycle after each read)
+            sw = 16 * zbuf.parts
             yield zbuf.ext_rd_en.eq(1)
             yield zbuf.ext_rd_blk.eq(1)
-            yield zbuf.ext_rd_word.eq(0)
-            yield
-            for w in range(8):
-                if w < 7:
-                    yield zbuf.ext_rd_word.eq(w + 1)
-                else:
-                    yield zbuf.ext_rd_en.eq(0)
+            for sub in range(zbuf.subs):
+                yield zbuf.ext_rd_sub.eq(sub)
                 yield
-                r = (yield zbuf.ext_rd_dat32)
-                out_beat[0] |= r << (32 * w)
+                if sub:
+                    out_beat[0] |= (yield zbuf.ext_rd_dat) << (sw * (sub - 1))
+            yield zbuf.ext_rd_en.eq(0)
+            yield
+            out_beat[0] |= (yield zbuf.ext_rd_dat) << (sw * (zbuf.subs - 1))
 
         run_simulation(dut, {"ddr": drive()}, clocks={"ddr": 10})
 
@@ -280,7 +281,7 @@ class Stage4PerspZTest(unittest.TestCase):
             self.assertEqual(got[i], exp, f"blk1 lane {i}: got 0x{got[i]:04x}, exp 0x{exp:04x}")
         for i in range(8, 16):
             self.assertEqual(got[i], z_init[i], f"blk1 lane {i} must stay intact")
-        print("PASS GFX3D v2 Stage 4: 2-bank 32-bit ZBufferUnit 8-cycle load/store & Late-Z verified")
+        print("PASS GFX3D v2 Stage 4: multi-memory ZBufferUnit sub-block load/store & Late-Z verified")
 
     def test_persp_recip_stall_varying_q(self):
         def run_seq(stalls):

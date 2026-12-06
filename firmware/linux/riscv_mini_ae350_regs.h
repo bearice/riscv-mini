@@ -596,6 +596,9 @@ static inline int ae350_gfx2d_scale(void __iomem *gfx,
 
 	if (!(readl(gfx + AE350_G_CAP) & AE350_GFX_CAP_SCALE))
 		return -ENODEV;
+	/* Blending needs the programmable shader; plain scale does not. */
+	if (do_blend && !(readl(gfx + AE350_G_CAP) & AE350_GFX_CAP_SHADER))
+		return -ENODEV;
 	cfg = (do_blend ? 1u : 0u) | BIT(4) | BIT(8) | BIT(11) | (src_fmt << 12);
 	if (do_blend)
 		cfg |= BIT(5);

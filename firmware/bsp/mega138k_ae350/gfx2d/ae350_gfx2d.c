@@ -281,6 +281,9 @@ int ae350_gfx2d_scale(uint32_t src, uint32_t src_stride,
         sync_rect(dst, dst_stride, (uint32_t)drow, dst_height))
         return AE350_GFX2D_ADDR;
     int do_blend = (alpha < 255u) || (flags & AE350_GFX2D_FLAG_BLEND);
+    /* Blending needs the programmable shader; plain scale does not. */
+    if (do_blend && !(R(GFX2D_CAP) & AE350_GFX2D_CAP_SHADER))
+        return AE350_GFX2D_UNSUPPORTED;
     uint32_t cfg = (do_blend ? 1u : 0u) | (1u << 4) | (1u << 8) |
                    (1u << 11) | (src_format << 12);
     if (do_blend) cfg |= (1u << 5);

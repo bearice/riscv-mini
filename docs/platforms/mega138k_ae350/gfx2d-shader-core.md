@@ -429,6 +429,8 @@ $$\text{top} = \text{LERP}(P_{10}, P_{00}, f_u),\quad \text{bot} = \text{LERP}(P
 
 启用 GFX2D-PPU 后的完整 `GFX2D_CAP` 常量值为 **`0x0FEF`**。
 
+当前 SoC 构建（`address_map.GFX2D_SHADER = False`）为给 GFX3D 腾出逻辑资源，去掉了可编程 Shader ALU 与 Stage 2 LUT，运行时 CAP 寄存器读回 **`0x076F`**（清除 `bit7 SHADER` 与 `bit11 LUT`）；机器接口描述中的 `gfx2d.cap` 属于 `image_abi()`，保持 `0x0FEF` 以兼容已安装的 Flash 镜像。普通缩放（`OP_SCALE_BLIT`，单级 `MOV R0, SRC`，最近邻/双线性、格式转换与抖动）保持不变；`OP_SHADER`、多级程序与读取 DST 的缩放（混合）返回 `ERR_UNSUPPORTED`。驱动按 CAP 位回退到 CPU 路径。
+
 ### 7.2 扩展 APB 寄存器映射表（偏移 `0x58 ~ 0xC0`）
 
 | 偏移 | 寄存器名 | 读写 | 位域与硬件合同说明 |

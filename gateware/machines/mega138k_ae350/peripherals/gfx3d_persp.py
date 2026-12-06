@@ -375,27 +375,36 @@ def eval_z_func(z_new, z_old, z_func, z_test_en):
 
 
 class ZBufferUnit(Module):
-    """2-bank 32-bit Z_LB line depth buffer with Early-Z compare and Late-Z writeback.
+    """Multi-memory Z_LB line depth buffer with Early-Z compare and Late-Z writeback.
 
-    Normal fragment reads/writes address a single bank via x[0] at II=1.
-    External DDR3 load/store accesses 2 banks in parallel (32 bits = 2 x 16-bit
-    pixels per cycle, taking 8 cycles per 256-bit DDR beat via ext_word=0..7).
+    ``parts`` 16-bit memories hold each 16-pixel block as ``16 // parts``
+    sub-blocks at addresses ``blk * subs + sub``; memory ``j`` holds lane
+    ``sub * parts + j``. External DDR3 load/store moves one ``16 * parts``-bit
+    sub-block per cycle. Fragment reads/writes touch one lane in memory
+    ``x % parts``: an Early-Z read and a Late-Z write of different pixels never
+    hit the same memory and address in one cycle (no BSRAM collision).
     """
 
-    def __init__(self, max_width=2048, clock_domain="ddr"):
+    def __init__(self, max_width=2048, clock_domain="ddr", parts=4):
         assert max_width >= 16 and max_width % 16 == 0
+        assert parts in (2, 4, 8, 16)
         self.max_width = max_width
-        self.bank_depth = max_width // 2
-        self.adr_bits = (self.bank_depth - 1).bit_length()
-        self.blk_bits = (max_width // 16 - 1).bit_length()
+        self.parts = parts
+        self.subs = subs = 16 // parts
+        self.sub_bits = sub_bits = (subs - 1).bit_length()
+        self.part_bits = part_bits = (parts - 1).bit_length()
+        self.blk_depth = max_width // 16
+        self.blk_bits = max((self.blk_depth - 1).bit_length(), 1)
+        depth = self.blk_depth * subs
+        width = 16 * parts
 
-        self.banks = [Memory(16, self.bank_depth) for _ in range(2)]
-        self.specials += self.banks
+        self.mems = [Memory(16, depth, name=f"g3d_zlb_m{j}") for j in range(parts)]
+        self.specials += self.mems
         self.rd_ports = [
-            m.get_port(has_re=True, clock_domain=clock_domain) for m in self.banks
+            m.get_port(has_re=True, clock_domain=clock_domain) for m in self.mems
         ]
         self.wr_ports = [
-            m.get_port(write_capable=True, clock_domain=clock_domain) for m in self.banks
+            m.get_port(write_capable=True, clock_domain=clock_domain) for m in self.mems
         ]
         self.specials += self.rd_ports + self.wr_ports
 
@@ -421,64 +430,65 @@ class ZBufferUnit(Module):
         self.we_color = Signal()
         self.we_z = Signal()
 
-        # 2-bank 32-bit external Z line-buffer load/store port (8 cycles per 256b beat)
+        # Sub-block external load/store port (16*parts bits per cycle).
+        # ext_rd_dat is valid the cycle after ext_rd_en.
         self.ext_rd_en = Signal()
         self.ext_rd_blk = Signal(self.blk_bits)
-        self.ext_rd_word = Signal(3)
-        self.ext_rd_dat32 = Signal(32)
+        self.ext_rd_sub = Signal(max(sub_bits, 1))
+        self.ext_rd_dat = Signal(width)
         self.ext_wr_en = Signal()
         self.ext_wr_en.attr.add(("syn_maxfan", 32))
         self.ext_wr_blk = Signal(self.blk_bits)
-        self.ext_wr_word = Signal(3)
-        self.ext_wr_dat32 = Signal(32)
+        self.ext_wr_sub = Signal(max(sub_bits, 1))
+        self.ext_wr_dat = Signal(width)
 
-        # Synchronous single-bank Early-Z read vs 2-bank ext_rd
-        rd_bank = Signal()
-        rd_bank_q = Signal(reset_less=True)
+        rd_sel = Signal(max(part_bits, 1))
+        rd_sel_q = Signal(max(part_bits, 1), reset_less=True)
         z_new_q = Signal(16, reset_less=True)
-        self.comb += rd_bank.eq(self.rd_x[0])
+        self.comb += rd_sel.eq(self.rd_x[0:part_bits])
         self.sync += If(~self.stall,
             z_new_q.eq(self.z_new_in),
-            rd_bank_q.eq(rd_bank),
+            rd_sel_q.eq(rd_sel),
         )
 
-        ext_rd_bank_adr = Signal(self.adr_bits)
-        ext_wr_bank_adr = Signal(self.adr_bits)
-        pipe_rd_adr = Signal(self.adr_bits)
-        pipe_wr_adr = Signal(self.adr_bits)
+        abits = self.blk_bits + sub_bits
+        pipe_rd_adr = Signal(abits)
+        pipe_wr_adr = Signal(abits)
+        ext_rd_adr = Signal(abits)
+        ext_wr_adr = Signal(abits)
         self.comb += [
-            ext_rd_bank_adr.eq(Cat(self.ext_rd_word, self.ext_rd_blk)),
-            ext_wr_bank_adr.eq(Cat(self.ext_wr_word, self.ext_wr_blk)),
-            pipe_rd_adr.eq(self.rd_x[1:1 + self.adr_bits]),
-            pipe_wr_adr.eq(self.out_x[1:1 + self.adr_bits]),
+            pipe_rd_adr.eq(Cat(self.rd_x[part_bits:4], self.rd_x[4:4 + self.blk_bits])),
+            pipe_wr_adr.eq(Cat(self.out_x[part_bits:4], self.out_x[4:4 + self.blk_bits])),
+            ext_rd_adr.eq(Cat(self.ext_rd_sub[:sub_bits], self.ext_rd_blk)),
+            ext_wr_adr.eq(Cat(self.ext_wr_sub[:sub_bits], self.ext_wr_blk)),
         ]
 
         # Late-Z atomic writeback gating
-        wr_bank = Signal()
+        wr_sel = Signal(max(part_bits, 1))
         self.comb += [
             self.we_color.eq(self.out_valid & self.color_write_en & self.out_we_color_raw),
             self.we_z.eq(self.out_valid & self.z_write_en & self.out_we_z_raw),
-            wr_bank.eq(self.out_x[0]),
+            wr_sel.eq(self.out_x[0:part_bits]),
         ]
 
-        for b in range(2):
+        for j in range(parts):
             self.comb += [
-                self.rd_ports[b].adr.eq(Mux(self.ext_rd_en, ext_rd_bank_adr, pipe_rd_adr)),
-                self.rd_ports[b].re.eq(Mux(self.ext_rd_en, 1, ~self.stall)),
-                self.ext_rd_dat32[16 * b:16 * (b + 1)].eq(self.rd_ports[b].dat_r),
-                self.wr_ports[b].adr.eq(Mux(self.ext_wr_en, ext_wr_bank_adr, pipe_wr_adr)),
-                self.wr_ports[b].dat_w.eq(
-                    Mux(self.ext_wr_en, self.ext_wr_dat32[16 * b:16 * (b + 1)], self.out_z_new)
+                self.rd_ports[j].adr.eq(Mux(self.ext_rd_en, ext_rd_adr, pipe_rd_adr)),
+                self.rd_ports[j].re.eq(Mux(self.ext_rd_en, 1, ~self.stall)),
+                self.ext_rd_dat[16 * j:16 * (j + 1)].eq(self.rd_ports[j].dat_r),
+                self.wr_ports[j].adr.eq(Mux(self.ext_wr_en, ext_wr_adr, pipe_wr_adr)),
+                self.wr_ports[j].dat_w.eq(
+                    Mux(self.ext_wr_en, self.ext_wr_dat[16 * j:16 * (j + 1)], self.out_z_new)
                 ),
-                self.wr_ports[b].we.eq(
-                    Mux(self.ext_wr_en, 1, self.we_z & (wr_bank == b))
+                self.wr_ports[j].we.eq(
+                    Mux(self.ext_wr_en, 1, self.we_z & (wr_sel == j))
                 ),
             ]
 
         z_old_c = Signal(16)
         z_old_r = Signal(16, reset_less=True)
         z_new_q2 = Signal(16, reset_less=True)
-        self.comb += z_old_c.eq(Mux(rd_bank_q, self.rd_ports[1].dat_r, self.rd_ports[0].dat_r))
+        self.comb += z_old_c.eq(Array([p.dat_r for p in self.rd_ports])[rd_sel_q])
         self.sync += If(~self.stall,
             z_old_r.eq(z_old_c),
             z_new_q2.eq(z_new_q),

@@ -359,7 +359,7 @@ class DDRSoC(LiteXModule):
             from gateware.machines.mega138k_ae350.peripherals.ethernet_sfp_10g import EthernetSFP10G
             self.sfp = EthernetSFP10G(platform, platform.request('sfp0'), platform.request('sfp1'))
         from gateware.machines.mega138k_ae350.peripherals.gfx2d import Gfx2D
-        self.gfx2d = Gfx2D(ddr_size=ae350_map.DDR_SIZE)
+        self.gfx2d = Gfx2D(ddr_size=ae350_map.DDR_SIZE, shader=ae350_map.GFX2D_SHADER)
         self.ext = AE350Fabric(self.cpu, registers, io_map, ae350_map, video=video, sd=self.sd,
                                flash=self.cpu.flash_apb, usb=self.usb_registers, ethernet=self.ethernet_dma,
                                sfp=self.sfp, gfx2d=self.gfx2d)
@@ -464,6 +464,8 @@ class DDRSoC(LiteXModule):
             *['puts $syn_constraints {INS "ae350_ddr_fifo_%d" syn_ramstyle=block_ram}' % width
               for width in (REQ_WIDTH, RESP_WIDTH)],
             'puts $syn_constraints {INS "g3d_sb_mem" syn_ramstyle=block_ram}',
+            *['puts $syn_constraints {INS "g3d_zlb_m%d" syn_ramstyle=block_ram}' % j
+              for j in range(4)],
             'puts $syn_constraints {INS "f3d_sb6_mem" syn_ramstyle=block_ram}',
             'puts $syn_constraints {INS "g3d_recip_lut" syn_romstyle=block_rom}',
             'close $syn_constraints',

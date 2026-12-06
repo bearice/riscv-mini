@@ -998,6 +998,7 @@ class _UIEngine(LiteXModule):
         line_mask = Signal(32)
         rd_block = Signal(256)
         counter = Signal(max=ui_timeout + 2)
+        timed_out = Signal(reset=0)
         self.state = uistate = OneHotFSM(reset_state="IDLE")
         if pending_out is not None:
             self.comb += pending_out.eq(uistate.ongoing('SEND'))
@@ -1080,11 +1081,11 @@ class _UIEngine(LiteXModule):
             ui.wr_data_end.eq(write_accept),
             If(is_write,
                 If(~write_accept,
-                    If(counter == ui_timeout, NextState("FAIL")),
+                    If(timed_out, NextState("FAIL")),
                 ).Else(NextState("WPUSH")),
             ).Else(
                 If(~ui.cmd_ready,
-                    If(counter == ui_timeout, NextState("FAIL")),
+                    If(timed_out, NextState("FAIL")),
                 ).Else(NextState("WAITDATA")),
             ),
         )
@@ -1093,8 +1094,15 @@ class _UIEngine(LiteXModule):
         # ui_timeout, so the counter never exceeds ui_timeout + 1.
         counting = Signal()
         self.comb += counting.eq(uistate.ongoing("SEND") | uistate.ongoing("WAITDATA"))
-        self.sync += If(~counting | (uistate.ongoing("SEND") & ~is_write & ui.cmd_ready),
-                        counter.eq(0)).Else(counter.eq(counter + 1))
+        # timed_out is registered from the counter's next value, so it equals
+        # (counter == ui_timeout) without a 19-bit compare in the FSM logic.
+        counter_next = Signal.like(counter)
+        self.comb += If(~counting | (uistate.ongoing("SEND") & ~is_write & ui.cmd_ready),
+                        counter_next.eq(0)).Else(counter_next.eq(counter + 1))
+        self.sync += [
+            counter.eq(counter_next),
+            timed_out.eq(counter_next == ui_timeout),
+        ]
         uistate.act("WPUSH",
             resp.din.eq(Cat(Constant(0, 256), Constant(0, 1))),
             resp.we.eq(1),
@@ -1107,7 +1115,7 @@ class _UIEngine(LiteXModule):
             If(ui.rd_data_valid,
                 NextValue(rd_block, ui.rd_data),
                 NextState("PUSH"),
-            ).Elif(counter == ui_timeout,
+            ).Elif(timed_out,
                 NextState("FAIL"),
             ),
         )

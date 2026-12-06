@@ -736,6 +736,53 @@ class ShaderALU(LiteXModule):
         ]
 
 
+class PassALU(LiteXModule):
+    """ShaderALU stand-in for builds without the programmable shader.
+
+    It reproduces the single-stage ``MOV R0, SRC`` program: the source
+    pixel travels the same six registers as ShaderALU's p1..p4/src_out path
+    (which matches the engine's 6-slot ``alu_sub`` rotation), and R0 is that
+    source. Predicates and discard stay clear. Plain scale blits keep their
+    exact timing and output; programmable shading is reported unsupported.
+    """
+    DEPTH = 6
+
+    def __init__(self):
+        self.insts = [Signal(64) for _ in range(4)]
+        self.stage_idx = Signal(2)
+        self.stage_next = Signal(2)
+        self.last_stage = Signal(2)
+        self.r_in = [[Signal((16, True)) for _ in range(4)] for _ in range(4)]
+        self.src_pix = [Signal((16, True)) for _ in range(4)]
+        self.dst_pix = [Signal((16, True)) for _ in range(4)]
+        self.next_in_ce = Signal()
+        self.p0_src = [Signal((16, True)) for _ in range(4)]
+        self.p0_dst = [Signal((16, True)) for _ in range(4)]
+        self.p0_r2 = [Signal((16, True)) for _ in range(4)]
+        self.p0_r3 = [Signal((16, True)) for _ in range(4)]
+        self.fg_pix = [Signal(8) for _ in range(4)]
+        self.bg_pix = [Signal(8) for _ in range(4)]
+        self.uniforms = [[Signal(8) for _ in range(4)] for _ in range(8)]
+        self.p_in = Signal()
+        self.discard_in = Signal()
+
+        self.r_out = [[Signal((16, True)) for _ in range(4)] for _ in range(4)]
+        self.src_out = [Signal((16, True), reset_less=True) for _ in range(4)]
+        self.dst_out = [Signal((16, True)) for _ in range(4)]
+        self.p_out = Signal()
+        self.discard_out = Signal()
+
+        for c in range(4):
+            chain = [Signal((16, True), reset_less=True)
+                     for _ in range(self.DEPTH - 1)]
+            src = self.src_pix[c]
+            for reg in chain:
+                self.sync += reg.eq(src)
+                src = reg
+            self.sync += self.src_out[c].eq(src)
+            self.comb += self.r_out[0][c].eq(self.src_out[c])
+
+
 class BilinearFilter(LiteXModule):
     """2x2 texture filter built from the LERP primitive of the shader ISA.
 
@@ -868,7 +915,7 @@ class Frag3DPort:
 
 class Gfx2DEngine(LiteXModule):
     def __init__(self, pal_port, lut_ports, ddr_size=1 << 30,
-                 response_timeout=1 << 18, ext_rd_valid=False):
+                 response_timeout=1 << 18, ext_rd_valid=False, shader=True):
         self.ui = DDR3UI()
         self.req = Signal()
         self.ack = Signal()
@@ -904,7 +951,7 @@ class Gfx2DEngine(LiteXModule):
         inst2 = Cat(inst2_lo, inst2_hi)
         inst3 = Cat(inst3_lo, inst3_hi)
 
-        last_stage = shader_cfg[0:2]
+        last_stage = shader_cfg[0:2] if shader else Constant(0, 2)
         uses_src = shader_cfg[4]
         uses_dst = shader_cfg[5]
         bilinear_en = shader_cfg[6]
@@ -1367,7 +1414,10 @@ class Gfx2DEngine(LiteXModule):
         p0_r3 = [Signal(16, reset_less=True) for _ in range(4)]
 
         # Time-multiplexed Shader ALU (5-cycle pipeline x 4 passes = 20 cycles per 5 pixels)
-        self.stage0 = alu = ShaderALU(lut_ports=lut_ports, use_p0_mux=True)
+        if shader:
+            self.stage0 = alu = ShaderALU(lut_ports=lut_ports, use_p0_mux=True)
+        else:
+            self.stage0 = alu = PassALU()
         for s_idx, inst in enumerate((inst0, inst1, inst2, inst3)):
             self.comb += alu.insts[s_idx].eq(inst)
         self.comb += [
@@ -1778,7 +1828,7 @@ class Gfx2DEngine(LiteXModule):
                 misplaced.append(inst_op == 0x30)
             inst_bad_terms.append((last_stage >= k) &
                                   reduce(or_, misplaced))
-        self.sync += inst_bad.eq(reduce(or_, inst_bad_terms))
+        self.sync += inst_bad.eq(reduce(or_, inst_bad_terms) if shader else 0)
         # BILINEAR_EN => SCALE_EN => USES_SRC, and OP_SCALE_BLIT requires
         # SCALE_EN, so the datapath only ever sees consistent modes.
         src_dim_bad = (src_w == 0) | (src_w > 16384) | \
@@ -1798,12 +1848,22 @@ class Gfx2DEngine(LiteXModule):
         # the comparisons registered during INIT2..INIT2B2.
         # Three register levels: local_desc settles at least five cycles
         # before INIT2C reads desc_bad (IDLE start, INIT .. INIT2B2).
+        # Without the programmable shader only the plain one-stage MOV scale
+        # remains: OP_SHADER, extra stages and DST reads are unsupported.
+        if shader:
+            shader_unsup = Constant(0, 1)
+        else:
+            shader_unsup = ((op == OP_SHADER) |
+                            ((op == OP_SCALE_BLIT) &
+                             ((shader_cfg[0:2] != 0) | uses_dst)))
+        unsup_q = Signal(reset_less=True)
+        self.sync += unsup_q.eq((op > OP_SCALE_BLIT) | shader_unsup)
         desc_bad = Signal(reset_less=True)
         desc_bad_flags = [Signal(reset_less=True) for _ in range(8)]
         desc_bad_terms = [Signal(reset_less=True) for _ in range(3)]
         f = desc_bad_flags
         self.sync += [
-            f[0].eq((op > OP_SCALE_BLIT) | op_hi_bad),
+            f[0].eq((op > OP_SCALE_BLIT) | op_hi_bad | shader_unsup),
             f[1].eq(dim_bad),
             f[2].eq(dst_fmt_bad),
             f[3].eq((src_addr[0:5] != dst_addr[0:5]) |
@@ -1852,7 +1912,7 @@ class Gfx2DEngine(LiteXModule):
                 NextValue(delta_src, Mux(op == OP_IMAGE_BLIT, blit_wb,
                                          Mux(dir_down, neg_src_stride, src_stride))),
                 If(static_bad_reg,
-                   NextValue(err, Mux(op > OP_SCALE_BLIT, ERR_UNSUPPORTED, ERR_PARAM)),
+                   NextValue(err, Mux(unsup_q, ERR_UNSUPPORTED, ERR_PARAM)),
                    NextState('FINISH')
                 ).Elif(scaled_src_oob,
                    NextValue(err, ERR_ADDR),
@@ -2163,8 +2223,15 @@ class Gfx2DEngine(LiteXModule):
             cur_src_byte.eq(src_row_start + (tile_x << src_bpp_shift)),
             cur_dst_byte.eq(row_start + (tile_x << dst_bpp_shift)),
         ]
+        # tile_x and the row starts settle on the edge into T_SETUP and hold
+        # until T_TILE_NEXT, so a free-running registered sum is valid from
+        # T_SETUP2 on. This keeps the 32-bit adder off the FSM latch path.
         t_src_addr_reg = Signal(32, reset_less=True)
         t_dst_addr_reg = Signal(32, reset_less=True)
+        self.sync += [
+            t_src_addr_reg.eq(cur_src_byte),
+            t_dst_addr_reg.eq(cur_dst_byte),
+        ]
 
         # Settle time of the free-running tile geometry (tile_w -> span
         # check) and of the row address pipeline (load_y -> sc_src_addr).
@@ -2174,8 +2241,6 @@ class Gfx2DEngine(LiteXModule):
                 self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
                 NextValue(tile_w, calc_t_w[0:11]),
                 NextValue(tile_is_last, rem_w <= w_step),
-                NextValue(t_src_addr_reg, cur_src_byte),
-                NextValue(t_dst_addr_reg, cur_dst_byte),
                 NextValue(setup_wait, geo_wait),
                 If(scaled,
                     NextState('T_SETUP_W')
@@ -2741,6 +2806,22 @@ class Gfx2DEngine(LiteXModule):
                 NextState('T_COMP_STREAM'))
 
         pipe_top = len(comp_pipe_vld) - 1
+        # OUT_LB writes are registered one cycle so the pipeline-valid and
+        # stall terms do not reach the BSRAM write strobe directly.
+        lb_we_q = Signal(reset=0)
+        lb_adr_q = Signal(len(self.out_lb_w.adr), reset_less=True)
+        lb_dat_q = Signal(33, reset_less=True)
+        lb_we_d = Signal()
+        self.sync += [
+            lb_we_q.eq(lb_we_d),
+            lb_adr_q.eq(comp_out_idx),
+            lb_dat_q.eq(Cat(*out_r0_sat, alu.discard_out)),
+        ]
+        self.comb += [
+            self.out_lb_w.we.eq(lb_we_q),
+            self.out_lb_w.adr.eq(lb_adr_q),
+            self.out_lb_w.dat_w.eq(lb_dat_q),
+        ]
         fsm.act('T_COMP_STREAM',
                 self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
                 If(pipe_ce,
@@ -2759,19 +2840,21 @@ class Gfx2DEngine(LiteXModule):
                     ),
 
                     If(comp_pipe_vld[pipe_top],
-                        self.out_lb_w.we.eq(1),
-                        self.out_lb_w.adr.eq(comp_out_idx),
-                        self.out_lb_w.dat_w.eq(Cat(
-                            *out_r0_sat, alu.discard_out
-                        )),
+                        lb_we_d.eq(1),
                         NextValue(comp_out_idx, comp_out_idx + 1),
                         NextValue(comp_out_rem, comp_out_rem - 1),
                         NextValue(comp_out_last, comp_out_rem == 2),
                         If(comp_out_last,
-                            NextState('T_WB_SETUP')
+                            NextState('T_COMP_DRAIN')
                         )
                     )
                 ))
+
+        # The last registered OUT_LB write lands here, before T_WB_SETUP
+        # reads address 0.
+        fsm.act('T_COMP_DRAIN',
+                self.ui.cmd_en.eq(0), self.ui.wr_data_en.eq(0),
+                NextState('T_WB_SETUP'))
 
         # Writeback phase
         bayer_matrix = [
@@ -3011,7 +3094,7 @@ class Gfx2DEngine(LiteXModule):
 
 
 class Gfx2D(LiteXModule):
-    def __init__(self, ddr_size=1 << 30):
+    def __init__(self, ddr_size=1 << 30, shader=True):
         self.off = Signal(12)
         self.write = Signal()
         self.wdata = Signal(32)
@@ -3054,7 +3137,8 @@ class Gfx2D(LiteXModule):
             lut_rs.append(lut_r)
 
         self.engine = engine = ClockDomainsRenamer('ddr')(
-            Gfx2DEngine(pal_r, lut_rs, ddr_size=ddr_size, ext_rd_valid=True)
+            Gfx2DEngine(pal_r, lut_rs, ddr_size=ddr_size, ext_rd_valid=True,
+                        shader=shader)
         )
         for i, name in enumerate(DESC_NAMES):
             self.comb += engine.desc[i].eq(desc[name])
@@ -3231,7 +3315,7 @@ class Gfx2D(LiteXModule):
         words = [Constant(0, 32) for _ in range(48)]
         words[0] = Constant(amap.GFX2D_ID, 32)
         words[1] = Constant(amap.ABI_VERSION, 32)
-        words[2] = Constant(amap.GFX2D_CAP, 32)
+        words[2] = Constant(amap.gfx2d_cap(shader), 32)
         words[3] = Constant(0, 32)
         words[4] = self.busy | (self.done << 1) | (self.error << 2)
         words[5] = self.irq_pending

@@ -100,6 +100,15 @@ GFX2D_CAP_ALPHA_FMT = 1 << 9
 GFX2D_CAP_DITHER = 1 << 10
 GFX2D_CAP_LUT = 1 << 11
 GFX2D_CAP = 0x0fef
+# The SoC build omits the programmable shader ALU (and its LUT stage) to
+# free fabric for GFX3D; plain scale blits remain.
+GFX2D_SHADER = False
+
+
+def gfx2d_cap(shader=True):
+    return GFX2D_CAP if shader else GFX2D_CAP & ~(GFX2D_CAP_SHADER | GFX2D_CAP_LUT)
+
+
 EXT_INT_GFX2D = 10
 GFX2D_REGS = dict(
     CONTROL=12,
@@ -830,6 +839,9 @@ class AddressMap:
             gfx2d=dict(
                 csr=self.GFX2D_BASE,
                 abi=self.ABI_VERSION,
+                # ABI-level capability set: part of image_abi(), so it stays
+                # fixed. Builds without the shader clear CAP_SHADER/CAP_LUT
+                # in the runtime CAP register, which drivers probe.
                 cap=self.GFX2D_CAP,
                 irq=self.EXT_INT_GFX2D,
                 registers=self.GFX2D_REGS,
