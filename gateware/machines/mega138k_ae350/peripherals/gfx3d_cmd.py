@@ -35,7 +35,8 @@ PERF_COUNTERS = [
     # per client, all controller commands.
     "arb_ctrl_reads", "arb_ctrl_rd_lat", "arb_rd_busy", "arb_ctrl_stall",
     "arb_resp_cpu", "arb_resp_video", "arb_resp_gfx", "arb_cmds",
-    "cpu_rd", "cpu_rd_busy", "cpu_rd_seq", "cpu_rd_same", "cpu_wr",
+    "cpu_rd", "cpu_rd_busy", "cpu_rd_seq", "cpu_pf_hit", "cpu_wr",
+    "cpu_pf_issue", "cpu_pf_wait",
     "ra_hits", "ra_prefetch",
 ]
 N_ENGINE_PERF = PERF_COUNTERS.index("arb_ctrl_reads")
@@ -1457,12 +1458,15 @@ class Gfx3DEngine(Module):
             tx_load_clr.eq(1),
             NextState("CLR_PASS_BASE"),
         )
+        # Pass base without the row term, registered every cycle: its inputs
+        # are stable from CLR_SETUP_PASS on, so CLR_PASS_BASE adds only the
+        # DSP product.
+        clr_base_q = Signal(32, reset_less=True)
+        self.sync += clr_base_q.eq(Mux(clr_phase_z,
+            zbuf_addr + Cat(Constant(0, 1), clr_x),
+            fb_addr + Mux(fb_fmt == FMT_XRGB8888, clr_x << 2, clr_x << 1)))
         fsm.act("CLR_PASS_BASE",
-            If(clr_phase_z,
-                NextValue(clr_row_addr, zbuf_addr + ymul_q + Cat(Constant(0, 1), clr_x)),
-            ).Else(
-                NextValue(clr_row_addr, fb_addr + ymul_q + Mux(fb_fmt == FMT_XRGB8888, clr_x << 2, clr_x << 1)),
-            ),
+            NextValue(clr_row_addr, clr_base_q + ymul_q),
             NextState("CLR_ROW_START"),
         )
         fsm.act("CLR_ROW_START",

@@ -3176,7 +3176,7 @@ class Gfx2D(LiteXModule):
             rd_valid_g3d_fsm.eq(self.ui.rd_data_valid & g3d_owns_rd),
         ]
         self.submodules.g3d_engine = g3d_engine = ClockDomainsRenamer("ddr")(
-            Gfx3DEngine(engine.frag3d, ddr_size=ddr_size, z_max_width=1024, perf=perf)
+            Gfx3DEngine(engine.frag3d, ddr_size=ddr_size, z_max_width=1024, z_rows=2, perf=perf)
         )
         self.g3d_pipe = g3d_engine.pipe
         self.g3d_busy = Signal()

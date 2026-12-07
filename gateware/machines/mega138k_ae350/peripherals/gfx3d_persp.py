@@ -95,6 +95,9 @@ class PerspRecipUnit(Module):
         m1, m2, m2b = [Signal(17, reset_less=True) for _ in range(3)]
         y0_2 = Signal(17)
         y0_2r = Signal(17, reset_less=True)
+        # Keep y0_2r in fabric next to the DSP: absorbed into the BSRAM output
+        # register, the BSRAM-to-DSP route joined the NR multiply cone.
+        y0_2r.attr.add(("syn_preserve", 1))
         y0_3 = Signal(17, reset_less=True)
         r_3 = Signal(20, reset_less=True)
         pb_4_r = Signal(37, reset_less=True)

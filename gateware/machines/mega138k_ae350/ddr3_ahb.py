@@ -8,7 +8,11 @@ UI clock itself, ``SameClockFIFO`` keeps the same queues without the Gray-code
 synchronizers. The UI returns one 32-byte
 block. Later beats of that same validated AHB read burst are served from a
 line buffer in the memory-port clock domain, so they do not cross back to
-the UI. Independent NONSEQ reads refetch DRAM; there is no persistent cache.
+the UI. Independent NONSEQ reads refetch DRAM, except for the optional
+next-block prefetch (``prefetch=True``). That prefetch buffers one 32-byte
+block. It is fetched behind a sequential read. Any write that the DDR
+arbiter accepts for that block, from any port, invalidates it (see
+``_UIEngine``).
 
 Write aggregation
 -----------------
@@ -172,7 +176,8 @@ class DDR3AHB(LiteXModule):
     """
     def __init__(self, bus, ui, ready_i, base=0x2000, size=1 << 30,
                  response_timeout=200_000, ui_timeout=1 << 18, fifo_cls=None,
-                 accepted_i=None, end_burst_i=None, lookahead=None, perf=True):
+                 accepted_i=None, end_burst_i=None, lookahead=None, perf=True,
+                 prefetch=False):
         assert bus.data_width in (32, 64)
         self.bus = bus
         self.base = base
@@ -982,7 +987,7 @@ class DDR3AHB(LiteXModule):
                                 self.rec_w_n, self.rec_r, self.rec_r_blk,
                                 self.rec_r_sel, self.rec_r_n),
                       idle_out=self.ui_idle_ddr, data_width=bus.data_width, pending_out=self.ui_pending_ddr,
-                      perf=perf))
+                      perf=perf, prefetch=prefetch))
         self.specials += MultiReg(self.ui_idle_ddr, self.ui_idle_sys, "sys")
 
 
@@ -994,7 +999,11 @@ class _UIEngine(LiteXModule):
     ``ClockDomainsRenamer`` that puts it in the ``ddr`` domain.
     """
     def __init__(self, ui, req, resp, base, ui_timeout, recorder=None, idle_out=None, data_width=64, pending_out=None,
-                 perf=True):
+                 perf=True, prefetch=False):
+        # Write snoop from the DDR arbiter: a write to block snoop_blk was
+        # accepted (from any port) two cycles ago.
+        self.snoop_valid = Signal()
+        self.snoop_blk = Signal(26)
         is_write = Signal()
         uisize = Signal(3)
         uiaddr = Signal(32)
@@ -1003,11 +1012,35 @@ class _UIEngine(LiteXModule):
         line_data = Signal(256)
         line_mask = Signal(32)
         rd_block = Signal(256)
+        # Next-block read prefetch (one block). After a read of block B that
+        # continues a sequential stream (B == previous read + 1, or a
+        # prefetch hit), the read of B + 1 is issued right behind B's. A
+        # later read of B + 1 is answered from the buffer, or waits for the
+        # prefetch already in flight. The arbiter lets this port keep two
+        # reads in flight; the controller returns them in issue order.
+        # Coherency: any write to the buffered block accepted by the arbiter
+        # (snoop) or issued here invalidates it; one still in flight is
+        # dropped on arrival.
+        pf_blk = Signal(26, reset_less=True)
+        pf_next = Signal(26, reset_less=True)   # block + 1 of the current read
+        pf_data = Signal(256, reset_less=True)
+        pf_valid = Signal()
+        pf_fly = Signal()
+        pf_kill = Signal()
+        m_pf = Signal()                         # current request is pf_blk
+        m_seq = Signal()                        # current request continues a stream
+        last_p1 = Signal(26, reset_less=True)
+        want_pf = Signal()
+        pf_ret_wait = Signal()                  # PFSEND returns to WAITDATA
+        dem_rdy = Signal()                      # demand data captured early
+        loaded = Signal()                       # first cycle of SEND
+        hit = Signal()
+        from_pf = Signal()                      # PUSH serves the buffer (no command)
         counter = Signal(max=ui_timeout + 2)
         timed_out = Signal(reset=0)
         self.state = uistate = OneHotFSM(reset_state="IDLE")
         if pending_out is not None:
-            self.comb += pending_out.eq(uistate.ongoing('SEND'))
+            self.comb += pending_out.eq(uistate.ongoing('SEND') | uistate.ongoing('PFSEND'))
         wr_bytes = Signal(32)
         offset = Signal(32)
         # beat index inside the 32-byte transfer, and its bit shift (0/64/128/192)
@@ -1032,7 +1065,8 @@ class _UIEngine(LiteXModule):
             ui.wr_data.eq(Mux(line, line_data, uidata << lane_shift)),
             # BL8 burst: the IP command address selects the 32-byte block,
             # the low word bits select the lane inside the returned block.
-            ui.addr.eq(offset[2:31] & ~Constant(7, 29)),
+            ui.addr.eq(Mux(uistate.ongoing("PFSEND"), Cat(Constant(0, 3), pf_next),
+                           offset[2:31] & ~Constant(7, 29))),
         ]
         (rec_w, rec_w_mask, rec_w_data, rec_w_n, rec_r,
          rec_r_blk, rec_r_sel, rec_r_n) = recorder or (None,) * 8
@@ -1040,6 +1074,8 @@ class _UIEngine(LiteXModule):
             # Capture the *handshake* values from the registered request fields
             # (ui.wr_data_mask is only valid while SEND is active, so derive it
             # from the registered byte address and size instead).
+            rec_r_ev = Signal(reset=0)
+            rec_r_q = Signal(32, reset_less=True)
             self.sync += [
                 If(ui.cmd_en & ui.cmd_ready & (ui.cmd == 0),
                    rec_w.eq(Cat(ui.cmd, ui.addr)),
@@ -1047,9 +1083,11 @@ class _UIEngine(LiteXModule):
                    rec_w_data.eq(ui.wr_data[0:64]),
                    rec_w_n.eq(rec_w_n + 1),
                 ),
-                If(ui.cmd_en & ui.cmd_ready & (ui.cmd != 0),
-                   rec_r.eq(Cat(ui.cmd, ui.addr)),
-                ),
+                # Read handshake recorded one cycle late: the command fire is
+                # a long arbiter cone and must not drive 32 clock enables.
+                rec_r_ev.eq(ui.cmd_en & ui.cmd_ready & (ui.cmd != 0)),
+                rec_r_q.eq(Cat(ui.cmd, ui.addr)),
+                If(rec_r_ev, rec_r.eq(rec_r_q)),
                 If(ui.rd_data_valid,
                    rec_r_blk.eq(ui.rd_data),
                    # First-beat lane only. The external status window publishes
@@ -1063,6 +1101,14 @@ class _UIEngine(LiteXModule):
                                      & uistate.ongoing("SEND"))
 
         self.outstanding = outstanding = Signal(4)
+        req_blk = Signal(26)
+        self.comb += req_blk.eq((req.dout[4:36] - base)[5:31])
+        # Block + 1 of the current request, from the registered address. It
+        # is first used by PFSEND, at least one cycle after SEND starts.
+        blk_inc = Signal(26)
+        blk_inc.attr.add(("syn_keep", 1))
+        self.comb += blk_inc.eq(offset[5:31] + 1)
+        self.sync += pf_next.eq(blk_inc)
         uistate.act("IDLE",
             If(req.readable & (outstanding == 0),
                 NextValue(is_write, req.dout[0]),
@@ -1072,38 +1118,126 @@ class _UIEngine(LiteXModule):
                 NextValue(line, req.dout[_REQ_LINE]),
                 NextValue(line_data, req.dout[_REQ_LINE_DATA]),
                 NextValue(line_mask, req.dout[_REQ_LINE_MASK]),
+                NextValue(m_pf, req_blk == pf_blk),
+                NextValue(m_seq, req_blk == last_p1),
                 NextState("SEND"),
             ),
         )
         cmd_fire = Signal()
-        self.comb += cmd_fire.eq(ui.cmd_en & ui.cmd_ready)
-        self.sync += If(cmd_fire, outstanding.eq(outstanding + 1))
+        pf_fire = Signal()
+        self.comb += [cmd_fire.eq(ui.cmd_en & ui.cmd_ready),
+                      pf_fire.eq(cmd_fire & uistate.ongoing("PFSEND"))]
+        self.sync += If(cmd_fire & ~pf_fire, outstanding.eq(outstanding + 1))
+        # Read kinds in issue order (1 = prefetch); responses pop them.
+        k0, k1 = Signal(), Signal()
+        kcnt = Signal(2)
+        k_push = Signal()
+        arr_pf = Signal(); arr_dem = Signal()
+        self.comb += [
+            k_push.eq(cmd_fire & ~is_write),
+            arr_pf.eq(ui.rd_data_valid & k0),
+            arr_dem.eq(ui.rd_data_valid & ~k0),
+        ]
+        self.sync += [
+            If(ui.rd_data_valid,
+                k0.eq(Mux(k_push & (kcnt == 1), pf_fire, k1)),
+                If(k_push & (kcnt == 2), k1.eq(pf_fire)),
+            ).Elif(k_push,
+                If(kcnt == 0, k0.eq(pf_fire)).Else(k1.eq(pf_fire)),
+            ),
+            kcnt.eq(kcnt + k_push - ui.rd_data_valid),
+        ]
+        # Snoop compare, registered once more for timing.
+        snoop_v_q = Signal()
+        snoop_blk_q = Signal(26, reset_less=True)
+        kill = Signal()
+        self.sync += [snoop_v_q.eq(self.snoop_valid), snoop_blk_q.eq(self.snoop_blk)]
+        own_wr_hit = Signal()
+        self.comb += [
+            own_wr_hit.eq(write_accept & m_pf),
+            kill.eq((snoop_v_q & (snoop_blk_q == pf_blk)) | own_wr_hit),
+        ]
+        if prefetch:
+            self.sync += [
+                If(pf_fire,
+                    pf_blk.eq(pf_next), pf_fly.eq(1), pf_valid.eq(0), pf_kill.eq(0),
+                ).Else(
+                    If(arr_pf,
+                        pf_fly.eq(0), pf_kill.eq(0),
+                        pf_valid.eq(~pf_kill & ~kill),
+                        pf_data.eq(ui.rd_data),
+                    ).Elif(kill,
+                        pf_valid.eq(0),
+                        If(pf_fly, pf_kill.eq(1)),
+                    ),
+                ),
+            ]
+        # Demand data arriving outside WAITDATA (while a prefetch is issued
+        # or after a timeout) is kept until the FSM takes it.
+        self.sync += [
+            loaded.eq(uistate.ongoing("IDLE") & req.readable & (outstanding == 0)),
+            If(arr_dem & ~uistate.ongoing("WAITDATA"),
+               rd_block.eq(ui.rd_data), dem_rdy.eq(1)),
+        ]
+        self.comb += hit.eq(~is_write & m_pf & (pf_valid | pf_fly) & ~pf_kill)
         if idle_out is not None:
-            self.comb += idle_out.eq(uistate.ongoing("IDLE") & ~getattr(req,"queued",req.readable) & (outstanding == 0))
+            self.comb += idle_out.eq(uistate.ongoing("IDLE") & ~getattr(req,"queued",req.readable) & (outstanding == 0)
+                                     & (kcnt == 0))
         uistate.act("SEND",
-            ui.cmd_en.eq(Mux(is_write, write_accept, 1)),
+            ui.cmd_en.eq(Mux(is_write, write_accept, ~hit)),
             ui.wr_data_mask.eq(~wr_bytes),
             ui.wr_data_en.eq(write_accept),
             ui.wr_data_end.eq(write_accept),
+            NextValue(want_pf, ~is_write & (m_seq | hit)),
             If(is_write,
                 If(~write_accept,
                     If(timed_out, NextState("FAIL")),
                 ).Else(NextState("WPUSH")),
+            ).Elif(hit,
+                NextState("PFWAIT"),
             ).Else(
                 If(~ui.cmd_ready,
                     If(timed_out, NextState("FAIL")),
+                ).Elif(m_seq & ~pf_fly & bool(prefetch),
+                    NextValue(pf_ret_wait, 1),
+                    NextState("PFSEND"),
                 ).Else(NextState("WAITDATA")),
+            ),
+        )
+        # Issue the prefetch read of pf_next. Abandoned on timeout.
+        uistate.act("PFSEND",
+            ui.cmd_en.eq(1),
+            If(ui.cmd_ready | timed_out,
+                NextValue(want_pf, 0),
+                If(pf_ret_wait, NextState("WAITDATA")).Else(NextState("IDLE")),
+            ),
+        )
+        # A hit: take the buffered block, or wait for the prefetch in flight.
+        # If it was invalidated meanwhile, read DDR instead.
+        uistate.act("PFWAIT",
+            If(pf_valid,
+                NextValue(rd_block, pf_data),
+                NextValue(from_pf, 1),
+                NextState("PUSH"),
+            ).Elif(~pf_fly,
+                NextValue(m_pf, 0),
+                NextValue(want_pf, 0),
+                NextState("SEND"),
+            ).Elif(timed_out,
+                NextState("FAIL"),
             ),
         )
         # The watchdog counts in SEND and WAITDATA and clears on the read
         # command handshake or in any other state; FAIL is entered at
         # ui_timeout, so the counter never exceeds ui_timeout + 1.
         counting = Signal()
-        self.comb += counting.eq(uistate.ongoing("SEND") | uistate.ongoing("WAITDATA"))
+        self.comb += counting.eq(uistate.ongoing("SEND") | uistate.ongoing("WAITDATA")
+                                 | uistate.ongoing("PFSEND") | uistate.ongoing("PFWAIT"))
         # timed_out is registered from the counter's next value, so it equals
         # (counter == ui_timeout) without a 19-bit compare in the FSM logic.
         counter_next = Signal.like(counter)
-        self.comb += If(~counting | (uistate.ongoing("SEND") & ~is_write & ui.cmd_ready),
+        self.comb += If(~counting | ((uistate.ongoing("SEND") | uistate.ongoing("PFSEND"))
+                                     & ~is_write & ui.cmd_ready),
                         counter_next.eq(0)).Else(counter_next.eq(counter + 1))
         self.sync += [
             counter.eq(counter_next),
@@ -1118,8 +1252,11 @@ class _UIEngine(LiteXModule):
             ),
         )
         uistate.act("WAITDATA",
-            If(ui.rd_data_valid,
+            If(arr_dem,
                 NextValue(rd_block, ui.rd_data),
+                NextState("PUSH"),
+            ).Elif(dem_rdy,
+                NextValue(dem_rdy, 0),
                 NextState("PUSH"),
             ).Elif(timed_out,
                 NextState("FAIL"),
@@ -1129,7 +1266,9 @@ class _UIEngine(LiteXModule):
             resp.din.eq(Cat(rd_block, Constant(0, 1))),
             resp.we.eq(1),
             If(resp.writable,
-                NextValue(outstanding, outstanding - 1),
+                NextValue(last_p1, pf_next),
+                NextValue(from_pf, 0),
+                If(~from_pf, NextValue(outstanding, outstanding - 1)),
                 NextState("DONE"),
             ),
         )
@@ -1148,30 +1287,35 @@ class _UIEngine(LiteXModule):
             ),
         )
         uistate.act("QUARANTINE",
-            If(ui.rd_data_valid,
+            If(arr_dem | dem_rdy,
+                NextValue(dem_rdy, 0),
                 NextValue(outstanding, 0),
                 NextState("DONE"),
             ),
         )
+        # After a hit, prefetch the block after it.
         uistate.act("DONE",
             req.re.eq(1),
-            NextState("IDLE"),
+            If(want_pf & ~pf_fly & bool(prefetch),
+                NextValue(pf_ret_wait, 0),
+                NextState("PFSEND"),
+            ).Else(NextState("IDLE")),
         )
         # Debug counters (read through the GFX3D perf window): read commands,
         # read busy cycles (SEND to response push), reads of the block after
         # / equal to the previous read's block, and write commands.
         from gateware.machines.mega138k_ae350.video_memory import perf_counters
         self.perf_clear = Signal()
-        rd_fire = Signal()
-        last_rd_blk = Signal(26, reset_less=True)
-        cur_blk = Signal(26)
-        self.comb += [rd_fire.eq(cmd_fire & ~is_write), cur_blk.eq(ui.addr[3:29])]
-        self.sync += If(rd_fire, last_rd_blk.eq(cur_blk))
+        rd_load = Signal()
+        self.comb += rd_load.eq(loaded & ~is_write)
         self.perf = perf_counters(self, [
-            rd_fire,
+            rd_load,                                            # cpu_rd
             ~is_write & (uistate.ongoing("SEND") | uistate.ongoing("WAITDATA")
-                         | uistate.ongoing("PUSH")),
-            rd_fire & (cur_blk == last_rd_blk + 1),
-            rd_fire & (cur_blk == last_rd_blk),
-            cmd_fire & is_write,
+                         | uistate.ongoing("PFWAIT") | uistate.ongoing("PUSH")
+                         | (uistate.ongoing("PFSEND") & pf_ret_wait)),  # cpu_rd_busy
+            rd_load & m_seq,                                    # cpu_rd_seq
+            rd_load & hit,                                      # cpu_pf_hit
+            cmd_fire & is_write,                                # cpu_wr
+            pf_fire,                                            # cpu_pf_issue
+            uistate.ongoing("PFWAIT") & ~pf_valid,              # cpu_pf_wait
         ], self.perf_clear, "cpu_perf", perf)

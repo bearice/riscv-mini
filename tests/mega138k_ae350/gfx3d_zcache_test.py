@@ -190,7 +190,9 @@ class Gfx3DZCacheTest(unittest.TestCase):
 
         def cpu(h):
             yield from h.apb(perf_off, 1 << 31)          # clear
-            quad = [((4, 2), (20, 2), (20, 14)), ((4, 2), (20, 14), (4, 14))]
+            # Two rows, so the second triangle finds both still cached even
+            # with the smallest (2-row) cache.
+            quad = [((4, 2), (20, 2), (20, 4)), ((4, 2), (20, 4), (4, 4))]
             h.trace.clear()
             yield from h.run([
                 encode_set_target(FB, STRIDE, W, H, 0, ZB, STRIDE, Z_LESS),

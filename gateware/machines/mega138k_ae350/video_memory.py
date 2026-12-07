@@ -44,8 +44,10 @@ class DDRMemoryArbiter(LiteXModule):
     Each port has at most one read in flight, and a port with an
     outstanding read is not granted again until that read returns, so every
     client sees the same per-port ordering as with a single global read.
-    The GFX port alone may keep up to ``gfx_reads`` reads in flight; its
-    responses also return in its own issue order.
+    The GFX port may keep up to ``gfx_reads`` reads in flight and the CPU
+    port up to ``cpu_reads`` (its next-block prefetch); their responses also
+    return in each port's issue order. Accepted writes are published as a
+    snoop so that the CPU port's prefetch buffer stays coherent.
     Different ports' reads and writes overlap in the controller's command
     queue. The controller returns reads in command order, so each read takes
     a sequence number at issue and a return counter selects the owner of
@@ -57,7 +59,7 @@ class DDRMemoryArbiter(LiteXModule):
     A port is regranted at most every other cycle either way.
     """
     def __init__(self,memory,cpu,video,network,usb=None,gfx2d=None,video_priority=False,
-                 gfx_reads=1,perf=True):
+                 gfx_reads=1,cpu_reads=1,perf=True):
         from migen import Array, Cat, Case
         ports=[cpu,video,network]
         self.cpu_pending,self.video_pending,self.network_pending=[Signal() for _ in ports]
@@ -89,6 +91,7 @@ class DDRMemoryArbiter(LiteXModule):
         # eligible for a grant; its reservation would only block the others
         # until a response. own: any read in flight; full: at the limit.
         limits=[1]*len(ports)
+        limits[0]=cpu_reads
         if gfx2d is not None:
             limits[-1]=gfx_reads
         own=[Signal() for _ in ports];full=[Signal() for _ in ports]
@@ -237,6 +240,11 @@ class DDRMemoryArbiter(LiteXModule):
         # in the following cycle without client enables reaching the register.
         # Without a command the slot's next state is out_valid & ~issued, so
         # the same gate also covers a slot still waiting for the controller.
+        # Write snoop: a write accepted from any port, with its block, one
+        # cycle later (the output register holds its address then).
+        self.wr_snoop=Signal();self.wr_snoop_blk=Signal(26)
+        self.sync += self.wr_snoop.eq(command & ~read)
+        self.comb += self.wr_snoop_blk.eq(out['addr'][3:29])
         self.sync += [
             If(command & read,issue_seq.eq(issue_seq+1)),
             If(memory.rd_data_valid,ret_seq.eq(ret_seq+1))]
@@ -262,17 +270,33 @@ class DDRMemoryArbiter(LiteXModule):
                 self.sync += If(push, own[i].eq(1), seq[i].eq(issue_seq)
                             ).Elif(pop, own[i].eq(0))
             else:
-                # In-order queue of this port's sequence numbers.
+                # In-order queue of this port's sequence numbers. The head
+                # entry is kept in its own register and the occupancy as a
+                # thermometer code, so a response match updates own/full
+                # through one LUT level instead of a ring read, a compare
+                # and a counter.
                 L = limits[i]
                 ring = [Signal(seq_bits) for _ in range(L)]
-                wp = Signal(max=L); rp = Signal(max=L); cnt = Signal(max=L + 1)
-                self.comb += [match[i].eq(own[i] & (Array(ring)[rp] == ret_seq)),
-                              own[i].eq(cnt != 0), full[i].eq(cnt == L)]
+                wp = Signal(max=L); rp = Signal(max=L)
+                rp1 = Signal(max=L)
+                head = Signal(seq_bits)
+                occ = Signal(L, reset=0)   # occ[k]: more than k reads queued
+                grow = Signal(); shrink = Signal()
+                self.comb += [match[i].eq(own[i] & (head == ret_seq)),
+                              rp1.eq(Mux(rp == L - 1, 0, rp + 1)),
+                              grow.eq(push & ~pop), shrink.eq(pop & ~push),
+                              own[i].eq(occ[0]), full[i].eq(occ[L - 1])]
                 self.sync += [
                     If(push, Array(ring)[wp].eq(issue_seq),
                        wp.eq(Mux(wp == L - 1, 0, wp + 1))),
-                    If(pop, rp.eq(Mux(rp == L - 1, 0, rp + 1))),
-                    cnt.eq(cnt + push - pop)]
+                    If(pop, rp.eq(rp1),
+                       # The new head is the next queued entry, or the read
+                       # pushed now when this was the only one.
+                       head.eq(Mux(occ[1], Array(ring)[rp1], issue_seq)),
+                    ).Elif(push & ~occ[0], head.eq(issue_seq)),
+                    *[If(grow, occ[k].eq(1 if k == 0 else occ[k - 1])
+                       ).Elif(shrink, occ[k].eq(0 if k == L - 1 else occ[k + 1]))
+                      for k in range(L)]]
             self.sync += [
                 ready_q[i].eq(valid_idle & ~full_idle & grant_next_oh[i]),
                 ready_q_rdy[i].eq(valid_idle & ~full_idle & grant_next_oh[i]),

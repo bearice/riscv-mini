@@ -266,7 +266,7 @@ class DDRSoC(LiteXModule):
         # builds: machine JSON rtl.gfx3d_perf_counters.
         perf = config.rtl.gfx3d_perf_counters
         self.ddr_port = ClockDomainsRenamer({'sys': 'mem'})(DDR3AHB(ddr_bus, cpu_ui,
-                                perf=perf,
+                                perf=perf, prefetch=True,
                                 ready_i=calib_mem,
                                 accepted_i=ddr_bus.trans[1],
                                 end_burst_i=end_memory_burst,
@@ -370,11 +370,13 @@ class DDRSoC(LiteXModule):
                                sfp=self.sfp, gfx2d=self.gfx2d)
         self.video_arbiter = arbiter = ClockDomainsRenamer('ddr')(
             DDRMemoryArbiter(self.ddr.ui,cpu_ui,video.ui,self.ethernet_dma.memory.ui,self.usb.dma.memory.ui,gfx2d=self.gfx2d.ui,video_priority=True,
-                             gfx_reads=8, perf=perf))
+                             gfx_reads=8, cpu_reads=2, perf=perf))
         self.comb += [arbiter.network_pending.eq(self.ethernet_dma.memory.pending),
                       arbiter.usb_pending.eq(self.usb.dma.memory.pending),
                       arbiter.perf_clear.eq(self.gfx2d.perf_clear_ddr),
-                      self.ddr_port.ui.perf_clear.eq(self.gfx2d.perf_clear_ddr)]
+                      self.ddr_port.ui.perf_clear.eq(self.gfx2d.perf_clear_ddr),
+                      self.ddr_port.ui.snoop_valid.eq(arbiter.wr_snoop),
+                      self.ddr_port.ui.snoop_blk.eq(arbiter.wr_snoop_blk)]
         ext_perf = list(arbiter.perf) + list(self.ddr_port.ui.perf)
         assert len(ext_perf) == len(self.gfx2d.ext_perf)
         self.comb += [d.eq(s) for d, s in zip(self.gfx2d.ext_perf, ext_perf)]

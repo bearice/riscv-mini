@@ -171,6 +171,16 @@ class Gfx3DReadAhead(LiteXModule):
             s.head_vld = Signal()
             diff = Signal(blk_bits)
             n_out_next = Signal(ptr_bits + 1)
+            # Next +1/-1 values come from registers alone (kept nets), so a
+            # step enable only selects them and never joins the carry logic.
+            def kept(w, suffix):
+                k = Signal(w, name=f"g3d_ra_{name}_{suffix}")
+                k.attr.add(("syn_keep", 1))
+                return k
+            head_inc, iss_inc = kept(blk_bits, "head_inc"), kept(blk_bits, "iss_inc")
+            rem_dec, tot_dec = kept(cnt_bits, "rem_dec"), kept(cnt_bits, "tot_dec")
+            self.comb += [head_inc.eq(s.head_p1 + 1), iss_inc.eq(s.iss_p1 + 1),
+                          rem_dec.eq(s.rem_m1 - 1), tot_dec.eq(s.tot_m1 - 1)]
             self.comb += [
                 s.arr.eq(self.p_rd_valid & (head_kind == kind)),
                 s.live.eq(s.arr & (s.stale == 0)),
@@ -190,14 +200,14 @@ class Gfx3DReadAhead(LiteXModule):
                 If(s.arr & (s.stale != 0), s.stale.eq(s.stale - 1)),
                 If(s.live, Array(s.vld)[s.wp].eq(1), s.wp.eq(s.wp + 1)),
                 If(s.pop, Array(s.vld)[s.rp].eq(0), s.rp.eq(s.rp + 1),
-                   s.head.eq(s.head_p1), s.head_p1.eq(s.head_p1 + 1),
-                   s.tot.eq(s.tot_m1), s.tot_m1.eq(s.tot_m1 - 1), s.tot_nz.eq(s.tot_m1 != 0)),
+                   s.head.eq(s.head_p1), s.head_p1.eq(head_inc),
+                   s.tot.eq(s.tot_m1), s.tot_m1.eq(tot_dec), s.tot_nz.eq(s.tot_m1 != 0)),
                 s.n_out.eq(n_out_next),
                 s.nonempty.eq(n_out_next != 0),
                 s.full.eq(n_out_next == depth),
                 s.n_fly.eq(s.n_fly + s.issue - s.live),
-                If(s.issue, s.iss.eq(s.iss_p1), s.iss_p1.eq(s.iss_p1 + 1),
-                   s.rem.eq(s.rem_m1), s.rem_m1.eq(s.rem_m1 - 1), s.rem_nz.eq(s.rem_m1 != 0)),
+                If(s.issue, s.iss.eq(s.iss_p1), s.iss_p1.eq(iss_inc),
+                   s.rem.eq(s.rem_m1), s.rem_m1.eq(rem_dec), s.rem_nz.eq(s.rem_m1 != 0)),
             ]
             # Restart: in-flight reads become stale (issue and pop never
             # coincide with it).
@@ -243,9 +253,13 @@ class Gfx3DReadAhead(LiteXModule):
         pf_blk = Signal(blk_bits, reset_less=True)
         pf_kind = Signal(2, reset_less=True)
         pf_load = Signal(); pf_take_b = Signal()
+        # kc grows by at most one per cycle, so last cycle's kc < max_fly - 2
+        # guarantees kc < max_fly - 1 now, without a compare on this path.
+        kc_ok = Signal(reset=1)
+        self.sync += kc_ok.eq(kc < max_fly - 2)
         self.comb += [
             pf_load.eq(~pf_valid & self.enable & ~hint_pend & ~is_wr
-                       & (kc < max_fly - 1) & (A.can | B.can)),
+                       & kc_ok & (A.can | B.can)),
             # The stream the engine waits on goes first, then A.
             pf_take_b.eq(B.can & (~A.can | (B.waiting & ~A.waiting))),
             A.issue.eq(pf_load & ~pf_take_b),

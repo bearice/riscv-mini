@@ -1280,7 +1280,8 @@ static const char *const ae350_g3d_perf_names[] = {
 	"rd_reads", "rd_req_wait", "rd_inflight", "wr_req_wait",
 	"arb_ctrl_reads", "arb_ctrl_rd_lat", "arb_rd_busy", "arb_ctrl_stall",
 	"arb_resp_cpu", "arb_resp_video", "arb_resp_gfx", "arb_cmds",
-	"cpu_rd", "cpu_rd_busy", "cpu_rd_seq", "cpu_rd_same", "cpu_wr",
+	"cpu_rd", "cpu_rd_busy", "cpu_rd_seq", "cpu_pf_hit", "cpu_wr",
+	"cpu_pf_issue", "cpu_pf_wait",
 	"ra_hits", "ra_prefetch",
 };
 
