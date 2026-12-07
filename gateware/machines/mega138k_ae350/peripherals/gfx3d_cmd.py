@@ -45,7 +45,8 @@ N_ENGINE_PERF = PERF_COUNTERS.index("arb_ctrl_reads")
 class Gfx3DEngine(Module):
     """DDR-domain GFX3D v2 command-list engine driving Gfx3DPipeline + DDR3UI."""
 
-    def __init__(self, frag3d, ddr_size=1 << 30, z_max_width=1024, z_rows=8, perf=True):
+    def __init__(self, frag3d, ddr_size=1 << 30, z_max_width=1024, z_rows=8, perf=True,
+                 z_prefetch=True):
         assert z_max_width >= 16 and z_max_width % 16 == 0
         assert z_rows >= 2 and z_rows & (z_rows - 1) == 0
         max_z_blks = z_max_width // 16
@@ -559,6 +560,23 @@ class Gfx3DEngine(Module):
         z_flush_blk = Signal(26, reset_less=True)
         self.sync += z_flush_blk.eq(dma_blk + z_blk_idx)
         self.comb += z_row_byte_addr.eq(zbuf_addr + ymul_q)
+
+        # Next-row Z prefetch: when a row's span is loaded, read-ahead stream
+        # B is pointed at the same blocks of the row below, so the next row
+        # sync finds them in the ring (raster runs top to bottom).  All terms
+        # are registered: zbuf base + stride is constant per target, the
+        # next row's block base is captured in Z_LOAD_BASE beside z_row_dma,
+        # and the hint itself is recomputed every cycle from registers.
+        z_next_base_q = Signal(32, reset_less=True)
+        z_next_dma = Signal(26, reset_less=True)
+        z_span_lo_r = Signal(z_blk_bits, reset_less=True)
+        z_pf_blk = Signal(26, reset_less=True)
+        z_pf_cnt = Signal(z_blk_bits + 1, reset_less=True)
+        self.sync += [
+            z_next_base_q.eq(zbuf_addr + zbuf_stride_bytes),
+            z_pf_blk.eq(z_next_dma + z_span_lo_r),
+            z_pf_cnt.eq(z_blk_end - z_span_lo_r + 1),
+        ]
 
         # Parked-row table and per-slot valid/dirty flags.
         z_park = Signal()        # write the active row into its slot
@@ -1340,11 +1358,13 @@ class Gfx3DEngine(Module):
             NextValue(z_cur_y, pipe.tri.row_y),
             NextValue(z_blk_idx, span_lo),
             NextValue(z_blk_end, span_hi),
+            NextValue(z_span_lo_r, span_lo),
             NextState("Z_LOAD_BASE"),
         )
         fsm.act("Z_LOAD_BASE",
             NextValue(dma_blk, z_row_byte_addr[5:31]),
             NextValue(z_row_dma, z_row_byte_addr[5:31]),
+            NextValue(z_next_dma, (z_next_base_q + ymul_q)[5:31]),
             NextState("Z_LOAD_SCAN"),
         )
         fsm.act("Z_LOAD_SCAN",
@@ -1397,6 +1417,9 @@ class Gfx3DEngine(Module):
         )
         fsm.act("Z_LOAD_DONE",
             pipe.tri.row_sync_ack.eq(1),
+            *([self.ra_hint_b.eq(1),
+               self.ra_hint_b_blk.eq(z_pf_blk),
+               self.ra_hint_b_cnt.eq(z_pf_cnt)] if z_prefetch else []),
             NextState("RUN_TRAP"),
         )
 
