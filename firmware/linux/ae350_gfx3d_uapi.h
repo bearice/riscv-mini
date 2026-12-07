@@ -26,6 +26,19 @@
  * Kernels without async support reject this flag with -EINVAL.
  */
 #define AE350_GFX3D_SUBMIT_ASYNC            (1u << 1)
+/*
+ * MAPPED: the command list is in one of the client's two mapped command
+ * buffers instead of a user pointer; cmd_ptr is the buffer index (0 or 1).
+ * mmap(AE350_GFX3D_UCMD_MMAP_OFFSET, 2 * AE350_GFX3D_UCMD_BYTES, MAP_SHARED)
+ * maps both buffers back to back. The client writes its commands from byte
+ * 32 of a buffer; bytes [0, 32) and the bytes after the list belong to the
+ * kernel. Submitting a buffer takes it from the client: the kernel validates
+ * and runs the list in place, and the client's next access to that buffer
+ * waits until the job has finished.
+ */
+#define AE350_GFX3D_SUBMIT_MAPPED           (1u << 2)
+#define AE350_GFX3D_UCMD_BYTES           AE350_GFX3D_CMD_MAX_BYTES
+#define AE350_GFX3D_UCMD_MMAP_OFFSET     0x10000000u
 
 struct ae350_gfx3d_info {
 	__u32 version;

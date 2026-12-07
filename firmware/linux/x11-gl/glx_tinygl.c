@@ -54,6 +54,10 @@ struct __GLXcontextRec {
 	size_t color_mmap_bytes;
 	uint32_t *cmd_staging;
 	uint32_t cmd_cap_bytes;
+	/* Mapped command buffers (AE350_GFX3D_SUBMIT_MAPPED): the list is built
+	 * in place and submitted without a kernel copy. NULL: use cmd_staging. */
+	uint8_t *ucmd;
+	uint32_t ucmd_cur;
 	Ae350G3dCmdBuf cb;
 	uint32_t fb_width;
 	uint32_t fb_height;
@@ -182,8 +186,12 @@ static int hw_submit_cmdlist(GLXContext ctx, int present_direct, int dst_x, int 
 	sub.height = (uint32_t)ctx->height;
 	sub.cmd_bytes = bytes;
 	sub.cmd_ptr = (uint64_t)(uintptr_t)ctx->cmd_staging;
+	if (ctx->ucmd) {
+		sub.flags |= AE350_GFX3D_SUBMIT_MAPPED;
+		sub.cmd_ptr = ctx->ucmd_cur;
+	}
 	if (present_direct) {
-		sub.flags = AE350_GFX3D_SUBMIT_DIRECT_EXCLUSIVE;
+		sub.flags |= AE350_GFX3D_SUBMIT_DIRECT_EXCLUSIVE;
 		sub.present_en = 1u;
 		sub.present_src_x = 0u;
 		sub.present_src_y = 0u;
@@ -215,6 +223,13 @@ static int hw_submit_cmdlist(GLXContext ctx, int present_direct, int dst_x, int 
 			ctx->last_hw_cycles += sub.hw_cycles;
 			ctx->job_pending = async;
 			ctx->cb.used_words = 0u;
+			if (ctx->ucmd) {
+				/* The kernel owns the submitted buffer until its
+				 * job is done; build the next list in the other. */
+				ctx->ucmd_cur ^= 1u;
+				ctx->cb.words = (uint32_t *)(ctx->ucmd +
+					ctx->ucmd_cur * AE350_GFX3D_UCMD_BYTES + 32u);
+			}
 			return 0;
 		}
 	}
@@ -559,6 +574,20 @@ GLXContext glXCreateContext(Display *dpy, XVisualInfo *vis,
 					ctx->cmd_staging = st;
 					ctx->cmd_cap_bytes = info.cmd_max_bytes;
 					ae350_g3d_cmdbuf_init(&ctx->cb, st, info.cmd_max_bytes);
+					{
+						/* AE350_GL_MAPPED=0 keeps the copying submit. */
+						const char *me = getenv("AE350_GL_MAPPED");
+						void *um = (me && strcmp(me, "0") == 0) ? MAP_FAILED :
+							mmap(NULL, 2u * AE350_GFX3D_UCMD_BYTES,
+							     PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+							     AE350_GFX3D_UCMD_MMAP_OFFSET);
+						if (um != MAP_FAILED) {
+							ctx->ucmd = (uint8_t *)um;
+							ctx->ucmd_cur = 0u;
+							ae350_g3d_cmdbuf_init(&ctx->cb, ctx->ucmd + 32u,
+									      info.cmd_max_bytes);
+						}
+					}
 					ctx->fb_width = info.fb_width;
 					ctx->fb_height = info.fb_height;
 					ctx->fb_format = info.fb_format;
@@ -614,6 +643,10 @@ void glXDestroyContext(Display *dpy, GLXContext ctx)
 	}
 	free(ctx->cmd_staging);
 	ctx->cmd_staging = NULL;
+	if (ctx->ucmd) {
+		munmap(ctx->ucmd, 2u * AE350_GFX3D_UCMD_BYTES);
+		ctx->ucmd = NULL;
+	}
 	if (ctx->mon_dpy) {
 		XCloseDisplay(ctx->mon_dpy);
 		ctx->mon_dpy = NULL;

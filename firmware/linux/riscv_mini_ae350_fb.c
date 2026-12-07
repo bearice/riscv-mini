@@ -77,6 +77,7 @@ struct ae350_fb {
 	bool g3d_inflight;
 	struct ae350_gfx3d_ctx *g3d_job_ctx;
 	u32 g3d_job_buf;
+	bool g3d_job_mapped;	/* g3d_job_buf indexes g3d_job_ctx's mapped buffers */
 	u32 g3d_job_present;
 	u32 g3d_job_rect[4];	/* x, y (slot-adjusted), w, h */
 	u32 g3d_job_inval_bytes;
@@ -638,6 +639,18 @@ struct ae350_gfx3d_ctx {
 	u32 done_cycles;
 	u32 done_jobs;
 	int async_err;
+	/*
+	 * Mapped command buffers (AE350_GFX3D_SUBMIT_MAPPED), allocated on the
+	 * first mmap. ucmd_busy: the buffer was submitted and its user pages
+	 * are unmapped; the next fault waits for the job and maps them again.
+	 * ucmd_vma/ucmd_mm are protected by the mm's mmap lock and gfx3d_lock.
+	 */
+	void *ucmd_cpu[2];
+	dma_addr_t ucmd_dma[2];
+	bool ucmd_busy[2];
+	u32 ucmd_mapped[2];	/* bytes from the buffer start that may be mapped */
+	struct vm_area_struct *ucmd_vma;
+	struct mm_struct *ucmd_mm;
 };
 
 /*
@@ -887,6 +900,7 @@ static int ae350_gfx3d_release(struct inode *inode, struct file *filp)
 {
 	struct ae350_gfx3d_ctx *ctx = filp->private_data;
 	struct ae350_fb *fb;
+	int i;
 
 	if (!ctx)
 		return 0;
@@ -913,9 +927,139 @@ static int ae350_gfx3d_release(struct inode *inode, struct file *filp)
 	if (ctx->color_cpu)
 		dma_free_coherent(fb->dev, ctx->color_bytes, ctx->color_cpu,
 				  ctx->color_dma);
+	for (i = 0; i < 2; i++)
+		if (ctx->ucmd_cpu[i])
+			dma_free_coherent(fb->dev, AE350_GFX3D_UCMD_BYTES,
+					  ctx->ucmd_cpu[i], ctx->ucmd_dma[i]);
 	kvfree(ctx);
 	filp->private_data = NULL;
 	return 0;
+}
+
+/*
+ * Mapped command buffers. A fault maps up to 64 KB from the faulting page
+ * (lists are written front to back); if the buffer was submitted, it first
+ * waits for the job that runs it, so the client never writes a list the
+ * engine may still read. PTEs are installed dirty and accessed: the A25 has
+ * no hardware A/D update, so a clean PTE would fault again on the first
+ * store to every page.
+ */
+#define AE350_GFX3D_UCMD_FAULT_BYTES	(64u * 1024u)
+
+static vm_fault_t ae350_gfx3d_ucmd_fault(struct vm_fault *vmf)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct ae350_gfx3d_ctx *ctx = vma->vm_private_data;
+	struct ae350_fb *fb = ctx->fb;
+	unsigned long buf = (vmf->address - vma->vm_start) / AE350_GFX3D_UCMD_BYTES;
+	unsigned long base = vma->vm_start + buf * AE350_GFX3D_UCMD_BYTES;
+	unsigned long off = (vmf->address - base) & PAGE_MASK;
+	unsigned long end = min_t(unsigned long, off + AE350_GFX3D_UCMD_FAULT_BYTES,
+				  AE350_GFX3D_UCMD_BYTES);
+	pgprot_t prot = __pgprot(pgprot_val(vma->vm_page_prot) |
+				 _PAGE_DIRTY | _PAGE_ACCESSED);
+	vm_fault_t ret = VM_FAULT_NOPAGE;
+
+	if (buf > 1)
+		return VM_FAULT_SIGBUS;
+	mutex_lock(&fb->gfx3d_lock);
+	if (ctx->ucmd_busy[buf]) {
+		if (fb->g3d_inflight && fb->g3d_job_mapped &&
+		    fb->g3d_job_ctx == ctx && fb->g3d_job_buf == buf &&
+		    ae350_gfx3d_complete_locked(fb, true) == -ETIMEDOUT) {
+			/* The engine may still read it: keep it from the client. */
+			mutex_unlock(&fb->gfx3d_lock);
+			return VM_FAULT_SIGBUS;
+		}
+		ctx->ucmd_busy[buf] = false;
+	}
+	if (ctx->ucmd_mapped[buf] < end)
+		ctx->ucmd_mapped[buf] = end;
+	for (; off < end; off += PAGE_SIZE) {
+		ret = vmf_insert_pfn_prot(vma, base + off,
+					  virt_to_pfn((u8 *)ctx->ucmd_cpu[buf] + off),
+					  prot);
+		if (ret != VM_FAULT_NOPAGE)
+			break;
+	}
+	mutex_unlock(&fb->gfx3d_lock);
+	return ret;
+}
+
+static void ae350_gfx3d_ucmd_close(struct vm_area_struct *vma)
+{
+	struct ae350_gfx3d_ctx *ctx = vma->vm_private_data;
+
+	mutex_lock(&ctx->fb->gfx3d_lock);
+	if (ctx->ucmd_vma == vma) {
+		ctx->ucmd_vma = NULL;
+		ctx->ucmd_mm = NULL;
+	}
+	mutex_unlock(&ctx->fb->gfx3d_lock);
+}
+
+/* The mapping keeps its exact shape: no split, no move. */
+static int ae350_gfx3d_ucmd_may_split(struct vm_area_struct *vma,
+				      unsigned long addr)
+{
+	return -EINVAL;
+}
+
+static int ae350_gfx3d_ucmd_mremap(struct vm_area_struct *vma)
+{
+	return -EINVAL;
+}
+
+static const struct vm_operations_struct ae350_gfx3d_ucmd_vm_ops = {
+	.fault = ae350_gfx3d_ucmd_fault,
+	.close = ae350_gfx3d_ucmd_close,
+	.may_split = ae350_gfx3d_ucmd_may_split,
+	.mremap = ae350_gfx3d_ucmd_mremap,
+};
+
+static int ae350_gfx3d_ucmd_mmap(struct ae350_gfx3d_ctx *ctx,
+				 struct vm_area_struct *vma)
+{
+	struct ae350_fb *fb = ctx->fb;
+	int i, ret = 0;
+
+	if (vma->vm_end - vma->vm_start != 2u * AE350_GFX3D_UCMD_BYTES ||
+	    !(vma->vm_flags & VM_SHARED))
+		return -EINVAL;
+	mutex_lock(&fb->gfx3d_lock);
+	if (ctx->ucmd_vma) {
+		ret = -EBUSY;
+		goto out;
+	}
+	for (i = 0; i < 2; i++) {
+		if (ctx->ucmd_cpu[i])
+			continue;
+		ctx->ucmd_cpu[i] = dma_alloc_coherent(fb->dev, AE350_GFX3D_UCMD_BYTES,
+						      &ctx->ucmd_dma[i], GFP_KERNEL);
+		if (!ctx->ucmd_cpu[i]) {
+			ret = -ENOMEM;
+			goto out;
+		}
+		if (ctx->ucmd_dma[i] < 4096 || (ctx->ucmd_dma[i] & 31u) ||
+		    ctx->ucmd_dma[i] > 0x40000000u - AE350_GFX3D_UCMD_BYTES) {
+			dma_free_coherent(fb->dev, AE350_GFX3D_UCMD_BYTES,
+					  ctx->ucmd_cpu[i], ctx->ucmd_dma[i]);
+			ctx->ucmd_cpu[i] = NULL;
+			ret = -EINVAL;
+			goto out;
+		}
+		memset(ctx->ucmd_cpu[i], 0, AE350_GFX3D_UCMD_BYTES);
+	}
+	vm_flags_set(vma, VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP | VM_DONTCOPY);
+	vma->vm_ops = &ae350_gfx3d_ucmd_vm_ops;
+	vma->vm_private_data = ctx;
+	ctx->ucmd_vma = vma;
+	ctx->ucmd_mm = vma->vm_mm;
+	ctx->ucmd_busy[0] = ctx->ucmd_busy[1] = false;
+	ctx->ucmd_mapped[0] = ctx->ucmd_mapped[1] = 0;
+out:
+	mutex_unlock(&fb->gfx3d_lock);
+	return ret;
 }
 
 static int ae350_gfx3d_mmap(struct file *filp, struct vm_area_struct *vma)
@@ -927,6 +1071,8 @@ static int ae350_gfx3d_mmap(struct file *filp, struct vm_area_struct *vma)
 	if (!ctx || !ctx->color_cpu)
 		return -ENODEV;
 	fb = ctx->fb;
+	if (vma->vm_pgoff == AE350_GFX3D_UCMD_MMAP_OFFSET >> PAGE_SHIFT)
+		return ae350_gfx3d_ucmd_mmap(ctx, vma);
 	if (vma->vm_flags & VM_WRITE)
 		return -EACCES;
 	vm_flags_clear(vma, VM_MAYWRITE);
@@ -1046,7 +1192,8 @@ static long ae350_gfx3d_ioctl(struct file *filp, unsigned int cmd,
 		u32 half_bytes = (u32)(fb->gfx3d_cmd_bytes / 2u);
 		dma_addr_t cmd_dma;
 		unsigned long irq_flags;
-		bool async;
+		struct mm_struct *mm = NULL;
+		bool async, mapped;
 		int rc = 0, prev_rc;
 
 		if (copy_from_user(&req, argp, sizeof(req)))
@@ -1059,11 +1206,14 @@ static long ae350_gfx3d_ioctl(struct file *filp, unsigned int cmd,
 		    req.cmd_bytes > AE350_GFX3D_USER_CMD_MAX_BYTES)
 			return -EINVAL;
 		if ((req.flags & ~(AE350_GFX3D_SUBMIT_DIRECT_EXCLUSIVE |
-				   AE350_GFX3D_SUBMIT_ASYNC)) ||
+				   AE350_GFX3D_SUBMIT_ASYNC |
+				   AE350_GFX3D_SUBMIT_MAPPED)) ||
 		    req.present_en > 1u || req.reserved != 0u)
 			return -EINVAL;
-		if (!req.cmd_ptr || (req.cmd_ptr >> 32) != 0)
-			return -EFAULT;
+		mapped = !!(req.flags & AE350_GFX3D_SUBMIT_MAPPED);
+		if (mapped ? req.cmd_ptr > 1u :
+		    (!req.cmd_ptr || (req.cmd_ptr >> 32) != 0))
+			return mapped ? -EINVAL : -EFAULT;
 		if (req.present_en == 1u) {
 			if (!(req.flags & AE350_GFX3D_SUBMIT_DIRECT_EXCLUSIVE))
 				return -EACCES;
@@ -1091,16 +1241,52 @@ static long ae350_gfx3d_ioctl(struct file *filp, unsigned int cmd,
 		 * The half not used by the in-flight job is free to fill while
 		 * that job still runs.
 		 */
+		if (mapped) {
+			/* The mapping's mm lock first, as in the fault path. */
+			mm = current->mm;
+			mmap_read_lock(mm);
+		}
 		mutex_lock(&fb->gfx3d_lock);
 		gfx = READ_ONCE(fb->gfx);
-		buf_idx = fb->g3d_inflight ? (fb->g3d_job_buf ^ 1u) : 0u;
-		cmd_ring = (u32 *)((u8 *)fb->gfx3d_cmd_cpu + buf_idx * half_bytes);
-		cmd_dma = fb->gfx3d_cmd_dma + buf_idx * half_bytes;
-		if (copy_from_user((u8 *)cmd_ring + 32u,
-				   u64_to_user_ptr(req.cmd_ptr),
-				   req.cmd_bytes)) {
-			rc = -EFAULT;
-			goto out_unlock;
+		if (mapped) {
+			/*
+			 * Take the buffer from the client before reading it:
+			 * once its pages are unmapped (under the mmap lock, so no
+			 * fault can map them back before this ioctl releases
+			 * gfx3d_lock), the list cannot change after validation.
+			 * The engine then runs it in place, without a copy.
+			 */
+			buf_idx = (u32)req.cmd_ptr;
+			if (!ctx->ucmd_vma || ctx->ucmd_mm != mm) {
+				rc = -EINVAL;
+				goto out_unlock;
+			}
+			if (fb->g3d_inflight && fb->g3d_job_mapped &&
+			    fb->g3d_job_ctx == ctx && fb->g3d_job_buf == buf_idx &&
+			    ae350_gfx3d_complete_locked(fb, true) == -ETIMEDOUT) {
+				rc = -ETIMEDOUT;
+				goto out_unlock;
+			}
+			if (ctx->ucmd_mapped[buf_idx])
+				zap_vma_ptes(ctx->ucmd_vma,
+					     ctx->ucmd_vma->vm_start +
+					     buf_idx * AE350_GFX3D_UCMD_BYTES,
+					     ctx->ucmd_mapped[buf_idx]);
+			ctx->ucmd_mapped[buf_idx] = 0;
+			ctx->ucmd_busy[buf_idx] = true;
+			cmd_ring = ctx->ucmd_cpu[buf_idx];
+			cmd_dma = ctx->ucmd_dma[buf_idx];
+		} else {
+			buf_idx = (fb->g3d_inflight && !fb->g3d_job_mapped) ?
+				  (fb->g3d_job_buf ^ 1u) : 0u;
+			cmd_ring = (u32 *)((u8 *)fb->gfx3d_cmd_cpu + buf_idx * half_bytes);
+			cmd_dma = fb->gfx3d_cmd_dma + buf_idx * half_bytes;
+			if (copy_from_user((u8 *)cmd_ring + 32u,
+					   u64_to_user_ptr(req.cmd_ptr),
+					   req.cmd_bytes)) {
+				rc = -EFAULT;
+				goto out_unlock;
+			}
 		}
 		rc = ae350_gfx3d_validate_user_cmdlist(cmd_ring, req.cmd_bytes,
 						       req.width, req.height,
@@ -1181,6 +1367,7 @@ static long ae350_gfx3d_ioctl(struct file *filp, unsigned int cmd,
 		fb->g3d_inflight = true;
 		fb->g3d_job_ctx = ctx;
 		fb->g3d_job_buf = buf_idx;
+		fb->g3d_job_mapped = mapped;
 		fb->g3d_job_present = req.present_en;
 		fb->g3d_job_rect[0] = req.present_dst_x;
 		fb->g3d_job_rect[1] = req.present_dst_y + slot * fb->height;
@@ -1208,6 +1395,8 @@ static long ae350_gfx3d_ioctl(struct file *filp, unsigned int cmd,
 					       &req.hw_cycles, NULL);
 out_unlock:
 		mutex_unlock(&fb->gfx3d_lock);
+		if (mm)
+			mmap_read_unlock(mm);
 		if (rc)
 			return rc;
 		if (copy_to_user(argp, &req, sizeof(req)))
