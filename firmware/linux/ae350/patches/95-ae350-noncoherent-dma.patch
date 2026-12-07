@@ -35,7 +35,7 @@ diff --git a/arch/riscv/mm/cache-ops.c b/arch/riscv/mm/cache-ops.c
  
  struct riscv_nonstd_cache_ops noncoherent_cache_ops __ro_after_init;
  
-@@ -15,3 +18,73 @@ riscv_noncoherent_register_cache_ops(const struct riscv_nonstd_cache_ops *ops)
+@@ -15,3 +18,78 @@ riscv_noncoherent_register_cache_ops(const struct riscv_nonstd_cache_ops *ops)
  	noncoherent_cache_ops = *ops;
  }
  EXPORT_SYMBOL_GPL(riscv_noncoherent_register_cache_ops);
@@ -87,9 +87,15 @@ diff --git a/arch/riscv/mm/cache-ops.c b/arch/riscv/mm/cache-ops.c
 +	ae350_cctl_range(paddr, size, 0u);
 +}
 +
++/*
++ * Not L1D_VA_WBINVAL (2): on the A25 an L1D_VA_INVAL of the same line soon
++ * after it can cancel the pending write-back (board: ~0.8% of lines lost),
++ * while write-back (1) followed by invalidate (0) never lost one.
++ */
 +static void ae350_cctl_wback_inv(phys_addr_t paddr, size_t size)
 +{
-+	ae350_cctl_range(paddr, size, 2u);
++	ae350_cctl_range(paddr, size, 1u);
++	ae350_cctl_range(paddr, size, 0u);
 +}
 +
 +static const struct riscv_nonstd_cache_ops ae350_cmo_ops __initconst = {

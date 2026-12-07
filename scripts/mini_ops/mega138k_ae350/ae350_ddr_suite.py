@@ -43,7 +43,7 @@ def perform(args):
     cpu = None
     hardware = None
     if not (0 <= args.stress_seconds <= 3600 and 1 <= args.region_kb <= 1024
-            and 0 <= args.seed <= 0xffffffff and 0 <= args.flags <= 15
+            and 0 <= args.seed <= 0xffffffff and 0 <= args.flags <= 31
             and 0 <= args.traversal_mb <= 1024 and args.poll_interval > 0
             and 0 < args.timeout <= 3600):
         raise ValueError('Invalid DDR suite duration, region, seed, flags or polling budget')

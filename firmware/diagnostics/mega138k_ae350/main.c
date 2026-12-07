@@ -674,6 +674,63 @@ static void test_bandwidth(void) {
     }
 }
 
+/* Flag 16: undocumented A25 mcache_ctl bits (AX45 semantics): DPREF_EN
+ * (bit 10, D-cache prefetch) and DC_WAROUND (bits 14:13, write-around after
+ * consecutive full-line stores). Each variant reports the read-back control
+ * value and cold 64 KB copy/read/write cycles with D-cache on. */
+static uint32_t cb_ctl[5], cb_res[45];
+static __attribute__((section(".ilm.text"), noinline)) void measure_cache_bits(void) {
+    static const uint32_t variants[] = { 0u, 1u << 10, 1u << 13, 3u << 13, (1u << 10) | (1u << 13) };
+    volatile uint32_t *src = (volatile uint32_t *)WORK_BASE;
+    volatile uint32_t *dst = (volatile uint32_t *)(WORK_BASE + 0x40000);
+    const uint32_t words = 65536u / 4u;
+    uint32_t index = 0, sum = 0;
+    for (uint32_t v = 0; v < 5; v++) {
+        cctl_cmd(CCTL_WBINVAL_ALL);
+        mcache_csrc(3u | (1u << 10) | (3u << 13));
+        mcache_csrs(2u | variants[v]);
+        cb_ctl[v] = mcache_ctl();
+        for (uint32_t op = 0; op < 3; op++) {
+            cctl_cmd(CCTL_WBINVAL_ALL);
+            uint32_t r0 = observer_read(&OBS_R), w0 = observer_read(&OBS_W);
+            uint32_t t0 = mcycle();
+            if (op == 0) {
+                for (uint32_t i = 0; i < words; i++) src[i] = i ^ 0x5a5a5a5au;
+            } else if (op == 1) {
+                for (uint32_t i = 0; i < words; i++) sum += src[i];
+            } else {
+                for (uint32_t i = 0; i < words; i++) dst[i] = src[i];
+            }
+            cctl_cmd(CCTL_CLEAN_ALL);
+            fence();
+            uint32_t cycles = mcycle() - t0;
+            uint32_t r1 = observer_read(&OBS_R), w1 = observer_read(&OBS_W);
+            cb_res[index++] = cycles;
+            cb_res[index++] = (r1 - r0) & 0xffffu;
+            cb_res[index++] = (w1 - w0) & 0xffffu;
+        }
+    }
+    cctl_cmd(CCTL_WBINVAL_ALL);
+    mcache_csrc(3u | (1u << 10) | (3u << 13));
+    RES[0x17f] = sum;
+    uint32_t errors = 0;
+    for (uint32_t i = 0; i < words; i++) if (dst[i] != (i ^ 0x5a5a5a5au)) errors++;
+    RES[0x17e] = errors;
+}
+static void test_cache_bits(void) {
+    measure_cache_bits();
+    test_begin("cache_bits.integrity"); test_result(RES[0x17e] == 0);
+    static const char *ops[] = { " write", " read", " copy" };
+    for (uint32_t v = 0; v < 5; v++) {
+        kv(" variant", v); kv(" mcache_ctl", cb_ctl[v]); puts_uart("\r\n");
+        for (uint32_t op = 0; op < 3; op++) {
+            uint32_t k = (v * 3 + op) * 3;
+            puts_uart(ops[op]); kv(" cycles", cb_res[k]);
+            kv(" reads", cb_res[k + 1]); kv(" writes", cb_res[k + 2]); puts_uart("\r\n");
+        }
+    }
+}
+
 static void test_stress(void) {
     uint32_t seconds = PARAMS[P_STRESS_SECONDS];
     uint32_t seed = PARAMS[P_SEED];
@@ -724,6 +781,7 @@ void main(void) {
     if (PARAMS[P_FLAGS] & 4u) test_observer();
     if (PARAMS[P_FLAGS] & 1u) test_capacity();
     if (PARAMS[P_FLAGS] & 2u) test_traversal();
+    if (PARAMS[P_FLAGS] & 16u) test_cache_bits();
     test_stress();
 
     test_begin("summary"); test_result(failures == 0);
