@@ -35,6 +35,8 @@ PERF_COUNTERS = [
     # per client, all controller commands.
     "arb_ctrl_reads", "arb_ctrl_rd_lat", "arb_rd_busy", "arb_ctrl_stall",
     "arb_resp_cpu", "arb_resp_video", "arb_resp_gfx", "arb_cmds",
+    "cpu_rd", "cpu_rd_busy", "cpu_rd_seq", "cpu_rd_same", "cpu_wr",
+    "ra_hits", "ra_prefetch",
 ]
 N_ENGINE_PERF = PERF_COUNTERS.index("arb_ctrl_reads")
 
@@ -42,7 +44,7 @@ N_ENGINE_PERF = PERF_COUNTERS.index("arb_ctrl_reads")
 class Gfx3DEngine(Module):
     """DDR-domain GFX3D v2 command-list engine driving Gfx3DPipeline + DDR3UI."""
 
-    def __init__(self, frag3d, ddr_size=1 << 30, z_max_width=1024, z_rows=8):
+    def __init__(self, frag3d, ddr_size=1 << 30, z_max_width=1024, z_rows=8, perf=True):
         assert z_max_width >= 16 and z_max_width % 16 == 0
         assert z_rows >= 2 and z_rows & (z_rows - 1) == 0
         max_z_blks = z_max_width // 16
@@ -96,6 +98,14 @@ class Gfx3DEngine(Module):
         self.ui_rd_data = Signal(256)
         self.ui_rd_valid = Signal()
         self.ui_rd_valid_g = [Signal() for _ in range(8)]
+        # Read-ahead stream hints (one-cycle pulses; see gfx3d_readahead):
+        # A = command list, B = blit source row / TMEM load.
+        self.ra_hint_a = Signal()
+        self.ra_hint_a_blk = Signal(26)
+        self.ra_hint_a_cnt = Signal(27)
+        self.ra_hint_b = Signal()
+        self.ra_hint_b_blk = Signal(26)
+        self.ra_hint_b_cnt = Signal(27)
 
         # Cycle and pixel counters
         init_clear = Signal()
@@ -941,6 +951,9 @@ class Gfx3DEngine(Module):
         )
         fsm.act("INIT",
             init_clear.eq(1),
+            self.ra_hint_a.eq(1),
+            self.ra_hint_a_blk.eq(self.csr_cmd_addr[5:31]),
+            self.ra_hint_a_cnt.eq(self.csr_cmd_bytes[5:32]),
             z_inv_all.eq(1),
             z_inv_slots.eq(1),
             NextValue(z_bar_mode, 0),
@@ -1523,6 +1536,10 @@ class Gfx3DEngine(Module):
             NextState("BLIT_ROW_START"),
         )
         fsm.act("BLIT_ROW_START",
+            # The row's source blocks: bytes [row_byte, row_byte + 2*w).
+            self.ra_hint_b.eq(1),
+            self.ra_hint_b_blk.eq(bl_src_row_byte[5:31]),
+            self.ra_hint_b_cnt.eq((bl_src_row_byte[0:5] + Cat(Constant(0, 1), bl_w) + 31) >> 5),
             NextValue(dma_blk, bl_src_row_byte[5:31]),
             NextValue(bl_d_blk, bl_dst_row_byte[5:31]),
             NextValue(bl_s_idx, bl_src_row_byte[1:5]),
@@ -1665,6 +1682,9 @@ class Gfx3DEngine(Module):
             If(tmem_empty_r,
                 NextState("FETCH_CHK"),
             ).Else(
+                self.ra_hint_b.eq(1),
+                self.ra_hint_b_blk.eq(beat0[37:63]),
+                self.ra_hint_b_cnt.eq(beat0[64:80]),
                 NextValue(ui_req_blk_r, beat0[37:63]),
                 NextState("TMEM_RD_REQ"),
             ),
@@ -1785,20 +1805,5 @@ class Gfx3DEngine(Module):
             self.ui_cmd_en & ~self.ui_cmd & ~(self.ui_cmd_ready & self.ui_wr_data_rdy),  # wr_req_wait
         ]
         assert len(perf_flags) == N_ENGINE_PERF
-        self.perf = []
-        for k, flag in enumerate(perf_flags):
-            fq = Signal(reset=0, name=f"g3d_perf_f{k}")
-            lo = Signal(17, reset_less=True, name=f"g3d_perf_lo{k}")
-            hi = Signal(16, reset_less=True, name=f"g3d_perf_hi{k}")
-            v = Signal(32, name=f"g3d_perf{k}")
-            self.sync += [
-                fq.eq(flag),
-                If(self.perf_clear,
-                    lo.eq(0), hi.eq(0),
-                ).Else(
-                    lo.eq(lo[:16] + fq),
-                    If(lo[16], hi.eq(hi + 1)),
-                ),
-            ]
-            self.comb += v.eq(Cat(lo[:16], hi))
-            self.perf.append(v)
+        from gateware.machines.mega138k_ae350.video_memory import perf_counters
+        self.perf = perf_counters(self, perf_flags, self.perf_clear, "g3d_perf", perf)

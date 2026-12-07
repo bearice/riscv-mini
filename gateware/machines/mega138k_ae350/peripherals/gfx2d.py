@@ -8,6 +8,7 @@ from litex.gen import LiteXModule
 from gateware.machines.mega138k_ae350 import address_map as amap
 from gateware.machines.mega138k_ae350.ddr3_ahb import DDR3UI
 from gateware.machines.mega138k_ae350.onehot_fsm import ExplicitOneHotFSM, OneHotFSM
+from gateware.machines.mega138k_ae350.peripherals.gfx3d_readahead import Gfx3DReadAhead
 from gateware.machines.mega138k_ae350.peripherals.gfx3d_cmd import (
     Gfx3DEngine, PERF_COUNTERS, N_ENGINE_PERF)
 
@@ -3095,7 +3096,7 @@ class Gfx2DEngine(LiteXModule):
 
 
 class Gfx2D(LiteXModule):
-    def __init__(self, ddr_size=1 << 30, shader=True):
+    def __init__(self, ddr_size=1 << 30, shader=True, perf=True):
         self.off = Signal(12)
         self.write = Signal()
         self.wdata = Signal(32)
@@ -3158,8 +3159,11 @@ class Gfx2D(LiteXModule):
             _s.attr.add(("syn_preserve", 1))
             _s.attr.add(("syn_maxfan", 16))
         rd_valid_g3d_fsm = Signal(reset=0, name="g3d_rd_vld_fsm")
-        rd_valid_g3d_g = [Signal(reset=0, name=f"g3d_rd_vld_g{k}") for k in range(8)]
-        for _s in (rd_valid_g3d_fsm, *rd_valid_g3d_g):
+        # GFX3D owns the port (engine busy, completion pending or read-ahead
+        # draining). Only its own responses reach the read-ahead unit, whose
+        # response FIFO must not count GFX2D reads.
+        g3d_owns_rd = Signal(reset=0, name="g3d_owns_rd")
+        for _s in (rd_valid_g3d_fsm, g3d_owns_rd):
             _s.attr.add(("syn_preserve", 1))
         self.sync.ddr += [
             rd_data_q.eq(self.ui.rd_data),
@@ -3169,11 +3173,10 @@ class Gfx2D(LiteXModule):
             rd_valid_src_upk.eq(self.ui.rd_data_valid),
             rd_valid_pal_upk.eq(self.ui.rd_data_valid),
             rd_valid_dst_upk.eq(self.ui.rd_data_valid),
-            rd_valid_g3d_fsm.eq(self.ui.rd_data_valid),
-            *[r.eq(self.ui.rd_data_valid) for r in rd_valid_g3d_g],
+            rd_valid_g3d_fsm.eq(self.ui.rd_data_valid & g3d_owns_rd),
         ]
         self.submodules.g3d_engine = g3d_engine = ClockDomainsRenamer("ddr")(
-            Gfx3DEngine(engine.frag3d, ddr_size=ddr_size, z_max_width=1024)
+            Gfx3DEngine(engine.frag3d, ddr_size=ddr_size, z_max_width=1024, perf=perf)
         )
         self.g3d_pipe = g3d_engine.pipe
         self.g3d_busy = Signal()
@@ -3185,12 +3188,14 @@ class Gfx2D(LiteXModule):
         # GFX3D_REGS so image_abi is unchanged): write selects a counter
         # (bit 31 also clears them all), read returns the snapshot taken at
         # the last completion.  Names: gfx3d_cmd.PERF_COUNTERS.
-        g3d_perf_sel = Signal(5)
+        g3d_perf_sel = Signal(6)
         g3d_perf_clr_req = Signal()
-        # DDR-domain counters from outside (the DDR arbiter), latched when
-        # GFX3D completes; perf_clear_ddr clears them with the engine's.
+        # DDR-domain counters from outside (DDR arbiter, CPU port), latched
+        # when GFX3D completes; perf_clear_ddr clears them with the engine's.
+        # The read-ahead unit's own counters come last.
+        n_ra_perf = 2
         self.ext_perf = [Signal(32, name=f"g3d_ext_perf{k}")
-                         for k in range(len(PERF_COUNTERS) - N_ENGINE_PERF)]
+                         for k in range(len(PERF_COUNTERS) - N_ENGINE_PERF - n_ra_perf)]
         self.perf_clear_ddr = Signal()
 
         g3d_fb_addr = Signal(32, reset_less=True)
@@ -3209,9 +3214,13 @@ class Gfx2D(LiteXModule):
         g3d_idle_ui_q = [Signal(reset=1, name=f"g3d_idle_ui_q{k}") for k in range(8)]
         for _s in g3d_idle_ui_q:
             _s.attr.add(("syn_preserve", 1))
+        # GFX3D reads go through a read-ahead unit that keeps sequential
+        # streams in flight. It owns the port until its last read returns.
+        self.submodules.g3d_ra = g3d_ra = ClockDomainsRenamer("ddr")(Gfx3DReadAhead(perf=perf))
         self.sync.ddr += [
-            g3d_idle_ui_ctrl.eq(~(g3d_engine.busy | g3d_done_pend)),
-            *[g3d_idle_ui_q[k].eq(~(g3d_engine.busy | g3d_done_pend)) for k in range(8)],
+            g3d_idle_ui_ctrl.eq(~(g3d_engine.busy | g3d_done_pend | g3d_ra.busy)),
+            g3d_owns_rd.eq(g3d_engine.busy | g3d_done_pend | g3d_ra.busy),
+            *[g3d_idle_ui_q[k].eq(~(g3d_engine.busy | g3d_done_pend | g3d_ra.busy)) for k in range(8)],
         ]
 
         # 1-entry registered DDR3UI request buffer in the ddr domain isolates
@@ -3254,20 +3263,36 @@ class Gfx2D(LiteXModule):
             engine.rd_vld_src_upk.eq(rd_valid_src_upk),
             engine.rd_vld_pal_upk.eq(rd_valid_pal_upk),
             engine.rd_vld_dst_upk.eq(rd_valid_dst_upk),
-            g3d_engine.ui_cmd_ready.eq(~ui_req_valid_g3d),
-            g3d_engine.ui_wr_data_rdy.eq(~ui_req_valid_g3d),
-            g3d_engine.ui_rd_data.eq(rd_data_q),
-            g3d_engine.ui_rd_valid.eq(rd_valid_g3d_fsm),
-            *[g3d_engine.ui_rd_valid_g[k].eq(rd_valid_g3d_g[k]) for k in range(8)],
-            int_cmd.eq(Mux(g3d_idle_ui_ctrl, engine.ui.cmd, g3d_engine.ui_cmd)),
-            int_cmd_en.eq(Mux(g3d_idle_ui_ctrl, engine.ui.cmd_en, g3d_engine.ui_cmd_en)),
+            g3d_ra.e_cmd_en.eq(g3d_engine.ui_cmd_en),
+            g3d_ra.e_cmd.eq(g3d_engine.ui_cmd),
+            g3d_ra.e_blk.eq(g3d_engine.ui_req_blk),
+            g3d_ra.e_wdata.eq(g3d_engine.ui_wr_data),
+            g3d_ra.e_wmask.eq(g3d_engine.ui_wr_mask),
+            g3d_ra.enable.eq(g3d_engine.busy),
+            g3d_ra.hint_a.eq(g3d_engine.ra_hint_a),
+            g3d_ra.hint_a_blk.eq(g3d_engine.ra_hint_a_blk),
+            g3d_ra.hint_a_cnt.eq(g3d_engine.ra_hint_a_cnt),
+            g3d_ra.hint_b.eq(g3d_engine.ra_hint_b),
+            g3d_ra.hint_b_blk.eq(g3d_engine.ra_hint_b_blk),
+            g3d_ra.hint_b_cnt.eq(g3d_engine.ra_hint_b_cnt),
+            g3d_ra.p_free.eq(~ui_req_valid_g3d),
+            g3d_ra.p_rd_valid.eq(rd_valid_g3d_fsm),
+            g3d_ra.p_rd_data.eq(rd_data_q),
+            g3d_ra.perf_clear.eq(self.perf_clear_ddr),
+            g3d_engine.ui_cmd_ready.eq(g3d_ra.e_ready),
+            g3d_engine.ui_wr_data_rdy.eq(g3d_ra.e_ready),
+            g3d_engine.ui_rd_data.eq(g3d_ra.e_rd_data),
+            g3d_engine.ui_rd_valid.eq(g3d_ra.e_rd_valid),
+            *[g3d_engine.ui_rd_valid_g[k].eq(g3d_ra.e_rd_valid_g[k]) for k in range(8)],
+            int_cmd.eq(Mux(g3d_idle_ui_ctrl, engine.ui.cmd, g3d_ra.p_cmd)),
+            int_cmd_en.eq(Mux(g3d_idle_ui_ctrl, engine.ui.cmd_en, g3d_ra.p_cmd_en)),
             int_addr.eq(Mux(g3d_idle_ui_ctrl, engine.ui.addr,
-                            Cat(Constant(0, 3), g3d_engine.ui_req_blk))),
+                            Cat(Constant(0, 3), g3d_ra.p_blk))),
             *[
                 int_wdata[32 * k:32 * (k + 1)].eq(
                     Mux(g3d_idle_ui_q[k],
                         engine.ui.wr_data[32 * k:32 * (k + 1)],
-                        g3d_engine.ui_wr_data[32 * k:32 * (k + 1)])
+                        g3d_ra.p_wdata[32 * k:32 * (k + 1)])
                 )
                 for k in range(8)
             ],
@@ -3275,7 +3300,7 @@ class Gfx2D(LiteXModule):
                 int_wmask[4 * k:4 * (k + 1)].eq(
                     Mux(g3d_idle_ui_q[k],
                         engine.ui.wr_data_mask[4 * k:4 * (k + 1)],
-                        g3d_engine.ui_wr_mask[4 * k:4 * (k + 1)])
+                        g3d_ra.p_wmask[4 * k:4 * (k + 1)])
                 )
                 for k in range(8)
             ],
@@ -3357,13 +3382,17 @@ class Gfx2D(LiteXModule):
         words3d[35] = g3d_cmd_addr
         words3d[36] = g3d_cmd_bytes
         words3d[37] = self.g3d_cycles
+        ext_ddr = list(self.ext_perf) + list(g3d_ra.perf)
+        assert len(g3d_ra.perf) == n_ra_perf
+        # Without perf counters (the normal build) there are no snapshots and
+        # the window reads all ones, which the driver reports as absent.
         g3d_ext_ddr_r = [Signal(32, reset_less=True, name=f"g3d_ext_ddr_r{k}")
-                         for k in range(len(self.ext_perf))]
+                         for k in range(len(ext_ddr))] if perf else []
         g3d_perf_src = list(g3d_engine.perf) + g3d_ext_ddr_r
-        assert len(g3d_perf_src) == len(PERF_COUNTERS) <= 32
+        assert not perf or len(g3d_perf_src) == len(PERF_COUNTERS) <= 64
         g3d_perf_sys = [Signal(32, reset_less=True, name=f"g3d_perf_sys{k}")
-                        for k in range(len(g3d_perf_src))]
-        words3d[38] = Array(g3d_perf_sys)[g3d_perf_sel]
+                        for k in range(len(g3d_perf_src))] if perf else []
+        words3d[38] = Array(g3d_perf_sys)[g3d_perf_sel] if perf else Constant(0xFFFFFFFF, 32)
 
         rdata3d_cases = {i: rdata_3d.eq(words3d[i])
                          for i in range(25, 39) if i != 33}
@@ -3535,7 +3564,7 @@ class Gfx2D(LiteXModule):
             reg3d['CMD_ADDR']: [If(~self.g3d_busy, g3d_cmd_addr.eq(wdata_d))],
             reg3d['CMD_BYTES']: [If(~self.g3d_busy, g3d_cmd_bytes.eq(wdata_d))],
             reg3d['CYCLES'] + 4: [
-                g3d_perf_sel.eq(wdata_d[0:5]),
+                g3d_perf_sel.eq(wdata_d[0:6]),
                 If(~self.g3d_busy & wdata_d[31], g3d_perf_clr_req.eq(~g3d_perf_clr_req))],
         }))
 
@@ -3566,14 +3595,23 @@ class Gfx2D(LiteXModule):
                 g3d_err_ddr.eq(g3d_engine.err_param),
                 g3d_pix_ddr_r.eq(g3d_engine.pixels_out),
                 g3d_cyc_ddr_r.eq(g3d_engine.cycles),
-                *[d.eq(s) for d, s in zip(g3d_ext_ddr_r, self.ext_perf)],
-            ).Elif(g3d_done_pend & ~ui_req_valid_ctrl,
+            ).Elif(g3d_done_pend & ~ui_req_valid_ctrl & ~g3d_ra.busy,
                 g3d_done_pend.eq(0),
                 g3d_ack.eq(~g3d_ack),
             ),
             tmem_sync[0].eq(tmem_req),
             tmem_sync[1].eq(tmem_sync[0]),
             If(tmem_sync[1] != tmem_seen, tmem_seen.eq(tmem_sync[1])),
+        ]
+        # External counters are snapshotted one cycle after done, from
+        # replicated registered strobes rather than the FSM state decode. The
+        # acknowledgement is no earlier than that same edge.
+        g3d_snap = [Signal(name=f"g3d_perf_snap{k}") for k in range(4)]
+        for _s in g3d_snap:
+            _s.attr.add(("syn_preserve", 1))
+        self.sync.ddr += [
+            *[q.eq(g3d_engine.done) for q in g3d_snap],
+            *[If(g3d_snap[k % 4], d.eq(s)) for k, (d, s) in enumerate(zip(g3d_ext_ddr_r, ext_ddr))],
         ]
         self.comb += [
             g3d_engine.start.eq(g3d_req_sync[1] != g3d_req_seen),

@@ -1280,6 +1280,8 @@ static const char *const ae350_g3d_perf_names[] = {
 	"rd_reads", "rd_req_wait", "rd_inflight", "wr_req_wait",
 	"arb_ctrl_reads", "arb_ctrl_rd_lat", "arb_rd_busy", "arb_ctrl_stall",
 	"arb_resp_cpu", "arb_resp_video", "arb_resp_gfx", "arb_cmds",
+	"cpu_rd", "cpu_rd_busy", "cpu_rd_seq", "cpu_rd_same", "cpu_wr",
+	"ra_hits", "ra_prefetch",
 };
 
 static ssize_t g3d_perf_show(struct device *dev,
@@ -1293,6 +1295,12 @@ static ssize_t g3d_perf_show(struct device *dev,
 	if (!fb->gfx)
 		return -ENODEV;
 	mutex_lock(&fb->gfx3d_lock);
+	/* Builds without the counters read all ones. */
+	writel(0, fb->gfx + AE350_G3D_PERF);
+	if (readl(fb->gfx + AE350_G3D_PERF) == 0xffffffffu) {
+		mutex_unlock(&fb->gfx3d_lock);
+		return sysfs_emit(buf, "disabled\n");
+	}
 	for (i = 0; i < ARRAY_SIZE(ae350_g3d_perf_names); i++) {
 		writel(i, fb->gfx + AE350_G3D_PERF);
 		n += sysfs_emit_at(buf, n, "%s%s=%u", i ? " " : "",

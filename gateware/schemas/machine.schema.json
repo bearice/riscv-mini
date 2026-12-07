@@ -1394,6 +1394,9 @@
         "replicate_resources": {
           "type": "boolean"
         },
+        "gfx3d_perf_counters": {
+          "type": "boolean"
+        },
         "timing_probe": {
           "type": "boolean"
         },

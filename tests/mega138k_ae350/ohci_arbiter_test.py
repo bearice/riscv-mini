@@ -271,7 +271,7 @@ def _run_gowin_backpressure_case(mode, cycles=6000):
         assert stats[key] == 0, (mode, key, stats)
 
 
-def _run_video_priority_case(latency=20, cycles=6000):
+def _run_video_priority_case(latency=20, cycles=6000, gfx_reads=1):
     """Priority scanout must not alternate one-for-one with a saturating reader.
 
     The video model mirrors VideoFrameReader: SEND raises pending with cmd_en,
@@ -283,7 +283,7 @@ def _run_video_priority_case(latency=20, cycles=6000):
     mem = DDR3UI()
     cpu, vid, eth, usb, gfx = [DDR3UI() for _ in range(5)]
     dut.submodules.arb = arb = DDRMemoryArbiter(mem, cpu, vid, eth, usb=usb, gfx2d=gfx,
-                                                video_priority=True)
+                                                video_priority=True, gfx_reads=gfx_reads)
     stats = {'video': 0, 'gfx': 0, 'periods': []}
 
     def bench():
@@ -307,7 +307,8 @@ def _run_video_priority_case(latency=20, cycles=6000):
                 delivered = outstanding.pop(0)
             if (yield mem.cmd_en):
                 who = 'video' if (yield mem.addr) == 0x200 else 'gfx'
-                assert who not in outstanding, (cyc, 'client has two reads in flight')
+                limit = 1 if who == 'video' else gfx_reads
+                assert outstanding.count(who) < limit, (cyc, who, 'read limit exceeded')
                 outstanding.append(who)
                 stats[who] += 1
                 stats['overlap'] = max(stats.get('overlap', 0), len(outstanding))
@@ -347,12 +348,13 @@ def _run_video_priority_case(latency=20, cycles=6000):
     worst = max(stats['periods'])
     assert worst <= latency + 10, ('scanout interleaved with other reads', worst, latency)
     assert stats['gfx'] > 50 and stats['video'] > 100, stats
-    # GFX reads proceed while a scanout read is in flight.
-    assert stats['overlap'] == 2, stats
+    # GFX reads proceed while a scanout read is in flight, up to its limit.
+    assert stats['overlap'] == 1 + gfx_reads, stats
     return worst
 
 
 _run_video_priority_case()
+_run_video_priority_case(gfx_reads=4)
 _run_gowin_backpressure_case('case1_rd_wr')
 _run_gowin_backpressure_case('case5_wr_wr')
 print('PASS four-way DDR arbitration: fairness and response ownership',counts)

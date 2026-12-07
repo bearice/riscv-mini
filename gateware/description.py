@@ -293,6 +293,7 @@ class RTLDescription:
     place_option: int
     route_option: int
     timing_probe: bool = False
+    gfx3d_perf_counters: bool = False
     hdmi_reset_sites: Optional[Tuple[str, ...]] = None
     ethernet_rx_delay_ps: int = 0
     features: Optional[Mapping[str, bool]] = None

@@ -172,7 +172,7 @@ class DDR3AHB(LiteXModule):
     """
     def __init__(self, bus, ui, ready_i, base=0x2000, size=1 << 30,
                  response_timeout=200_000, ui_timeout=1 << 18, fifo_cls=None,
-                 accepted_i=None, end_burst_i=None, lookahead=None):
+                 accepted_i=None, end_burst_i=None, lookahead=None, perf=True):
         assert bus.data_width in (32, 64)
         self.bus = bus
         self.base = base
@@ -981,7 +981,8 @@ class DDR3AHB(LiteXModule):
                       recorder=(self.rec_w, self.rec_w_mask, self.rec_w_data,
                                 self.rec_w_n, self.rec_r, self.rec_r_blk,
                                 self.rec_r_sel, self.rec_r_n),
-                      idle_out=self.ui_idle_ddr, data_width=bus.data_width, pending_out=self.ui_pending_ddr))
+                      idle_out=self.ui_idle_ddr, data_width=bus.data_width, pending_out=self.ui_pending_ddr,
+                      perf=perf))
         self.specials += MultiReg(self.ui_idle_ddr, self.ui_idle_sys, "sys")
 
 
@@ -992,7 +993,8 @@ class _UIEngine(LiteXModule):
     single-cycle DDR pulses, so this engine is instantiated inside a
     ``ClockDomainsRenamer`` that puts it in the ``ddr`` domain.
     """
-    def __init__(self, ui, req, resp, base, ui_timeout, recorder=None, idle_out=None, data_width=64, pending_out=None):
+    def __init__(self, ui, req, resp, base, ui_timeout, recorder=None, idle_out=None, data_width=64, pending_out=None,
+                 perf=True):
         is_write = Signal()
         uisize = Signal(3)
         uiaddr = Signal(32)
@@ -1155,3 +1157,21 @@ class _UIEngine(LiteXModule):
             req.re.eq(1),
             NextState("IDLE"),
         )
+        # Debug counters (read through the GFX3D perf window): read commands,
+        # read busy cycles (SEND to response push), reads of the block after
+        # / equal to the previous read's block, and write commands.
+        from gateware.machines.mega138k_ae350.video_memory import perf_counters
+        self.perf_clear = Signal()
+        rd_fire = Signal()
+        last_rd_blk = Signal(26, reset_less=True)
+        cur_blk = Signal(26)
+        self.comb += [rd_fire.eq(cmd_fire & ~is_write), cur_blk.eq(ui.addr[3:29])]
+        self.sync += If(rd_fire, last_rd_blk.eq(cur_blk))
+        self.perf = perf_counters(self, [
+            rd_fire,
+            ~is_write & (uistate.ongoing("SEND") | uistate.ongoing("WAITDATA")
+                         | uistate.ongoing("PUSH")),
+            rd_fire & (cur_blk == last_rd_blk + 1),
+            rd_fire & (cur_blk == last_rd_blk),
+            cmd_fire & is_write,
+        ], self.perf_clear, "cpu_perf", perf)

@@ -49,9 +49,9 @@ class _H:
 
 
 class Gfx3DZCacheTest(unittest.TestCase):
-    def _bench(self, body):
+    def _bench(self, body, perf=True):
         """Run ``body(h)`` (a generator) against a Gfx2D + DDR model."""
-        dut = Gfx2D(ddr_size=1 << 20)
+        dut = Gfx2D(ddr_size=1 << 20, perf=perf)
         mem = {}
         trace = []
 
@@ -84,8 +84,12 @@ class Gfx3DZCacheTest(unittest.TestCase):
 
         @passive
         def ddr():
+            # Reads queue and return in order 13 cycles after acceptance;
+            # the data is the memory at acceptance.
             yield dut.ui.cmd_ready.eq(1)
             yield dut.ui.wr_data_rdy.eq(1)
+            queue = []
+            cycle = 0
             while True:
                 en = yield dut.ui.cmd_en
                 cmd = yield dut.ui.cmd
@@ -99,18 +103,17 @@ class Gfx3DZCacheTest(unittest.TestCase):
                         if not (m >> b) & 1:
                             beat = (beat & ~(0xFF << 8 * b)) | (((d >> 8 * b) & 0xFF) << 8 * b)
                     mem[a] = beat
-                    yield
                 elif en and cmd == 1:
                     a = (yield dut.ui.addr) << 2
                     trace.append(("R", a))
-                    for _ in range(12):       # read latency
-                        yield
-                    yield dut.ui.rd_data.eq(mem.get(a, 0))
+                    queue.append((max(cycle + 12, queue[-1][0] + 1 if queue else 0), mem.get(a, 0)))
+                if queue and queue[0][0] <= cycle:
+                    yield dut.ui.rd_data.eq(queue.pop(0)[1])
                     yield dut.ui.rd_data_valid.eq(1)
-                    yield
-                    yield dut.ui.rd_data_valid.eq(0)
                 else:
-                    yield
+                    yield dut.ui.rd_data_valid.eq(0)
+                yield
+                cycle += 1
 
         def run(lists, tag):
             reg = amap.GFX3D_REGS
@@ -206,16 +209,22 @@ class Gfx3DZCacheTest(unittest.TestCase):
             self.assertLessEqual(abs(c["busy"] - cyc), 4)
             self.assertEqual(c["z_reads"], len(zrd))
             reads = [a for op, a in h.trace if op == "R"]
-            self.assertEqual(c["rd_reads"], len(reads))
-            # The model answers 13 DDR cycles after acceptance.
-            self.assertGreaterEqual(c["rd_inflight"], 12 * len(reads))
-            self.assertLessEqual(c["rd_inflight"], 16 * len(reads))
+            # Engine reads; the read-ahead also prefetches, so the port sees
+            # at least as many. A read waits at most one model latency plus
+            # the request and response stages.
+            self.assertGreater(c["rd_reads"], 0)
+            self.assertLessEqual(c["rd_reads"], len(reads))
+            self.assertLessEqual(c["rd_inflight"], 18 * c["rd_reads"])
             # Clear writes Z directly; the rest are Z flushes.
             self.assertLessEqual(c["z_writes"], len(zwr))
             self.assertGreater(c["z_writes"], 0)
             self.assertGreater(c["z_hits"], 0)          # second triangle reuses rows
             self.assertLessEqual(c["z_hits"], c["z_lookups"])
             self.assertGreater(c["run_trap"], c["pixels"])
+            # Command beats after the first come from the read-ahead.
+            self.assertGreater(c["ra_hits"], 0)
+            self.assertLessEqual(c["ra_hits"], c["rd_reads"])
+            self.assertGreaterEqual(c["ra_prefetch"], c["ra_hits"])
             parts = sum(c[n] for n in ("run_trap", "fetch_wait", "fetch_other", "z_all",
                                        "clear", "tmem_blit", "barrier"))
             self.assertLessEqual(parts, c["busy"] + 2)
@@ -232,6 +241,20 @@ class Gfx3DZCacheTest(unittest.TestCase):
             print("PASS GFX3D perf counters", flush=True)
 
         self._bench(cpu)
+
+
+    def test_perf_disabled(self):
+        """Without the counters the perf window reads all ones."""
+        perf_off = amap.GFX3D_REGS["CYCLES"] + 4
+
+        def cpu(h):
+            for k in (0, 5, len(PERF_COUNTERS) - 1):
+                yield from h.apb(perf_off, k)
+                self.assertEqual((yield from h.apb(perf_off)), 0xFFFFFFFF)
+            yield from h.run([encode_end()], "no perf")
+            self.assertEqual((yield from h.apb(perf_off)), 0xFFFFFFFF)
+
+        self._bench(cpu, perf=False)
 
 
 if __name__ == "__main__":

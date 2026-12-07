@@ -262,7 +262,11 @@ class DDRSoC(LiteXModule):
         end_memory_burst=Signal()
         self.sync.mem += end_memory_burst.eq(self.cpu.ahb_ram.readyout & (self.cpu.ahb_ram.trans==0))
         cpu_ui = DDR3UI()
+        # Debug performance counters (GFX3D perf window) only in profiling
+        # builds: machine JSON rtl.gfx3d_perf_counters.
+        perf = config.rtl.gfx3d_perf_counters
         self.ddr_port = ClockDomainsRenamer({'sys': 'mem'})(DDR3AHB(ddr_bus, cpu_ui,
+                                perf=perf,
                                 ready_i=calib_mem,
                                 accepted_i=ddr_bus.trans[1],
                                 end_burst_i=end_memory_burst,
@@ -359,16 +363,21 @@ class DDRSoC(LiteXModule):
             from gateware.machines.mega138k_ae350.peripherals.ethernet_sfp_10g import EthernetSFP10G
             self.sfp = EthernetSFP10G(platform, platform.request('sfp0'), platform.request('sfp1'))
         from gateware.machines.mega138k_ae350.peripherals.gfx2d import Gfx2D
-        self.gfx2d = Gfx2D(ddr_size=ae350_map.DDR_SIZE, shader=ae350_map.GFX2D_SHADER)
+        self.gfx2d = Gfx2D(ddr_size=ae350_map.DDR_SIZE, shader=ae350_map.GFX2D_SHADER,
+                           perf=perf)
         self.ext = AE350Fabric(self.cpu, registers, io_map, ae350_map, video=video, sd=self.sd,
                                flash=self.cpu.flash_apb, usb=self.usb_registers, ethernet=self.ethernet_dma,
                                sfp=self.sfp, gfx2d=self.gfx2d)
         self.video_arbiter = arbiter = ClockDomainsRenamer('ddr')(
-            DDRMemoryArbiter(self.ddr.ui,cpu_ui,video.ui,self.ethernet_dma.memory.ui,self.usb.dma.memory.ui,gfx2d=self.gfx2d.ui,video_priority=True))
+            DDRMemoryArbiter(self.ddr.ui,cpu_ui,video.ui,self.ethernet_dma.memory.ui,self.usb.dma.memory.ui,gfx2d=self.gfx2d.ui,video_priority=True,
+                             gfx_reads=8, perf=perf))
         self.comb += [arbiter.network_pending.eq(self.ethernet_dma.memory.pending),
                       arbiter.usb_pending.eq(self.usb.dma.memory.pending),
                       arbiter.perf_clear.eq(self.gfx2d.perf_clear_ddr),
-                      *[d.eq(s) for d, s in zip(self.gfx2d.ext_perf, arbiter.perf)]]
+                      self.ddr_port.ui.perf_clear.eq(self.gfx2d.perf_clear_ddr)]
+        ext_perf = list(arbiter.perf) + list(self.ddr_port.ui.perf)
+        assert len(ext_perf) == len(self.gfx2d.ext_perf)
+        self.comb += [d.eq(s) for d, s in zip(self.gfx2d.ext_perf, ext_perf)]
         self.comb += [self.crg.hdmi_pll.mode.eq(video.mode),
                       self.crg.hdmi_pll.cus_idiv.eq(video.cus_pll[0:2]),
                       self.crg.hdmi_pll.cus_m8.eq(video.cus_pll[2:12]),

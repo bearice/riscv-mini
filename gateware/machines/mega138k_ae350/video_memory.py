@@ -1,8 +1,37 @@
 """Transaction arbitration for the untagged, single-beat DDR3 user interface."""
-from migen import Constant, If, Mux, NextState, NextValue, Signal
+from migen import Cat, Constant, If, Mux, NextState, NextValue, Signal
 from litex.gen import LiteXModule
 from gateware.machines.mega138k_ae350.onehot_fsm import OneHotFSM
 from litex.soc.interconnect import stream
+
+
+def perf_counters(module, flags, clear, prefix, enabled=True):
+    """32-bit debug counters, one per flag, each adding its registered value.
+
+    A flag may be several bits wide (a per-cycle amount). Returns the counter
+    signals; ``clear`` zeroes them all. Disabled, it returns constant zeros
+    and adds no logic.
+    """
+    if not enabled:
+        return [Constant(0, 32) for _ in flags]
+    out = []
+    for k, flag in enumerate(flags):
+        fq = Signal(len(flag), reset=0, name=f"{prefix}_f{k}")
+        lo = Signal(17, reset_less=True, name=f"{prefix}_lo{k}")
+        hi = Signal(16, reset_less=True, name=f"{prefix}_hi{k}")
+        v = Signal(32, name=f"{prefix}{k}")
+        module.sync += [
+            fq.eq(flag),
+            If(clear,
+                lo.eq(0), hi.eq(0),
+            ).Else(
+                lo.eq(lo[:16] + fq),
+                If(lo[16], hi.eq(hi + 1)),
+            ),
+        ]
+        module.comb += v.eq(Cat(lo[:16], hi))
+        out.append(v)
+    return out
 
 
 class DDRMemoryArbiter(LiteXModule):
@@ -15,6 +44,8 @@ class DDRMemoryArbiter(LiteXModule):
     Each port has at most one read in flight, and a port with an
     outstanding read is not granted again until that read returns, so every
     client sees the same per-port ordering as with a single global read.
+    The GFX port alone may keep up to ``gfx_reads`` reads in flight; its
+    responses also return in its own issue order.
     Different ports' reads and writes overlap in the controller's command
     queue. The controller returns reads in command order, so each read takes
     a sequence number at issue and a return counter selects the owner of
@@ -25,7 +56,8 @@ class DDRMemoryArbiter(LiteXModule):
     registers, never on the controller's ready or another client's command.
     A port is regranted at most every other cycle either way.
     """
-    def __init__(self,memory,cpu,video,network,usb=None,gfx2d=None,video_priority=False):
+    def __init__(self,memory,cpu,video,network,usb=None,gfx2d=None,video_priority=False,
+                 gfx_reads=1,perf=True):
         from migen import Array, Cat, Case
         ports=[cpu,video,network]
         self.cpu_pending,self.video_pending,self.network_pending=[Signal() for _ in ports]
@@ -53,11 +85,15 @@ class DDRMemoryArbiter(LiteXModule):
         video_prio_q.attr.add(("syn_preserve", 1))
         self.sync += [video_prio_q.eq(self.video_pending if video_priority else 0),
                       *[q.eq(p) for q,p in zip(pend_q,pending)]]
-        # A port with a read in flight is not eligible for a grant; its
-        # reservation would only block the others until the response.
-        own=[Signal() for _ in ports]
+        # Reads each port may keep in flight. A port at its limit is not
+        # eligible for a grant; its reservation would only block the others
+        # until a response. own: any read in flight; full: at the limit.
+        limits=[1]*len(ports)
+        if gfx2d is not None:
+            limits[-1]=gfx_reads
+        own=[Signal() for _ in ports];full=[Signal() for _ in ports]
         pending=[Signal() for _ in ports]
-        self.comb += [e.eq(q & ~o) for e,q,o in zip(pending,pend_q,own)]
+        self.comb += [e.eq(q & ~f) for e,q,f in zip(pending,pend_q,full)]
         def _choice_match(previous, target):
             rank = (target - previous - 1) % len(ports)
             higher = [(previous + 1 + r) % len(ports) for r in range(rank)]
@@ -70,9 +106,9 @@ class DDRMemoryArbiter(LiteXModule):
         self.max_video_wait=Signal(32);self.unexpected_response=Signal()
         self.read_pending=busy=Signal()
         self.comb += busy.eq(Cat(*own)!=0)
-        # Sequence numbers distinguish up to 2**seq_bits outstanding reads;
-        # with one read per port that is at least the port count.
-        seq_bits=max(1,(len(ports)-1).bit_length())
+        # Sequence numbers distinguish up to 2**seq_bits outstanding reads,
+        # at least the sum of the per-port limits.
+        seq_bits=max(1,(sum(limits)-1).bit_length())
         issue_seq=Signal(seq_bits);ret_seq=Signal(seq_bits)
         seq=[Signal(seq_bits) for _ in ports];match=[Signal() for _ in ports]
         id_bits=(len(ports)-1).bit_length()
@@ -119,7 +155,7 @@ class DDRMemoryArbiter(LiteXModule):
         # Priority applies only while video can be granted; a video read in
         # flight must not hold the grant away from the other clients.
         video_prio=Signal()
-        self.comb += video_prio.eq(video_prio_q & ~own[1])
+        self.comb += video_prio.eq(video_prio_q & ~full[1])
         rr_oh = [Signal() for _ in ports]
         self.comb += [
             *[
@@ -207,21 +243,39 @@ class DDRMemoryArbiter(LiteXModule):
         for i,p in enumerate(ports):
             # Once granted, this port's command is the selected command.
             port_fire = Signal()
-            # Readiness also assumes the port has no read in flight. A grant
-            # only goes to a port without one, so this term only matters on
-            # the cycle the port's own read is accepted.
-            own_idle = Signal()
+            # Readiness also assumes the port is below its read limit. A
+            # grant only goes to such a port, so this term only matters on
+            # the cycle the port's last allowed read is accepted.
+            full_idle = Signal()
+            pop = Signal()
+            push = Signal()
             self.comb += [ready[i].eq(ready_q[i] & ~out_valid_rdy[i]),
                 port_fire.eq(ready_q[i] & ~out_valid_ctrl & p.cmd_en),
-                match[i].eq(own[i] & (seq[i] == ret_seq)),
-                own_idle.eq(own[i] & ~(memory.rd_data_valid & match[i])),
+                pop.eq(memory.rd_data_valid & match[i]),
+                push.eq(port_fire & (p.cmd == 1)),
+                full_idle.eq(full[i] & ~pop),
                 p.cmd_ready.eq(ready[i]),p.wr_data_rdy.eq(ready[i]),
                 p.rd_data.eq(rd_data_q),p.rd_data_valid.eq(rd_valid_q[i])]
+            if limits[i] == 1:
+                self.comb += [match[i].eq(own[i] & (seq[i] == ret_seq)),
+                              full[i].eq(own[i])]
+                self.sync += If(push, own[i].eq(1), seq[i].eq(issue_seq)
+                            ).Elif(pop, own[i].eq(0))
+            else:
+                # In-order queue of this port's sequence numbers.
+                L = limits[i]
+                ring = [Signal(seq_bits) for _ in range(L)]
+                wp = Signal(max=L); rp = Signal(max=L); cnt = Signal(max=L + 1)
+                self.comb += [match[i].eq(own[i] & (Array(ring)[rp] == ret_seq)),
+                              own[i].eq(cnt != 0), full[i].eq(cnt == L)]
+                self.sync += [
+                    If(push, Array(ring)[wp].eq(issue_seq),
+                       wp.eq(Mux(wp == L - 1, 0, wp + 1))),
+                    If(pop, rp.eq(Mux(rp == L - 1, 0, rp + 1))),
+                    cnt.eq(cnt + push - pop)]
             self.sync += [
-                ready_q[i].eq(valid_idle & ~own_idle & grant_next_oh[i]),
-                ready_q_rdy[i].eq(valid_idle & ~own_idle & grant_next_oh[i]),
-                If(port_fire & (p.cmd == 1), own[i].eq(1), seq[i].eq(issue_seq))
-                .Elif(memory.rd_data_valid & match[i],own[i].eq(0)),
+                ready_q[i].eq(valid_idle & ~full_idle & grant_next_oh[i]),
+                ready_q_rdy[i].eq(valid_idle & ~full_idle & grant_next_oh[i]),
                 rd_valid_q[i].eq(memory.rd_data_valid & match[i]),
                 hit[i].eq(port_fire),
                 If(hit[i],counts[i].eq(counts[i]+1))]
@@ -244,23 +298,7 @@ class DDRMemoryArbiter(LiteXModule):
             rd_valid_q[gfx_i] if gfx_i is not None else Constant(0, 1), # arb_resp_gfx
             memory.cmd_en,                                              # arb_cmds
         ]
-        self.perf = []
-        for k, flag in enumerate(perf_flags):
-            fq = Signal(len(flag), reset=0, name=f"arb_perf_f{k}")
-            lo = Signal(17, reset_less=True, name=f"arb_perf_lo{k}")
-            hi = Signal(16, reset_less=True, name=f"arb_perf_hi{k}")
-            v = Signal(32, name=f"arb_perf{k}")
-            self.sync += [
-                fq.eq(flag),
-                If(self.perf_clear,
-                    lo.eq(0), hi.eq(0),
-                ).Else(
-                    lo.eq(lo[:16] + fq),
-                    If(lo[16], hi.eq(hi + 1)),
-                ),
-            ]
-            self.comb += v.eq(Cat(lo[:16], hi))
-            self.perf.append(v)
+        self.perf = perf_counters(self, perf_flags, self.perf_clear, "arb_perf", perf)
         video_waiting = Signal()
         self.sync += video_waiting.eq(self.video_pending | own[1])
         waited=Signal(24)

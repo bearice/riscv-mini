@@ -173,6 +173,13 @@ class TestGfx3Dv2SoCCSR(unittest.TestCase):
             yield dut.ui.cmd_ready.eq(1)
             yield dut.ui.wr_data_rdy.eq(1)
             yield dut.ui.rd_data_valid.eq(0)
+            # GFX2D read responses share this port. While GFX3D is idle they
+            # must not reach its read-ahead unit.
+            for _ in range(3):
+                yield dut.ui.rd_data_valid.eq(1)
+                yield
+            yield dut.ui.rd_data_valid.eq(0)
+            rd_queue = []
             while True:
                 cmd_en = yield dut.ui.cmd_en
                 cmd = yield dut.ui.cmd
@@ -189,17 +196,19 @@ class TestGfx3Dv2SoCCSR(unittest.TestCase):
                             bv = (wdata >> (8 * b)) & 0xFF
                             beat = (beat & ~(0xFF << (8 * b))) | (bv << (8 * b))
                     ddr_mem[byte_addr] = beat
-                    yield
                 elif cmd_en and cmd == 1:
+                    # Reads return in order, one per cycle, from a queue;
+                    # commands keep being accepted meanwhile.
                     addr = yield dut.ui.addr
                     byte_addr = addr << 2
                     ui_trace.append(("R", byte_addr, 0))
-                    yield dut.ui.rd_data.eq(ddr_mem.get(byte_addr, 0))
+                    rd_queue.append(ddr_mem.get(byte_addr, 0))
+                if rd_queue:
+                    yield dut.ui.rd_data.eq(rd_queue.pop(0))
                     yield dut.ui.rd_data_valid.eq(1)
-                    yield
-                    yield dut.ui.rd_data_valid.eq(0)
                 else:
-                    yield
+                    yield dut.ui.rd_data_valid.eq(0)
+                yield
 
         def run_cmdlist(cmd_addr, cmd_bytes, check_err=False, max_it=8000):
             reg = amap.GFX3D_REGS
