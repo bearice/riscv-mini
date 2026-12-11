@@ -78,9 +78,10 @@ class ClockReset(LiteXModule):
         self.cd_sys = ClockDomain('sys')
         self.cd_cpu = ClockDomain('cpu')
         self.cd_input = ClockDomain('input')
-        self.cd_hdmi_pix = ClockDomain('hdmi_pix')
-        self.cd_hdmi_5x = ClockDomain('hdmi_5x')
-        self.cd_hdmi_reset = ClockDomain('hdmi_reset', reset_less=True)
+        if pixel_hz is not None:
+            self.cd_hdmi_pix = ClockDomain('hdmi_pix')
+            self.cd_hdmi_5x = ClockDomain('hdmi_5x')
+            self.cd_hdmi_reset = ClockDomain('hdmi_reset', reset_less=True)
         clk = platform.request('clk50')
         platform.add_period_constraint(clk, 1e9 / input_hz)
         reset_pad = platform.request('reset_key')
@@ -105,14 +106,19 @@ class ClockReset(LiteXModule):
             data_clock.attr.add(('syn_keep', 1))
             platform.add_platform_command('CLOCK_LOC "{clock}" BUFG = CLK;', clock=data_clock)
 
-        from gateware.machines.mega138k_ae350.video_modes import MODES
-        if int(pixel_hz) != MODES[0].pixel_hz:
-            raise ValueError('AE350 boot video clock must match runtime mode zero')
-        self.hdmi_pll = hdmi_pll = VideoPLL(clk,
-            (self.cd_hdmi_pix,self.cd_hdmi_5x,self.cd_hdmi_reset),input_hz)
-        self.video_clock_reset = Signal()
-        self.comb += hdmi_pll.reset.eq(reset_key | (count != 0) | self.video_clock_reset)
-        self.hdmi_clock_constraints = hdmi_pll.constraints
+        if pixel_hz is not None:
+            from gateware.machines.mega138k_ae350.video_modes import MODES
+            if int(pixel_hz) != MODES[0].pixel_hz:
+                raise ValueError('AE350 boot video clock must match runtime mode zero')
+            self.hdmi_pll = hdmi_pll = VideoPLL(clk,
+                (self.cd_hdmi_pix,self.cd_hdmi_5x,self.cd_hdmi_reset),input_hz)
+            self.video_clock_reset = Signal()
+            self.comb += hdmi_pll.reset.eq(reset_key | (count != 0) | self.video_clock_reset)
+            self.hdmi_clock_constraints = hdmi_pll.constraints
+        else:
+            self.hdmi_pll = None
+            self.video_clock_reset = Signal()
+            self.hdmi_clock_constraints = []
         self.rtc = Signal()
         phase = Signal(32)
         self.sync.input += phase.eq(phase + round(32768 * 2**32 / input_hz))

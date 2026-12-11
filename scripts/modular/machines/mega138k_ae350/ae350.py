@@ -344,14 +344,19 @@ def rtl(store, run, cpu, boot, board, component, plan=False, synthesize=False, p
                               dlm=dict(base=ae350_map.DLM_BASE, size=ae350_map.DLM_SIZE)),
                 ddr=False, fabric_peripherals=False, fr_apb_base=0xf8000000))
         else:
-            from gateware.machines.mega138k_ae350.video_modes import MODES, pll_config
-            video_actual = dict(pixel_hz=pll_config(MODES[0].pixel_hz)['actual_hz'])
-            video_actual['serializer_hz'] = video_actual['pixel_hz'] * 5
+            clocks_info = dict(sys_hz=machine_config.clocks.sys, cpu_hz=machine_config.clocks.cpu)
+            if machine_config.clocks.video is not None:
+                from gateware.machines.mega138k_ae350.video_modes import MODES, pll_config
+                video_actual = dict(pixel_hz=pll_config(MODES[0].pixel_hz)['actual_hz'])
+                video_actual['serializer_hz'] = video_actual['pixel_hz'] * 5
+                clocks_info.update(
+                    requested=dict(pixel_hz=machine_config.clocks.video,
+                                   serializer_hz=machine_config.clocks.video * 5),
+                    actual=video_actual,
+                )
             write(work / 'memory-map.json', dict(
                 ethernet=ae350_map.interface().get('ethernet_management',{}),
-                clocks=dict(requested=dict(pixel_hz=machine_config.clocks.video,
-                                           serializer_hz=machine_config.clocks.video * 5),
-                            actual=video_actual),
+                clocks=clocks_info,
                 memories=dict(rom=dict(base=ae350_map.ROM_BASE, size=ae350_map.ROM_SIZE,
                                        implementation='SDK-Flash-U4-offset-0x600000'),
                               ilm=dict(base=ae350_map.ILM_BASE, size=ae350_map.ILM_SIZE),

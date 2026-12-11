@@ -61,11 +61,20 @@ class DDRMemoryArbiter(LiteXModule):
     def __init__(self,memory,cpu,video,network,usb=None,gfx2d=None,video_priority=False,
                  gfx_reads=1,cpu_reads=1,perf=True):
         from migen import Array, Cat, Case
-        ports=[cpu,video,network]
-        self.cpu_pending,self.video_pending,self.network_pending=[Signal() for _ in ports]
-        pending=[self.cpu_pending,self.video_pending,self.network_pending]
-        self.cpu_commands,self.video_commands,self.network_commands=[Signal(32) for _ in ports]
-        counts=[self.cpu_commands,self.video_commands,self.network_commands]
+        self.cpu_pending, self.video_pending, self.network_pending = Signal(), Signal(), Signal()
+        self.cpu_commands, self.video_commands, self.network_commands = Signal(32), Signal(32), Signal(32)
+        ports = [cpu]
+        pending = [self.cpu_pending]
+        counts = [self.cpu_commands]
+        video_idx = None
+        if video is not None:
+            video_idx = len(ports)
+            ports.append(video)
+            pending.append(self.video_pending)
+            counts.append(self.video_commands)
+        ports.append(network)
+        pending.append(self.network_pending)
+        counts.append(self.network_commands)
         self.usb_pending = Signal()
         self.usb_commands = Signal(32)
         if usb is not None:
@@ -115,7 +124,7 @@ class DDRMemoryArbiter(LiteXModule):
         issue_seq=Signal(seq_bits);ret_seq=Signal(seq_bits)
         seq=[Signal(seq_bits) for _ in ports];match=[Signal() for _ in ports]
         id_bits=(len(ports)-1).bit_length()
-        grant,owner,last=Signal(id_bits),Signal(id_bits),Signal(id_bits,reset=2)
+        grant,owner,last=Signal(id_bits),Signal(id_bits),Signal(id_bits,reset=len(ports)-1)
         valid=Signal();chosen=Signal(id_bits)
         any_pending=Signal();active=Signal();command=Signal()
         selected_pending=Array(pending)[grant]
@@ -158,7 +167,7 @@ class DDRMemoryArbiter(LiteXModule):
         # Priority applies only while video can be granted; a video read in
         # flight must not hold the grant away from the other clients.
         video_prio=Signal()
-        self.comb += video_prio.eq(video_prio_q & ~full[1])
+        self.comb += video_prio.eq((video_prio_q & ~full[video_idx]) if video_idx is not None else 0)
         rr_oh = [Signal() for _ in ports]
         self.comb += [
             *[
@@ -166,7 +175,7 @@ class DDRMemoryArbiter(LiteXModule):
                 for i in range(len(ports))
             ],
             *[
-                chosen_oh[i].eq(Mux(video_prio, Constant(1 if i == 1 else 0, 1), rr_oh[i]))
+                chosen_oh[i].eq(Mux(video_prio, Constant(1 if i == video_idx else 0, 1), rr_oh[i]))
                 for i in range(len(ports))
             ],
         ]
@@ -318,21 +327,23 @@ class DDRMemoryArbiter(LiteXModule):
             busy,                                                       # arb_rd_busy
             out_valid_mem & ~(memory.cmd_ready & (out_read | memory.wr_data_rdy)),  # arb_ctrl_stall
             rd_valid_q[0],                                              # arb_resp_cpu
-            rd_valid_q[1],                                              # arb_resp_video
+            rd_valid_q[video_idx] if video_idx is not None else Constant(0, 1),  # arb_resp_video
             rd_valid_q[gfx_i] if gfx_i is not None else Constant(0, 1), # arb_resp_gfx
             memory.cmd_en,                                              # arb_cmds
         ]
         self.perf = perf_counters(self, perf_flags, self.perf_clear, "arb_perf", perf)
-        video_waiting = Signal()
-        self.sync += video_waiting.eq(self.video_pending | own[1])
-        waited=Signal(24)
         self.sync += [
             valid.eq(valid_next),grant.eq(grant_next),
             If(command,last.eq(grant),If(read,owner.eq(grant))),
-            If(memory.rd_data_valid & (Cat(*match)==0),self.unexpected_response.eq(1)),
-            If(video.rd_data_valid | ~video_waiting,waited.eq(0))
-            .Elif(waited!=0xffffff,waited.eq(waited+1)),
-            If(waited>self.max_video_wait,self.max_video_wait.eq(waited))]
+            If(memory.rd_data_valid & (Cat(*match)==0),self.unexpected_response.eq(1))]
+        if video_idx is not None:
+            video_waiting = Signal()
+            self.sync += video_waiting.eq(self.video_pending | own[video_idx])
+            waited=Signal(24)
+            self.sync += [
+                If(video.rd_data_valid | ~video_waiting,waited.eq(0))
+                .Elif(waited!=0xffffff,waited.eq(waited+1)),
+                If(waited>self.max_video_wait,self.max_video_wait.eq(waited))]
 
 
 class VideoMemoryArbiter(LiteXModule):

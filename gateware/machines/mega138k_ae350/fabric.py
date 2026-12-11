@@ -167,7 +167,8 @@ class LoopbackFifo(LiteXModule):
 class AE350Fabric(LiteXModule):
     """Extended AHB decode plus the platform APB pages owned by P3a."""
 
-    def __init__(self, cpu, diagnostics, io, layout, video=None, sd=None, flash=None, usb=None, ethernet=None, sfp=None, gfx2d=None):
+    def __init__(self, cpu, diagnostics, io, layout, video=None, sd=None, flash=None, usb=None, ethernet=None, sfp=None, gfx2d=None,
+                 with_audio=True, with_ws2812=True):
         amap = layout
         self.ethernet_management = EthernetManagement(amap.FABRIC_HZ)
         self.qspi = UserQSPI(amap.FABRIC_HZ, amap.USER_FLASH_BYTES)
@@ -176,7 +177,7 @@ class AE350Fabric(LiteXModule):
         fifo_bus = AHBInterface(data_width=32, address_width=32)
         err_bus = AHBInterface(data_width=32, address_width=32)
         self.fifo = LoopbackFifo(fifo_bus)
-        self.audio = FabricAudio(clock_hz=amap.FABRIC_HZ)
+        self.audio = FabricAudio(clock_hz=amap.FABRIC_HZ) if with_audio else None
         self.flash = FlashRegisterAdapter(flash) if flash is not None else None
         self.err = ErrorSlave(err_bus)
         if sd is not None:
@@ -186,10 +187,10 @@ class AE350Fabric(LiteXModule):
                 self.comb += ack.eq(caught | cpu.dma_ack[bit])
         # HSEL is the macro's decode of the 128MiB extended-AHB window.
         sd_slaves = [] if sd is None else [(amap.SD_TX_DATA,4,sd.tx_bus),(amap.SD_RX_DATA,4,sd.rx_bus)]
+        audio_slaves = [] if self.audio is None else [(amap.AUDIO_DATA, 0x10000, self.audio.tx_bus), (amap.MIC_DATA, 0x10000, self.audio.rx_bus)]
         self.ic = MemInterconnect(cpu.ahb_exts, [
             *sd_slaves,
-            (amap.AUDIO_DATA, 0x10000, self.audio.tx_bus),
-            (amap.MIC_DATA, 0x10000, self.audio.rx_bus),
+            *audio_slaves,
             (amap.LOOPBACK_DATA, 4, fifo_bus),
             (0, 1 << 32, err_bus),
         ], require_sel=True, registered=True, registered_response=True)
@@ -213,11 +214,12 @@ class AE350Fabric(LiteXModule):
             AckCatch(cpu.dma_ack[0], catch_tx),
             AckCatch(cpu.dma_ack[1], catch_rx),
         ]
-        for bit, signal in ((amap.AUDIO_REQ, self.audio.tx_ack), (amap.MIC_REQ, self.audio.rx_ack)):
-            caught = Signal()
-            self.specials += AckCatch(cpu.dma_ack[bit], caught)
-            self.comb += signal.eq(caught | cpu.dma_ack[bit])
-        self.board = FabricBoard(io, clock_hz=io.machine.clocks.sys)
+        if self.audio is not None:
+            for bit, signal in ((amap.AUDIO_REQ, self.audio.tx_ack), (amap.MIC_REQ, self.audio.rx_ack)):
+                caught = Signal()
+                self.specials += AckCatch(cpu.dma_ack[bit], caught)
+                self.comb += signal.eq(caught | cpu.dma_ack[bit])
+        self.board = FabricBoard(io, clock_hz=io.machine.clocks.sys, with_ws2812=with_ws2812)
         self.sense = BoardSense(clock_hz=io.machine.clocks.sys)
         wait = Signal()
         phase = Signal()
@@ -250,13 +252,14 @@ class AE350Fabric(LiteXModule):
             self.fifo.ack_tx.eq(level_tx),
             self.fifo.ack_rx.eq(level_rx),
             cpu.dma_req.eq(Cat(self.fifo.req_tx, self.fifo.req_rx,
-                              self.audio.tx_req, self.audio.rx_req,
+                              self.audio.tx_req if self.audio is not None else 0,
+                              self.audio.rx_req if self.audio is not None else 0,
                               sd.tx_req if sd is not None else 0, sd.rx_req if sd is not None else 0, Constant(0, 2))),
             cpu.interrupt.eq(Cat(self.irq_pending & self.irq_enable, Constant(0, 1),
-                                 self.audio.tx_irq, self.audio.rx_irq, getattr(usb, 'irq', 0), Constant(0, 2),
+                                 self.audio.tx_irq if self.audio is not None else 0,
+                                 self.audio.rx_irq if self.audio is not None else 0,
+                                 getattr(usb, 'irq', 0), Constant(0, 2),
                                  self.board.irq, video.irq if video is not None else 0, ethernet.irq if ethernet is not None else 0, gfx2d.irq if gfx2d is not None else 0, Constant(0, 5))),
-            self.audio.off.eq(device_offsets['audio']), self.audio.write.eq(write_q), self.audio.wdata.eq(wdata_q),
-            self.audio.commit.eq(commit),
             self.board.off.eq(device_offsets['board']),
             self.board.write.eq(write_q),
             self.board.wdata.eq(wdata_q),
@@ -266,6 +269,13 @@ class AE350Fabric(LiteXModule):
             level_tx.eq(catch_tx | cpu.dma_ack[0]),
             level_rx.eq(catch_rx | cpu.dma_ack[1]),
         ]
+        if self.audio is not None:
+            self.comb += [
+                self.audio.off.eq(device_offsets['audio']),
+                self.audio.write.eq(write_q),
+                self.audio.wdata.eq(wdata_q),
+                self.audio.commit.eq(commit),
+            ]
         sysinfo,irq,ddr,dma,ws,board,sense,audio,mic,sd_page,video_page,gfx2d_page = [Signal() for _ in range(12)]
         self.comb += [
             signal.eq(addr_q[12:] == (base >> 12)) for signal,base in (
@@ -376,8 +386,8 @@ class AE350Fabric(LiteXModule):
             (legal & qspi_page & self.qspi.ok, self.qspi.rdata),
             (legal & sd_page & sd_ok,sd_rdata),
             (legal & sysinfo & ~write_q & sys_ro,sys_data),
-            (legal & audio & self.audio.tx_ok,self.audio.tx_rdata),
-            (legal & mic & self.audio.rx_ok,self.audio.rx_rdata),
+            (legal & audio & (self.audio.tx_ok if self.audio is not None else 0), self.audio.tx_rdata if self.audio is not None else 0),
+            (legal & mic & (self.audio.rx_ok if self.audio is not None else 0), self.audio.rx_rdata if self.audio is not None else 0),
             (legal & video_page & video_ok,video_rdata),
             (legal & gfx2d_page & gfx2d_ok,gfx2d_rdata),
             (legal & sense & self.sense.ok,self.sense.rdata),
@@ -403,8 +413,8 @@ class AE350Fabric(LiteXModule):
                 (qspi_page, self.qspi.rdata),
                 (sd_page, sd_rdata),
                 (sysinfo, sys_data),
-                (audio, self.audio.tx_rdata),
-                (mic, self.audio.rx_rdata),
+                (audio, self.audio.tx_rdata if self.audio is not None else 0),
+                (mic, self.audio.rx_rdata if self.audio is not None else 0),
                 (video_page, video_rdata),
                 (gfx2d_page, gfx2d_rdata),
                 (sense, self.sense.rdata),
@@ -448,9 +458,12 @@ class AE350Fabric(LiteXModule):
             self.board.commit.eq(commit),
             self.sense.selected.eq(legal & sense),
             self.sense.commit.eq(commit),
-            self.audio.tx_selected.eq(legal & audio),
-            self.audio.rx_selected.eq(legal & mic),
         ]
+        if self.audio is not None:
+            self.comb += [
+                self.audio.tx_selected.eq(legal & audio),
+                self.audio.rx_selected.eq(legal & mic),
+            ]
         qspi_off = Signal(12, name="qspi_apb_off")
         qspi_off.attr.update({('syn_keep', 1), ('syn_preserve', 1)})
         self.sync += If(cpu.apb_select & ~cpu.apb_enable, qspi_off.eq(cpu.apb_addr[:12]))

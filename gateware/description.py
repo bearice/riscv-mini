@@ -233,7 +233,7 @@ class CPUDescription:
 @dataclass(frozen=True)
 class ClockDescription:
     sys: int
-    video: int
+    video: Optional[int] = None
     cpu: Optional[int] = None
     data_memory_bus: Optional[int] = None
     usb: Optional[int] = None
@@ -256,10 +256,10 @@ class BootDescription:
 
 @dataclass(frozen=True)
 class DeviceDescription:
-    video: str
-    audio: str
-    microphones: Tuple[str, ...]
-    ws2812: str
+    video: Optional[str] = None
+    audio: Optional[str] = None
+    microphones: Tuple[str, ...] = ()
+    ws2812: Optional[str] = None
     sd: Optional[str] = None
     fan: Optional[str] = None
     cpu_jtag: Optional[str] = None
@@ -293,6 +293,7 @@ class RTLDescription:
     place_option: int
     route_option: int
     timing_probe: bool = False
+    gfx2d: bool = True
     gfx3d_perf_counters: bool = False
     hdmi_reset_sites: Optional[Tuple[str, ...]] = None
     ethernet_rx_delay_ps: int = 0
@@ -369,7 +370,7 @@ def from_data(board, config, artifacts=None):
         resources[ref] = ResourceDescription(resource['kind'], MappingProxyType(signals), resource.get('size_bytes'))
     physical = BoardDescription(board['id'], FPGADescription(**board['fpga']),
         board['input_clock_hz'], MappingProxyType(resources), tuple(board['reserved_pins']))
-    devices = {**config['devices'], 'microphones': tuple(config['devices']['microphones'])}
+    devices = {**config['devices'], 'microphones': tuple(config['devices'].get('microphones', ()))}
     gpio = {**config['gpio'], **{key: tuple(config['gpio'][key]) for key in ('leds', 'buttons', 'switches')}}
     rtl = dict(config['rtl'])
     if 'hdmi_reset_sites' in rtl:

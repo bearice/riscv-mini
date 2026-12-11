@@ -672,6 +672,12 @@ class AddressMap:
         self.USER_FLASH_BYTES = machine.board.resources[
             machine.devices.flash
         ].size_bytes
+        # Optional peripherals resolved from machine.json.
+        self.VIDEO_PRESENT = int(bool(getattr(machine.devices, 'video', None)))
+        self.AUDIO_PRESENT = int(bool(getattr(machine.devices, 'audio', None) and getattr(machine.devices, 'microphones', ())))
+        self.WS2812_PRESENT = int(bool(getattr(machine.devices, 'ws2812', None)))
+        self.USB_PRESENT = int(machine.clocks.usb is not None)
+        self.GFX2D_PRESENT = int(bool(getattr(machine.rtl, 'gfx2d', True)))
         # The SFP+ controller is built only when the machine binds both cages.
         self.SFP_PRESENT = int(
             bool(
@@ -734,7 +740,7 @@ class AddressMap:
         twi_res = self.machine.board.resources[self.machine.devices.twi_mux]
         sd_res = self.machine.board.resources[self.machine.devices.sd]
 
-        return dict(
+        info = dict(
             ethernet_management=dict(
                 csr=self.ETH_BASE,
                 clock_hz=25000000,
@@ -755,14 +761,6 @@ class AddressMap:
                     tx_timing='routed-ddr-skew-v1',
                     transport='DDR-descriptor-rings',
                 ),
-            ),
-            usb=dict(
-                csr=self.USB_BASE,
-                clock_hz=self.machine.clocks.usb,
-                speed='full',
-                backend='OHCI-Wishbone-DDR',
-                irq=14,
-                diagnostic_offsets=[0x100, 0x104, 0x108],
             ),
             cpu='ae350-rv32imac',
             image_version=1,
@@ -810,74 +808,6 @@ class AddressMap:
                 ),
                 pins={name: list(sig.pins) for name, sig in sd_res.signals.items()},
             ),
-            video=dict(
-                csr=self.VIDEO_BASE,
-                width=640,
-                height=480,
-                format='RGB565',
-                formats=['RGB565', 'RGB888', 'XRGB8888', 'XRGB1555', 'INDEX8'],
-                modes=[
-                    dict(
-                        id=i,
-                        **asdict(m),
-                        actual_pixel_hz=pll_config(m.pixel_hz)['actual_hz'],
-                    )
-                    for i, m in enumerate(MODES)
-                ],
-                runtime_modes=True,
-                custom_mode=True,
-                irq=self.EXT_INT_VIDEO,
-                hpd_irq='sticky-W1C-connect-disconnect',
-                pixel_requested_hz=self.machine.clocks.video,
-                serializer_requested_hz=self.machine.clocks.video * 5,
-                pins=self.io.video_binding(),
-                commit='vblank-snapshot',
-                memory='round-robin-single-outstanding-DDR3-UI',
-                abi=self.ABI_VERSION,
-                registers=self.VIDEO_REGS,
-            ),
-            gfx2d=dict(
-                csr=self.GFX2D_BASE,
-                abi=self.ABI_VERSION,
-                # ABI-level capability set: part of image_abi(), so it stays
-                # fixed. Builds without the shader clear CAP_SHADER/CAP_LUT
-                # in the runtime CAP register, which drivers probe.
-                cap=self.GFX2D_CAP,
-                irq=self.EXT_INT_GFX2D,
-                registers=self.GFX2D_REGS,
-                stage=1,
-            ),
-            audio=dict(
-                pins=self.io.audio_binding(),
-                sample_rate=48000,
-                tx=dict(
-                    csr=self.AUDIO_BASE,
-                    data=self.AUDIO_DATA,
-                    irq=self.EXT_INT_AUDIO,
-                    request=self.AUDIO_REQ,
-                    selector=self.AUDIO_DMA_SEL,
-                    pcm='stereo-s16-le',
-                    abi=self.ABI_VERSION,
-                ),
-                hdmi=dict(
-                    csr=self.AUDIO_BASE + 0x100,
-                    id=0x48444d49,
-                    data=self.AUDIO_BASE + 0x148,
-                    pcm='stereo-s16-le',
-                    sample_rate=48000,
-                    fifo_depth=512,
-                    control_bits=dict(run=0, mute=1, clear=3),
-                ),
-                rx=dict(
-                    csr=self.MIC_BASE,
-                    data=self.MIC_DATA,
-                    irq=self.EXT_INT_MIC,
-                    request=self.MIC_REQ,
-                    selector=self.MIC_DMA_SEL,
-                    pcm='mono-s24-in-s32-le',
-                    abi=self.ABI_VERSION,
-                ),
-            ),
             memories=self.WINDOWS,
             reserved=self.SUBRANGES,
             registers=dict(
@@ -912,13 +842,96 @@ class AddressMap:
                 loader='ae350-20k-frame-v1',
                 dmac='exported-unproven',
                 ext_ahb='loopback',
-                fabric_reader='RGB565-scanout',
+                fabric_reader='RGB565-scanout' if self.VIDEO_PRESENT else 'none',
                 board_io='led-register-and-hard-gpio-inputs',
-                ws2812='shared-core',
+                ws2812='shared-core' if self.WS2812_PRESENT else 'none',
                 fan='pwm-percent-25khz',
                 temperature='die-quarter-degree',
             ),
         )
+        if self.USB_PRESENT:
+            info['usb'] = dict(
+                csr=self.USB_BASE,
+                clock_hz=self.machine.clocks.usb,
+                speed='full',
+                backend='OHCI-Wishbone-DDR',
+                irq=14,
+                diagnostic_offsets=[0x100, 0x104, 0x108],
+            )
+        if self.VIDEO_PRESENT:
+            info['video'] = dict(
+                csr=self.VIDEO_BASE,
+                width=640,
+                height=480,
+                format='RGB565',
+                formats=['RGB565', 'RGB888', 'XRGB8888', 'XRGB1555', 'INDEX8'],
+                modes=[
+                    dict(
+                        id=i,
+                        **asdict(m),
+                        actual_pixel_hz=pll_config(m.pixel_hz)['actual_hz'],
+                    )
+                    for i, m in enumerate(MODES)
+                ],
+                runtime_modes=True,
+                custom_mode=True,
+                irq=self.EXT_INT_VIDEO,
+                hpd_irq='sticky-W1C-connect-disconnect',
+                pixel_requested_hz=self.machine.clocks.video,
+                serializer_requested_hz=self.machine.clocks.video * 5,
+                pins=self.io.video_binding(),
+                commit='vblank-snapshot',
+                memory='round-robin-single-outstanding-DDR3-UI',
+                abi=self.ABI_VERSION,
+                registers=self.VIDEO_REGS,
+            )
+        if self.GFX2D_PRESENT:
+            info['gfx2d'] = dict(
+                csr=self.GFX2D_BASE,
+                abi=self.ABI_VERSION,
+                cap=self.GFX2D_CAP,
+                irq=self.EXT_INT_GFX2D,
+                registers=self.GFX2D_REGS,
+                stage=1,
+            )
+        if self.AUDIO_PRESENT:
+            info['audio'] = dict(
+                pins=self.io.audio_binding(),
+                sample_rate=48000,
+                tx=dict(
+                    csr=self.AUDIO_BASE,
+                    data=self.AUDIO_DATA,
+                    irq=self.EXT_INT_AUDIO,
+                    request=self.AUDIO_REQ,
+                    selector=self.AUDIO_DMA_SEL,
+                    pcm='stereo-s16-le',
+                    abi=self.ABI_VERSION,
+                ),
+                hdmi=dict(
+                    csr=self.AUDIO_BASE + 0x100,
+                    id=0x48444d49,
+                    data=self.AUDIO_BASE + 0x148,
+                    pcm='stereo-s16-le',
+                    sample_rate=48000,
+                    fifo_depth=512,
+                    control_bits=dict(run=0, mute=1, clear=3),
+                ),
+                rx=dict(
+                    csr=self.MIC_BASE,
+                    data=self.MIC_DATA,
+                    irq=self.EXT_INT_MIC,
+                    request=self.MIC_REQ,
+                    selector=self.MIC_DMA_SEL,
+                    pcm='mono-s24-in-s32-le',
+                    abi=self.ABI_VERSION,
+                ),
+            )
+        if self.SFP_PRESENT:
+            info['sfp'] = dict(
+                csr=self.SFP_BASE,
+                ports=['sfp0', 'sfp1'],
+            )
+        return info
 
     def image_abi(self):
         import json

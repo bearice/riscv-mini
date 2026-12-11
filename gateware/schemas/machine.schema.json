@@ -95,8 +95,7 @@
         }
       },
       "required": [
-        "sys",
-        "video"
+        "sys"
       ],
       "additionalProperties": false
     },
@@ -237,12 +236,7 @@
           "minLength": 1
         }
       },
-      "required": [
-        "video",
-        "audio",
-        "microphones",
-        "ws2812"
-      ],
+      "required": [],
       "additionalProperties": false
     },
     "gpio": {
@@ -706,10 +700,6 @@
               }
             },
             "required": [
-              "video",
-              "audio",
-              "microphones",
-              "ws2812",
               "fan",
               "cpu_jtag",
               "boot_flash"
@@ -1392,6 +1382,9 @@
       "type": "object",
       "properties": {
         "replicate_resources": {
+          "type": "boolean"
+        },
+        "gfx2d": {
           "type": "boolean"
         },
         "gfx3d_perf_counters": {

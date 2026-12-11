@@ -209,7 +209,7 @@ class DDRSoC(LiteXModule):
         ddr_reset_async.attr.add(('syn_keep', 1))
         self.comb += ddr_reset_async.eq(~self.ddr.pll_lock | ResetSignal('sys'))
         self.specials += AsyncResetSynchronizer(self.cd_ddr, ddr_reset_async)
-        self.async_reset_nets = [ddr_reset_async, *self.crg.hdmi_pll.async_reset_nets]
+        self.async_reset_nets = [ddr_reset_async, *(self.crg.hdmi_pll.async_reset_nets if self.crg.hdmi_pll is not None else [])]
         # The CPU data port, its interconnect and SD share the UI clock.
         if ae350_map.DATA_HZ * 4 != self.ddr_ck_hz:
             raise ValueError('clocks.data_memory_bus must equal the DDR UI clock (CK/4)')
@@ -325,94 +325,115 @@ class DDRSoC(LiteXModule):
             0x44: self.data_cdc.o[112:144], 0x48: self.data_cdc.o[144:176],
             **{32 + 4*i: word for i, word in enumerate(snapshot)}}
         # Not self.platform: that attribute is the Gowin board platform.
-        video = FabricVideo(runtime=True, hpd_supported=True,
-                            hpd_debounce_cycles=ae350_map.FABRIC_HZ//500)
-        self.async_reset_nets.append(video.pipeline_reset)
-        self.comb += video.hpd_input.eq(platform.request('hdmi_hpd'))
+        video = None
+        if ae350_map.VIDEO_PRESENT:
+            video = FabricVideo(runtime=True, hpd_supported=True,
+                                hpd_debounce_cycles=ae350_map.FABRIC_HZ//500)
+            self.async_reset_nets.append(video.pipeline_reset)
+            self.comb += video.hpd_input.eq(platform.request('hdmi_hpd'))
         self.sd_native = ClockDomainsRenamer('mem')(FabricSD(platform.request('sdcard'),platform.device,ae350_map.DATA_HZ,ae350_map.DDR_SIZE))
         self.sd = SDClockCrossing(self.sd_native)
-        from gateware.machines.mega138k_ae350.peripherals.usb import SoftUSBHost, USBRegisterBridge, USBClock
-        self.usb_clock = USBClock(platform, platform.lookup_request('clk50'), ResetSignal('sys'), config.clocks.usb)
-        from gateware.machines.mega138k_ae350.peripherals.usb_ohci import OHCIHost
-        self.usb = OHCIHost(platform)
-        self.usb_registers = USBRegisterBridge(self.usb.bus, config.clocks.usb, identity=0xae350c02)
-        self.specials += MultiReg(Cat(self.usb.rx_dp, self.usb.rx_dn, self.usb.tx_oe, self.usb_clock.locked),
-                                  self.usb_registers.raw_status, 'sys')
-        self.usb_registers.irq = Signal(name="usb_irq_sync_q")
-        usb_irq_meta = Signal(name="usb_irq_sync_meta")
-        usb_irq_meta.attr.update({("syn_preserve", 1), ("syn_keep", 1)})
-        self.usb_registers.irq.attr.update({("syn_preserve", 1), ("syn_keep", 1)})
-        self.sync.sys += [
-            usb_irq_meta.eq(self.usb.interrupt),
-            self.usb_registers.irq.eq(usb_irq_meta),
-        ]
-        usb_pads = platform.request('soft_usb')
-        for name, output in (('tx_dp', self.usb.tx_dp),
-                             ('tx_dn', self.usb.tx_dn)):
-            self.specials += Tristate(getattr(usb_pads, name), output, self.usb.tx_oe)
-        for name in ('pullup', 'term_dp', 'term_dn', 'ref_dp', 'ref_dn'):
-            self.specials += Tristate(getattr(usb_pads, name), 0, 0)
-        self.comb += [
-            self.usb.rx_dp.eq(usb_pads.rx_dp),
-            self.usb.rx_dn.eq(usb_pads.rx_dn),
-        ]
+        self.usb_clock = None
+        self.usb = None
+        self.usb_registers = None
+        if ae350_map.USB_PRESENT:
+            from gateware.machines.mega138k_ae350.peripherals.usb import SoftUSBHost, USBRegisterBridge, USBClock
+            self.usb_clock = USBClock(platform, platform.lookup_request('clk50'), ResetSignal('sys'), config.clocks.usb)
+            from gateware.machines.mega138k_ae350.peripherals.usb_ohci import OHCIHost
+            self.usb = OHCIHost(platform)
+            self.usb_registers = USBRegisterBridge(self.usb.bus, config.clocks.usb, identity=0xae350c02)
+            self.specials += MultiReg(Cat(self.usb.rx_dp, self.usb.rx_dn, self.usb.tx_oe, self.usb_clock.locked),
+                                      self.usb_registers.raw_status, 'sys')
+            self.usb_registers.irq = Signal(name="usb_irq_sync_q")
+            usb_irq_meta = Signal(name="usb_irq_sync_meta")
+            usb_irq_meta.attr.update({("syn_preserve", 1), ("syn_keep", 1)})
+            self.usb_registers.irq.attr.update({("syn_preserve", 1), ("syn_keep", 1)})
+            self.sync.sys += [
+                usb_irq_meta.eq(self.usb.interrupt),
+                self.usb_registers.irq.eq(usb_irq_meta),
+            ]
+            usb_pads = platform.request('soft_usb')
+            for name, output in (('tx_dp', self.usb.tx_dp),
+                                 ('tx_dn', self.usb.tx_dn)):
+                self.specials += Tristate(getattr(usb_pads, name), output, self.usb.tx_oe)
+            for name in ('pullup', 'term_dp', 'term_dn', 'ref_dp', 'ref_dn'):
+                self.specials += Tristate(getattr(usb_pads, name), 0, 0)
+            self.comb += [
+                self.usb.rx_dp.eq(usb_pads.rx_dp),
+                self.usb.rx_dn.eq(usb_pads.rx_dn),
+            ]
         from gateware.machines.mega138k_ae350.peripherals.ethernet_dma import EthernetDMA
         self.ethernet_dma = EthernetDMA(default_rx_taps=int(round(config.rtl.ethernet_rx_delay_ps / 12.5)))
         self.sfp = None
         if ae350_map.SFP_PRESENT:
             from gateware.machines.mega138k_ae350.peripherals.ethernet_sfp_10g import EthernetSFP10G
             self.sfp = EthernetSFP10G(platform, platform.request('sfp0'), platform.request('sfp1'))
-        from gateware.machines.mega138k_ae350.peripherals.gfx2d import Gfx2D
-        self.gfx2d = Gfx2D(ddr_size=ae350_map.DDR_SIZE, shader=ae350_map.GFX2D_SHADER,
-                           perf=perf)
+        self.gfx2d = None
+        if ae350_map.GFX2D_PRESENT:
+            from gateware.machines.mega138k_ae350.peripherals.gfx2d import Gfx2D
+            self.gfx2d = Gfx2D(ddr_size=ae350_map.DDR_SIZE, shader=ae350_map.GFX2D_SHADER,
+                               perf=perf)
         self.ext = AE350Fabric(self.cpu, registers, io_map, ae350_map, video=video, sd=self.sd,
                                flash=self.cpu.flash_apb, usb=self.usb_registers, ethernet=self.ethernet_dma,
-                               sfp=self.sfp, gfx2d=self.gfx2d)
+                               sfp=self.sfp, gfx2d=self.gfx2d,
+                               with_audio=bool(ae350_map.AUDIO_PRESENT),
+                               with_ws2812=bool(ae350_map.WS2812_PRESENT))
         self.video_arbiter = arbiter = ClockDomainsRenamer('ddr')(
-            DDRMemoryArbiter(self.ddr.ui,cpu_ui,video.ui,self.ethernet_dma.memory.ui,self.usb.dma.memory.ui,gfx2d=self.gfx2d.ui,video_priority=True,
-                             gfx_reads=8, cpu_reads=2, perf=perf))
-        self.comb += [arbiter.network_pending.eq(self.ethernet_dma.memory.pending),
-                      arbiter.usb_pending.eq(self.usb.dma.memory.pending),
-                      arbiter.perf_clear.eq(self.gfx2d.perf_clear_ddr),
-                      self.ddr_port.ui.perf_clear.eq(self.gfx2d.perf_clear_ddr),
+            DDRMemoryArbiter(self.ddr.ui, cpu_ui,
+                             video.ui if video is not None else None,
+                             self.ethernet_dma.memory.ui,
+                             self.usb.dma.memory.ui if self.usb is not None else None,
+                             gfx2d=self.gfx2d.ui if self.gfx2d is not None else None,
+                             video_priority=video is not None,
+                             gfx_reads=8 if self.gfx2d is not None else 1,
+                             cpu_reads=2, perf=perf))
+        self.comb += [arbiter.cpu_pending.eq(self.ddr_port.ui_pending_ddr),
+                      arbiter.network_pending.eq(self.ethernet_dma.memory.pending),
                       self.ddr_port.ui.snoop_valid.eq(arbiter.wr_snoop),
                       self.ddr_port.ui.snoop_blk.eq(arbiter.wr_snoop_blk)]
-        ext_perf = list(arbiter.perf) + list(self.ddr_port.ui.perf)
-        assert len(ext_perf) == len(self.gfx2d.ext_perf)
-        self.comb += [d.eq(s) for d, s in zip(self.gfx2d.ext_perf, ext_perf)]
-        self.comb += [self.crg.hdmi_pll.mode.eq(video.mode),
-                      self.crg.hdmi_pll.cus_idiv.eq(video.cus_pll[0:2]),
-                      self.crg.hdmi_pll.cus_m8.eq(video.cus_pll[2:12]),
-                      self.crg.hdmi_pll.cus_pixel_div.eq(video.cus_pll[12:19]),
-                      self.crg.hdmi_pll.cus_serial_div.eq(video.cus_pll[19:26]),
-                      self.crg.video_clock_reset.eq(video.clock_reset),
-                      video.clock_locked.eq(self.crg.hdmi_pll.locked),
-                      arbiter.cpu_pending.eq(self.ddr_port.ui_pending_ddr),
-                      arbiter.video_pending.eq(video.reader.pending | video.reader.reserve_next |
-                                               video.reader.wants_next),
-                      video.cpu_commands.eq(arbiter.cpu_commands),
-                      video.video_commands.eq(arbiter.video_commands),
-                      video.max_wait.eq(arbiter.max_video_wait),
-                      video.memory_fault.eq(arbiter.unexpected_response),
-                      video.reset.eq(ResetSignal('sys') | ~self.ddr.init_calib_complete |
-                                     ~self.crg.hdmi_pll.locked)]
-        self.submodules.hdmi_audio = HDMIAudio(self.ext.audio.hdmi, video.pixels)
-        self.hdmi_phy = phy = GowinHDMIPHY(
-            ClockSignal('hdmi_pix'), ClockSignal('hdmi_5x'), ClockSignal('hdmi_reset'),
-            platform.request('hdmi_clk_p'), platform.request('hdmi_clk_n'),
-            Cat(*[platform.request('hdmi_data_p', i) for i in range(3)]),
-            Cat(*[platform.request('hdmi_data_n', i) for i in range(3)]), self.hdmi_audio)
-        self.comb += [phy.resetn.eq(~ResetSignal('sys') & ~video.mode_busy & video.video_enable),
-                     phy.locked.eq(self.crg.hdmi_pll.locked), phy.rgb.eq(video.pixels.rgb),
-                     phy.de.eq(video.pixels.de), phy.hsync.eq(video.pixels.hsync),
-                     phy.vsync.eq(video.pixels.vsync)]
-        tx_pad = platform.request('audio')
-        rx_pad = platform.request('microphone')
-        for name in ('bck', 'ws', 'din', 'pa_en'):
-            self.comb += getattr(tx_pad, name).eq(getattr(self.ext.audio.tx_pads, name))
-        for name in ('bck', 'lr', 'ws'):
-            self.comb += getattr(rx_pad, name).eq(getattr(self.ext.audio.rx_pads, name))
-        self.comb += self.ext.audio.rx_pads.data.eq(rx_pad.data)
+        if self.usb is not None:
+            self.comb += arbiter.usb_pending.eq(self.usb.dma.memory.pending)
+        if self.gfx2d is not None:
+            self.comb += [arbiter.perf_clear.eq(self.gfx2d.perf_clear_ddr),
+                          self.ddr_port.ui.perf_clear.eq(self.gfx2d.perf_clear_ddr)]
+            ext_perf = list(arbiter.perf) + list(self.ddr_port.ui.perf)
+            assert len(ext_perf) == len(self.gfx2d.ext_perf)
+            self.comb += [d.eq(s) for d, s in zip(self.gfx2d.ext_perf, ext_perf)]
+        if video is not None:
+            self.comb += [self.crg.hdmi_pll.mode.eq(video.mode),
+                          self.crg.hdmi_pll.cus_idiv.eq(video.cus_pll[0:2]),
+                          self.crg.hdmi_pll.cus_m8.eq(video.cus_pll[2:12]),
+                          self.crg.hdmi_pll.cus_pixel_div.eq(video.cus_pll[12:19]),
+                          self.crg.hdmi_pll.cus_serial_div.eq(video.cus_pll[19:26]),
+                          self.crg.video_clock_reset.eq(video.clock_reset),
+                          video.clock_locked.eq(self.crg.hdmi_pll.locked),
+                          arbiter.video_pending.eq(video.reader.pending | video.reader.reserve_next |
+                                                   video.reader.wants_next),
+                          video.cpu_commands.eq(arbiter.cpu_commands),
+                          video.video_commands.eq(arbiter.video_commands),
+                          video.max_wait.eq(arbiter.max_video_wait),
+                          video.memory_fault.eq(arbiter.unexpected_response),
+                          video.reset.eq(ResetSignal('sys') | ~self.ddr.init_calib_complete |
+                                         ~self.crg.hdmi_pll.locked)]
+            hdmi_audio_if = self.ext.audio.hdmi if self.ext.audio is not None else None
+            self.submodules.hdmi_audio = HDMIAudio(hdmi_audio_if, video.pixels) if hdmi_audio_if is not None else None
+            self.hdmi_phy = phy = GowinHDMIPHY(
+                ClockSignal('hdmi_pix'), ClockSignal('hdmi_5x'), ClockSignal('hdmi_reset'),
+                platform.request('hdmi_clk_p'), platform.request('hdmi_clk_n'),
+                Cat(*[platform.request('hdmi_data_p', i) for i in range(3)]),
+                Cat(*[platform.request('hdmi_data_n', i) for i in range(3)]), self.hdmi_audio)
+            self.comb += [phy.resetn.eq(~ResetSignal('sys') & ~video.mode_busy & video.video_enable),
+                         phy.locked.eq(self.crg.hdmi_pll.locked), phy.rgb.eq(video.pixels.rgb),
+                         phy.de.eq(video.pixels.de), phy.hsync.eq(video.pixels.hsync),
+                         phy.vsync.eq(video.pixels.vsync)]
+        if ae350_map.AUDIO_PRESENT:
+            tx_pad = platform.request('audio')
+            rx_pad = platform.request('microphone')
+            for name in ('bck', 'ws', 'din', 'pa_en'):
+                self.comb += getattr(tx_pad, name).eq(getattr(self.ext.audio.tx_pads, name))
+            for name in ('bck', 'lr', 'ws'):
+                self.comb += getattr(rx_pad, name).eq(getattr(self.ext.audio.rx_pads, name))
+            self.comb += self.ext.audio.rx_pads.data.eq(rx_pad.data)
         self.comb += self.cpu.gpio_in.eq(self.ext.board.gpio_pin)
         for led in io_map.leds():
             pad = platform.request('user_led', led['index'])
@@ -422,7 +443,8 @@ class DDRSoC(LiteXModule):
             pad = platform.request('user_button', button['index'])
             level = ~pad if button['active_low'] else pad
             self.comb += self.ext.board.button_async[button['index']].eq(level)
-        self.comb += platform.request('ws2812').eq(self.ext.board.ws_pad)
+        if ae350_map.WS2812_PRESENT:
+            self.comb += platform.request('ws2812').eq(self.ext.board.ws_pad)
 
         serial = platform.request('serial')
         self.cpu.cpu_params.update(i_UART2_RXD=serial.rx, o_UART2_TXD=serial.tx,
@@ -476,11 +498,13 @@ class DDRSoC(LiteXModule):
             'puts $syn_constraints {GLOBAL syn_romstyle=logic}',
             *['puts $syn_constraints {INS "ae350_ddr_fifo_%d" syn_ramstyle=block_ram}' % width
               for width in (REQ_WIDTH, RESP_WIDTH)],
-            'puts $syn_constraints {INS "g3d_sb_mem" syn_ramstyle=block_ram}',
-            *['puts $syn_constraints {INS "g3d_zlb_m%d" syn_ramstyle=block_ram}' % j
-              for j in range(4)],
-            'puts $syn_constraints {INS "f3d_sb6_mem" syn_ramstyle=block_ram}',
-            'puts $syn_constraints {INS "g3d_recip_lut" syn_romstyle=block_rom}',
+            *([
+                'puts $syn_constraints {INS "g3d_sb_mem" syn_ramstyle=block_ram}',
+                *['puts $syn_constraints {INS "g3d_zlb_m%d" syn_ramstyle=block_ram}' % j
+                  for j in range(4)],
+                'puts $syn_constraints {INS "f3d_sb6_mem" syn_ramstyle=block_ram}',
+                'puts $syn_constraints {INS "g3d_recip_lut" syn_romstyle=block_rom}',
+            ] if self.gfx2d is not None else []),
             'close $syn_constraints',
         ]
         if self.sfp is not None:
@@ -624,10 +648,10 @@ class DDRSoC(LiteXModule):
                     % (1000.0 / (self.ddr_ck_hz / 1e6), 500.0 / (self.ddr_ck_hz / 1e6)),
                 'create_clock -name ddr_clk_ref -period 20 -waveform {0 10} [get_nets {ddr3_clk_ref}]',
                 'set_clock_groups -asynchronous '
-                '-group [get_clocks {sys_clk}] -group [get_clocks {cpu_clk}] '
-                '-group [get_clocks {usb_clk}] '
+                '-group [get_clocks {sys_clk}] -group [get_clocks {cpu_clk}] ' +
+                ('-group [get_clocks {usb_clk}] ' if self.usb is not None else '') +
                 '-group [get_clocks {eth_tx_clk}] -group [get_clocks {eth_rx_clk}] ' +
-                ('-group [get_clocks {%s}] ' % self.crg.hdmi_pll.clock_names) +
+                (('-group [get_clocks {%s}] ' % self.crg.hdmi_pll.clock_names) if self.crg.hdmi_pll is not None else '') +
                 '-group [get_clocks {ddr_ui_clk}] -group [get_clocks {ddr_memory_clk}] '
                 '-group [get_clocks {ddr_clk_ref}]' +
                 (' -group [get_clocks {xgmii_clk}] -group [get_clocks {ge_clk}] -group [get_clocks {serdes1_tx_clk}] -group [get_clocks {serdes1_rx_clk}] -group [get_clocks {serdes2_tx_clk}] -group [get_clocks {serdes2_rx_clk}]'
