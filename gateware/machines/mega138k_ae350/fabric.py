@@ -168,7 +168,7 @@ class AE350Fabric(LiteXModule):
     """Extended AHB decode plus the platform APB pages owned by P3a."""
 
     def __init__(self, cpu, diagnostics, io, layout, video=None, sd=None, flash=None, usb=None, ethernet=None, sfp=None, gfx2d=None,
-                 with_audio=True, with_ws2812=True):
+                 router=None, with_audio=True, with_ws2812=True):
         amap = layout
         self.ethernet_management = EthernetManagement(amap.FABRIC_HZ)
         self.qspi = UserQSPI(amap.FABRIC_HZ, amap.USER_FLASH_BYTES)
@@ -259,7 +259,9 @@ class AE350Fabric(LiteXModule):
                                  self.audio.tx_irq if self.audio is not None else 0,
                                  self.audio.rx_irq if self.audio is not None else 0,
                                  getattr(usb, 'irq', 0), Constant(0, 2),
-                                 self.board.irq, video.irq if video is not None else 0, ethernet.irq if ethernet is not None else 0, gfx2d.irq if gfx2d is not None else 0, Constant(0, 5))),
+                                 self.board.irq, video.irq if video is not None else 0, ethernet.irq if ethernet is not None else 0,
+                                 gfx2d.irq if gfx2d is not None else 0,
+                                 router.irq if router is not None else 0, Constant(0, 4))),
             self.board.off.eq(device_offsets['board']),
             self.board.write.eq(write_q),
             self.board.wdata.eq(wdata_q),
@@ -313,6 +315,15 @@ class AE350Fabric(LiteXModule):
             ]
         sfp_ok = sfp.ok if sfp is not None else 0
         sfp_data = sfp.rdata if sfp is not None else 0
+        router_page = Signal()
+        self.comb += router_page.eq(addr_q[12:] == (amap.ROUTER_BASE >> 12))
+        if router is not None:
+            self.comb += [
+                router.off.eq(off), router.wdata.eq(wdata_q), router.write.eq(write_q),
+                router.selected.eq(legal & router_page), router.commit.eq(commit),
+            ]
+        router_ok = router.ok if router is not None else 0
+        router_data = router.rdata if router is not None else 0
         usb_page = Signal()
         self.comb += usb_page.eq(addr_q[12:] == (amap.USB_BASE >> 12))
         if usb is not None:
@@ -383,6 +394,7 @@ class AE350Fabric(LiteXModule):
         pages = [
             (legal & eth_page & eth_ok, eth_data),
             (legal & sfp_page & sfp_ok, sfp_data),
+            (legal & router_page & router_ok, router_data),
             (legal & qspi_page & self.qspi.ok, self.qspi.rdata),
             (legal & sd_page & sd_ok,sd_rdata),
             (legal & sysinfo & ~write_q & sys_ro,sys_data),
@@ -410,6 +422,7 @@ class AE350Fabric(LiteXModule):
             for page_sel, val in [
                 (eth_page, eth_data),
                 (sfp_page, sfp_data),
+                (router_page, router_data),
                 (qspi_page, self.qspi.rdata),
                 (sd_page, sd_rdata),
                 (sysinfo, sys_data),

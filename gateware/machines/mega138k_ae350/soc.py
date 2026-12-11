@@ -365,9 +365,13 @@ class DDRSoC(LiteXModule):
         from gateware.machines.mega138k_ae350.peripherals.ethernet_dma import EthernetDMA
         self.ethernet_dma = EthernetDMA(default_rx_taps=int(round(config.rtl.ethernet_rx_delay_ps / 12.5)))
         self.sfp = None
+        self.router = None
         if ae350_map.SFP_PRESENT:
             from gateware.machines.mega138k_ae350.peripherals.ethernet_sfp_10g import EthernetSFP10G
+            from gateware.machines.mega138k_ae350.peripherals.router.router_top import RouterTop
             self.sfp = EthernetSFP10G(platform, platform.request('sfp0'), platform.request('sfp1'))
+            self.async_reset_nets.extend(self.sfp.async_reset_nets)
+            self.router = RouterTop(ram_bytes=ae350_map.DDR_SIZE)
         self.gfx2d = None
         if ae350_map.GFX2D_PRESENT:
             from gateware.machines.mega138k_ae350.peripherals.gfx2d import Gfx2D
@@ -375,7 +379,7 @@ class DDRSoC(LiteXModule):
                                perf=perf)
         self.ext = AE350Fabric(self.cpu, registers, io_map, ae350_map, video=video, sd=self.sd,
                                flash=self.cpu.flash_apb, usb=self.usb_registers, ethernet=self.ethernet_dma,
-                               sfp=self.sfp, gfx2d=self.gfx2d,
+                               sfp=self.sfp, gfx2d=self.gfx2d, router=self.router,
                                with_audio=bool(ae350_map.AUDIO_PRESENT),
                                with_ws2812=bool(ae350_map.WS2812_PRESENT))
         self.video_arbiter = arbiter = ClockDomainsRenamer('ddr')(
@@ -384,6 +388,7 @@ class DDRSoC(LiteXModule):
                              self.ethernet_dma.memory.ui,
                              self.usb.dma.memory.ui if self.usb is not None else None,
                              gfx2d=self.gfx2d.ui if self.gfx2d is not None else None,
+                             router=self.router.memory.ui if self.router is not None else None,
                              video_priority=video is not None,
                              gfx_reads=8 if self.gfx2d is not None else 1,
                              cpu_reads=2, perf=perf))
@@ -391,6 +396,8 @@ class DDRSoC(LiteXModule):
                       arbiter.network_pending.eq(self.ethernet_dma.memory.pending),
                       self.ddr_port.ui.snoop_valid.eq(arbiter.wr_snoop),
                       self.ddr_port.ui.snoop_blk.eq(arbiter.wr_snoop_blk)]
+        if self.router is not None:
+            self.comb += arbiter.router_pending.eq(self.router.memory.pending)
         if self.usb is not None:
             self.comb += arbiter.usb_pending.eq(self.usb.dma.memory.pending)
         if self.gfx2d is not None:
@@ -512,12 +519,13 @@ class DDRSoC(LiteXModule):
             self.ethernet_dma.sink.connect(self.ethernet_mac.sink),
             self.ethernet_mac.source.connect(self.ethernet_dma.source),
         ]
-        # Tie off external SFP router hooks until the forwarding pipeline is attached.
-        if self.sfp is not None:
+        # Attach dual-10G hardware router pipeline to SFP0/SFP1 XGMAC128 streams.
+        if self.sfp is not None and self.router is not None:
+            self.comb += self.router.xgmac_locked.eq(self.sfp.pll_lock)
             for idx in range(2):
                 self.comb += [
-                    self.sfp.ext_tx[idx].valid.eq(0),
-                    self.sfp.ext_rx[idx].ready.eq(1),
+                    self.sfp.ext_rx[idx].connect(self.router.sfp_rx[idx]),
+                    self.router.sfp_tx[idx].connect(self.sfp.ext_tx[idx]),
                 ]
         self.comb += [
             self.ethernet_dma.rx_clock_events.eq(self.ethernet_phy.rx_clock_events),

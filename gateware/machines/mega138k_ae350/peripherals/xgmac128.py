@@ -163,6 +163,17 @@ class XGMIIGearbox64to128(LiteXModule):
             phase[k].attr.update({("syn_preserve", 1), ("syn_keep", 1)})
             sync_fast += phase[k].eq(~(slow_tog ^ tog_d))
 
+        # 1-cycle input/output pipeline registers in xgmii_clk domain to break
+        # long cross-chip routing hops between SerDes Quad 1 PCS and fabric MACs.
+        rx64_d_q = Signal(64, reset=0x0707070707070707)
+        rx64_c_q = Signal(8, reset=0xFF)
+        rx64_d_q.attr.add(("syn_preserve", 1))
+        rx64_c_q.attr.add(("syn_preserve", 1))
+        sync_fast += [
+            rx64_d_q.eq(self.rx64_d),
+            rx64_c_q.eq(self.rx64_c),
+        ]
+
         # RX: split into low/high halves with separate phase signals.
         rx_lo_d = Signal(64, reset=0x0707070707070707)
         rx_lo_c = Signal(8, reset=0xFF)
@@ -172,15 +183,15 @@ class XGMIIGearbox64to128(LiteXModule):
         rx_pair_hi_c = Signal(8, reset=0xFF)
         sync_fast += [
             If(phase[0],
-                rx_lo_d.eq(self.rx64_d),
-                rx_lo_c.eq(self.rx64_c),
+                rx_lo_d.eq(rx64_d_q),
+                rx_lo_c.eq(rx64_c_q),
             ).Else(
                 rx_pair_lo_d.eq(rx_lo_d),
                 rx_pair_lo_c.eq(rx_lo_c),
             ),
             If(~phase[1],
-                rx_pair_hi_d.eq(self.rx64_d),
-                rx_pair_hi_c.eq(self.rx64_c),
+                rx_pair_hi_d.eq(rx64_d_q),
+                rx_pair_hi_c.eq(rx64_c_q),
             ),
         ]
         sync_slow += [
@@ -188,21 +199,27 @@ class XGMIIGearbox64to128(LiteXModule):
             self.rx128_c.eq(Cat(rx_pair_lo_c, rx_pair_hi_c)),
         ]
 
-        # TX: separate phase signals for tx64_d/c and tx_hi_d/c.
+        # TX: separate phase signals for tx64_d/c and tx_hi_d/c + output pipe reg.
         tx_hi_d = Signal(64, reset=0x0707070707070707)
         tx_hi_c = Signal(8, reset=0xFF)
+        tx64_d_pre = Signal(64, reset=0x0707070707070707)
+        tx64_c_pre = Signal(8, reset=0xFF)
+        tx64_d_pre.attr.add(("syn_preserve", 1))
+        tx64_c_pre.attr.add(("syn_preserve", 1))
         sync_fast += [
             If(phase[2],
-                self.tx64_d.eq(self.tx128_d[:64]),
-                self.tx64_c.eq(self.tx128_c[:8]),
+                tx64_d_pre.eq(self.tx128_d[:64]),
+                tx64_c_pre.eq(self.tx128_c[:8]),
             ).Else(
-                self.tx64_d.eq(tx_hi_d),
-                self.tx64_c.eq(tx_hi_c),
+                tx64_d_pre.eq(tx_hi_d),
+                tx64_c_pre.eq(tx_hi_c),
             ),
             If(phase[3],
                 tx_hi_d.eq(self.tx128_d[64:]),
                 tx_hi_c.eq(self.tx128_c[8:]),
             ),
+            self.tx64_d.eq(tx64_d_pre),
+            self.tx64_c.eq(tx64_c_pre),
         ]
 
 
@@ -266,24 +283,18 @@ class XGMAC128RX(LiteXModule):
 
         term_found = Signal()
         term_pos = Signal(4)
-        beat_err = Signal()
         self.comb += term_found.eq(Cat(*is_term) != 0)
         pos_expr = Constant(0, 4)
         for i in reversed(range(16)):
             pos_expr = Mux(is_term[i], Constant(i, 4), pos_expr)
         self.comb += term_pos.eq(pos_expr)
-        err_before = []
-        for i in range(16):
-            before = ~term_found | (Constant(i, 4) < term_pos)
-            err_before.append(before & is_ctrl_err[i])
-        self.comb += beat_err.eq(Cat(*err_before) != 0)
 
         s2_valid = Signal()
         s2_first = Signal()
         s2_data = Signal(128)
         s2_term = Signal()
         s2_tpos = Signal(4)
-        s2_err = Signal()
+        s2_ctrl_err = Signal(16)
 
         first_beat = Signal()
         accept_start = Signal()
@@ -309,7 +320,7 @@ class XGMAC128RX(LiteXModule):
             s2_data.eq(aln_d),
             s2_term.eq(term_found),
             s2_tpos.eq(term_pos),
-            s2_err.eq(beat_err),
+            s2_ctrl_err.eq(Cat(*is_ctrl_err)),
 
             If(in_frame,
                 first_beat.eq(0),
@@ -356,6 +367,13 @@ class XGMAC128RX(LiteXModule):
         crc_full16 = crc32_step_expr(crc_in, s2_data, 16)
         crc_mid_hi, data_rem_32 = crc32_stage1_hi(self, crc_in, s2_data, s2_tpos[2:4])
 
+        s2_err_before = []
+        for i in range(16):
+            before = ~s2_term | (Constant(i, 4) < s2_tpos)
+            s2_err_before.append(before & s2_ctrl_err[i])
+        s2_beat_err = Signal()
+        self.comb += s2_beat_err.eq(Cat(*s2_err_before) != 0)
+
         s3_valid = Signal()
         s3_first = Signal()
         s3_data = Signal(128)
@@ -371,7 +389,7 @@ class XGMAC128RX(LiteXModule):
             s3_data.eq(s2_data),
             s3_term.eq(s2_term),
             s3_tpos.eq(s2_tpos),
-            s3_err.eq(s2_err),
+            s3_err.eq(s2_beat_err),
             s3_crc_mid.eq(crc_mid_hi),
             s3_data_rem.eq(data_rem_32),
             If(s2_valid & ~s2_term,
@@ -493,13 +511,18 @@ class XGMAC128TX(LiteXModule):
         # ------------------------------------------------------------------
         # Stage 0: Input register + automatic padding to >= 60 bytes + IFG gap
         # ------------------------------------------------------------------
+        # keep is unary (1 << n) - 1 for n in 1..16; popcount in 4-bit chunks
+        # avoids a 16-input equality tree on the critical input path.
         keep_cnt = Signal(5)
-        self.comb += [
-            keep_cnt.eq(16),
-            Case(self.sink.keep, {
-                Constant((1 << n) - 1, 16): keep_cnt.eq(n) for n in range(1, 17)
-            }),
-        ]
+        keep_nibs = [Signal(3) for _ in range(4)]
+        for k in range(4):
+            self.comb += keep_nibs[k].eq(
+                self.sink.keep[4 * k + 0] + self.sink.keep[4 * k + 1]
+                + self.sink.keep[4 * k + 2] + self.sink.keep[4 * k + 3]
+            )
+        self.comb += keep_cnt.eq(
+            (keep_nibs[0] + keep_nibs[1]) + (keep_nibs[2] + keep_nibs[3])
+        )
 
         masked_data = Signal(128)
         for i in range(16):

@@ -17,6 +17,7 @@ from pathlib import Path
 
 from migen import *
 from migen.genlib.cdc import MultiReg
+from migen.genlib.resetsync import AsyncResetSynchronizer
 from litex.gen import LiteXModule
 from litex.soc.interconnect import stream
 
@@ -95,7 +96,7 @@ class EthernetSFP10G(LiteXModule):
         serdes_refclk = Signal()
         xge_clk = Signal()
         xgmac_clk = Signal()
-        xge_clk_lock = Signal()
+        self.pll_lock = xge_clk_lock = Signal()
 
         self.specials += Instance('Xge_pll',
             i_clkin=serdes_refclk,
@@ -106,12 +107,18 @@ class EthernetSFP10G(LiteXModule):
 
         self.clock_domains.cd_eth_xgmii = ClockDomain('eth_xgmii')
         self.clock_domains.cd_eth_xgmac = ClockDomain('eth_xgmac')
+        xge_reset_async = Signal(name='xge_reset_async')
+        xge_reset_async.attr.add(('syn_keep', 1))
         self.comb += [
+            xge_reset_async.eq(~xge_clk_lock),
             self.cd_eth_xgmii.clk.eq(xge_clk),
-            self.cd_eth_xgmii.rst.eq(~xge_clk_lock),
             self.cd_eth_xgmac.clk.eq(xgmac_clk),
-            self.cd_eth_xgmac.rst.eq(~xge_clk_lock),
         ]
+        self.specials += [
+            AsyncResetSynchronizer(self.cd_eth_xgmii, xge_reset_async),
+            AsyncResetSynchronizer(self.cd_eth_xgmac, xge_reset_async),
+        ]
+        self.async_reset_nets = [xge_reset_async]
 
         # ---------------------------------------------------------------------
         # Per-Port Control Registers (sys domain)
@@ -125,8 +132,10 @@ class EthernetSFP10G(LiteXModule):
         #   bit 0: cross_forward (SFP0 RX <-> SFP1 TX wire-speed L2 bridge)
         #   bit 1: pcs_rst (active-high software reset for both 10G PCS/MACs after MS5351 init)
         ctrl = [Signal(4, reset=0) for _ in range(2)]
-        # Default to SFP0 <-> SFP1 wire-speed L2 bidirectional forwarding on reset.
-        cross_forward = Signal(reset=1)
+        # Default cross_forward=0 so traffic enters the RouterTop pipeline
+        # (which itself defaults to wire-speed SFP0 <-> SFP1 forwarding).
+        # Setting 0xF80B0008 bit 0 enables direct MAC-to-MAC bypass for A/B debug.
+        cross_forward = Signal(reset=0)
         pcs_rst = Signal(reset=0)
         pcs_rstn = Signal()
         self.comb += pcs_rstn.eq(xge_clk_lock & ~pcs_rst)
@@ -219,13 +228,13 @@ class EthernetSFP10G(LiteXModule):
         for idx in range(2):
             gb = XGMIIGearbox64to128(xgmii_domain='eth_xgmii', mac_domain='eth_xgmac')
             mac = ClockDomainsRenamer('eth_xgmac')(XGMAC128())
-            # 256-beat x 128-bit = 4 KiB per-port RX buffer + registered output buffer
-            # to cut BSRAM DO path cleanly before TX MAC.
+            # 256-beat x 128-bit = 4 KiB per-port RX buffer + strictly registered
+            # PipeValid stage (no combinational bypass) to cut BSRAM DO path cleanly.
             rx_fifo = ClockDomainsRenamer('eth_xgmac')(
                 stream.SyncFIFO(mac128_layout(), depth=256, buffered=True)
             )
             rx_buf = ClockDomainsRenamer('eth_xgmac')(
-                stream.Buffer(mac128_layout())
+                stream.PipeValid(mac128_layout())
             )
             setattr(self.submodules, f'gb{idx}', gb)
             setattr(self.submodules, f'mac{idx}', mac)

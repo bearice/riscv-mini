@@ -58,7 +58,7 @@ class DDRMemoryArbiter(LiteXModule):
     registers, never on the controller's ready or another client's command.
     A port is regranted at most every other cycle either way.
     """
-    def __init__(self,memory,cpu,video,network,usb=None,gfx2d=None,video_priority=False,
+    def __init__(self,memory,cpu,video,network,usb=None,gfx2d=None,router=None,video_priority=False,
                  gfx_reads=1,cpu_reads=1,perf=True):
         from migen import Array, Cat, Case
         self.cpu_pending, self.video_pending, self.network_pending = Signal(), Signal(), Signal()
@@ -88,6 +88,12 @@ class DDRMemoryArbiter(LiteXModule):
             # Requesting on engine busy would hold the grant during computation.
             pending.append(gfx2d.cmd_en)
             counts.append(self.gfx2d_commands)
+        self.router_pending = Signal()
+        self.router_commands = Signal(32)
+        if router is not None:
+            ports.append(router)
+            pending.append(self.router_pending)
+            counts.append(self.router_commands)
         # Client pending levels come from distant domains and modules; the
         # grant logic sees them one cycle late. A stale level at most offers
         # one unused grant, which the next cycle withdraws.
@@ -102,7 +108,8 @@ class DDRMemoryArbiter(LiteXModule):
         limits=[1]*len(ports)
         limits[0]=cpu_reads
         if gfx2d is not None:
-            limits[-1]=gfx_reads
+            gfx_idx = len(ports) - (2 if router is not None else 1)
+            limits[gfx_idx]=gfx_reads
         own=[Signal() for _ in ports];full=[Signal() for _ in ports]
         pending=[Signal() for _ in ports]
         self.comb += [e.eq(q & ~f) for e,q,f in zip(pending,pend_q,full)]

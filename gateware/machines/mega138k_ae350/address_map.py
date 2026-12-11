@@ -86,6 +86,9 @@ CSR_PAGE_BYTES = 4096
 ETH_BASE = 0xf80a0000
 SFP_BASE = 0xf80b0000
 GFX2D_BASE = 0xf80c0000
+ROUTER_BASE = 0xf80d0000
+ROUTER_ID = 0xae350d01
+EXT_INT_ROUTER = 11
 GFX2D_ID = 0xae350601
 GFX2D_CAP_FILL_RECT = 1 << 0
 GFX2D_CAP_COPY_AREA = 1 << 1
@@ -696,7 +699,10 @@ class AddressMap:
         self.GPIO_IRQ_MASK = gpio['irq_mask']
         self.ROM_CODE_BYTES = self.ROM_SIZE
         sfp_window = (
-            (('sfp-csr', self.SFP_BASE, 4096, 'SFP-10GBASE-R-controller'),)
+            (
+                ('sfp-csr', self.SFP_BASE, 4096, 'SFP-10GBASE-R-controller'),
+                ('router-csr', self.ROUTER_BASE, 4096, 'dual-10G-hardware-router'),
+            )
             if self.SFP_PRESENT
             else ()
         )
@@ -930,6 +936,13 @@ class AddressMap:
             info['sfp'] = dict(
                 csr=self.SFP_BASE,
                 ports=['sfp0', 'sfp1'],
+            )
+            info['router'] = dict(
+                csr=self.ROUTER_BASE,
+                id=self.ROUTER_ID,
+                irq=self.EXT_INT_ROUTER,
+                ports=['sfp0', 'sfp1'],
+                dma_hdr_bytes=16,
             )
         return info
 
