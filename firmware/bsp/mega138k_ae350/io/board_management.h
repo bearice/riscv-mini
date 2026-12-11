@@ -15,6 +15,11 @@ int board_flash_program(uint32_t offset,const void *data,unsigned bytes);
 int board_i2c_init(void);
 int board_i2c_probe(unsigned address);
 int board_i2c_read_register(unsigned address,uint8_t offset,void *buffer,unsigned bytes);
+int board_i2c_write_register(unsigned address,uint8_t offset,const void *buffer,unsigned bytes);
+/* Configure onboard MS5351 clock generator (0x60 on twi_mux channel 3 or 4)
+ * to 125 MHz differential output on CLK0/CLK1 (25 MHz XO -> PLLA 750 MHz / 6).
+ * Preserves and restores the previous twi_mux selection. */
+int board_ms5351_init_125m(unsigned mux_channel);
 /* Initialized bus, single owner. E-DDC segment + offset + repeated START.
  * Reads exactly 128 bytes, selects TX DDC (raw mux 3), restores old mux.
  * No segment-pointer write for blocks 0/1 (legacy DDC compatibility). */

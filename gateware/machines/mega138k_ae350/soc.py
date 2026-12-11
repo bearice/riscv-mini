@@ -507,75 +507,18 @@ class DDRSoC(LiteXModule):
             ] if self.gfx2d is not None else []),
             'close $syn_constraints',
         ]
+        # Onboard RGMII management PHY is always dedicated to EthernetDMA as the OS management port.
+        self.comb += [
+            self.ethernet_dma.sink.connect(self.ethernet_mac.sink),
+            self.ethernet_mac.source.connect(self.ethernet_dma.source),
+        ]
+        # Tie off external SFP router hooks until the forwarding pipeline is attached.
         if self.sfp is not None:
-            self.comb += [
-                If(self.sfp.dma_sel == 1,
-                    # Route to SFP0 (10GBASE-R)
-                    self.sfp.dma_sink.valid.eq(self.ethernet_dma.sink.valid),
-                    self.sfp.dma_sink.data.eq(self.ethernet_dma.sink.data),
-                    self.sfp.dma_sink.be.eq(self.ethernet_dma.sink.be),
-                    self.sfp.dma_sink.last.eq(self.ethernet_dma.sink.last),
-                    self.sfp.dma_sink.error.eq(self.ethernet_dma.sink.error),
-                    self.ethernet_dma.sink.ready.eq(self.sfp.dma_sink.ready),
-
-                    self.ethernet_dma.source.valid.eq(self.sfp.dma_source.valid),
-                    self.ethernet_dma.source.data.eq(self.sfp.dma_source.data),
-                    self.ethernet_dma.source.be.eq(self.sfp.dma_source.be),
-                    self.ethernet_dma.source.last.eq(self.sfp.dma_source.last),
-                    self.ethernet_dma.source.error.eq(self.sfp.dma_source.error),
-                    self.sfp.dma_source.ready.eq(self.ethernet_dma.source.ready),
-
-                    self.sfp.sfp1_dma_sink.valid.eq(0),
-                    self.sfp.sfp1_dma_source.ready.eq(0),
-                    self.ethernet_mac.sink.valid.eq(0),
-                    self.ethernet_mac.source.ready.eq(0),
-                ).Elif(self.sfp.dma_sel == 2,
-                    # Route to SFP1 (1G BASE-X / SGMII)
-                    self.sfp.sfp1_dma_sink.valid.eq(self.ethernet_dma.sink.valid),
-                    self.sfp.sfp1_dma_sink.data.eq(self.ethernet_dma.sink.data),
-                    self.sfp.sfp1_dma_sink.be.eq(self.ethernet_dma.sink.be),
-                    self.sfp.sfp1_dma_sink.last.eq(self.ethernet_dma.sink.last),
-                    self.sfp.sfp1_dma_sink.error.eq(self.ethernet_dma.sink.error),
-                    self.ethernet_dma.sink.ready.eq(self.sfp.sfp1_dma_sink.ready),
-
-                    self.ethernet_dma.source.valid.eq(self.sfp.sfp1_dma_source.valid),
-                    self.ethernet_dma.source.data.eq(self.sfp.sfp1_dma_source.data),
-                    self.ethernet_dma.source.be.eq(self.sfp.sfp1_dma_source.be),
-                    self.ethernet_dma.source.last.eq(self.sfp.sfp1_dma_source.last),
-                    self.ethernet_dma.source.error.eq(self.sfp.sfp1_dma_source.error),
-                    self.sfp.sfp1_dma_source.ready.eq(self.ethernet_dma.source.ready),
-
-                    self.sfp.dma_sink.valid.eq(0),
-                    self.sfp.dma_source.ready.eq(0),
-                    self.ethernet_mac.sink.valid.eq(0),
-                    self.ethernet_mac.source.ready.eq(0),
-                ).Else(
-                    # Route to RGMII PHY
-                    self.ethernet_mac.sink.valid.eq(self.ethernet_dma.sink.valid),
-                    self.ethernet_mac.sink.data.eq(self.ethernet_dma.sink.data),
-                    self.ethernet_mac.sink.be.eq(self.ethernet_dma.sink.be),
-                    self.ethernet_mac.sink.last.eq(self.ethernet_dma.sink.last),
-                    self.ethernet_mac.sink.error.eq(self.ethernet_dma.sink.error),
-                    self.ethernet_dma.sink.ready.eq(self.ethernet_mac.sink.ready),
-
-                    self.ethernet_dma.source.valid.eq(self.ethernet_mac.source.valid),
-                    self.ethernet_dma.source.data.eq(self.ethernet_mac.source.data),
-                    self.ethernet_dma.source.be.eq(self.ethernet_mac.source.be),
-                    self.ethernet_dma.source.last.eq(self.ethernet_mac.source.last),
-                    self.ethernet_dma.source.error.eq(self.ethernet_mac.source.error),
-                    self.ethernet_mac.source.ready.eq(self.ethernet_dma.source.ready),
-
-                    self.sfp.dma_sink.valid.eq(0),
-                    self.sfp.dma_source.ready.eq(0),
-                    self.sfp.sfp1_dma_sink.valid.eq(0),
-                    self.sfp.sfp1_dma_source.ready.eq(0),
-                )
-            ]
-        else:
-            self.comb += [
-                self.ethernet_dma.sink.connect(self.ethernet_mac.sink),
-                self.ethernet_mac.source.connect(self.ethernet_dma.source),
-            ]
+            for idx in range(2):
+                self.comb += [
+                    self.sfp.ext_tx[idx].valid.eq(0),
+                    self.sfp.ext_rx[idx].ready.eq(1),
+                ]
         self.comb += [
             self.ethernet_dma.rx_clock_events.eq(self.ethernet_phy.rx_clock_events),
             self.ethernet_dma.phy_rx_frames.eq(self.ethernet_phy.phy_rx_frames),
@@ -591,14 +534,7 @@ class DDRSoC(LiteXModule):
             self.ethernet_phy.rx_delay_load.eq(self.ethernet_dma.rx_delay_load)]
         phy_status_rgmii = Signal(2)
         self.specials += MultiReg(Cat(self.ethernet_phy.locked,eth.reset_n), phy_status_rgmii, 'sys')
-        if self.sfp is not None:
-            self.comb += Case(self.sfp.dma_sel, {
-                1: self.ethernet_dma.phy_status.eq(Cat(self.sfp.pcs_status_sys, ~self.sfp.sfp0_los_synced)),
-                2: self.ethernet_dma.phy_status.eq(Cat(self.sfp.sfp1_link_status_sys, ~self.sfp.sfp1_los_synced)),
-                "default": self.ethernet_dma.phy_status.eq(phy_status_rgmii),
-            })
-        else:
-            self.comb += self.ethernet_dma.phy_status.eq(phy_status_rgmii)
+        self.comb += self.ethernet_dma.phy_status.eq(phy_status_rgmii)
         user_flash = platform.request('user_flash')
         self.comb += [user_flash.cs_n.eq(self.ext.qspi.cs_n), user_flash.clk.eq(self.ext.qspi.clk)]
         for bit, name in enumerate(('mosi', 'miso', 'wp_n', 'hold_n')):
@@ -654,7 +590,7 @@ class DDRSoC(LiteXModule):
                 (('-group [get_clocks {%s}] ' % self.crg.hdmi_pll.clock_names) if self.crg.hdmi_pll is not None else '') +
                 '-group [get_clocks {ddr_ui_clk}] -group [get_clocks {ddr_memory_clk}] '
                 '-group [get_clocks {ddr_clk_ref}]' +
-                (' -group [get_clocks {xgmii_clk}] -group [get_clocks {ge_clk}] -group [get_clocks {serdes1_tx_clk}] -group [get_clocks {serdes1_rx_clk}] -group [get_clocks {serdes2_tx_clk}] -group [get_clocks {serdes2_rx_clk}]'
+                (' -group [get_clocks {xgmii_clk xgmac_clk}] -group [get_clocks {serdes0_tx_clk}] -group [get_clocks {serdes0_rx_clk}] -group [get_clocks {serdes1_tx_clk}] -group [get_clocks {serdes1_rx_clk}]'
                  if self.sfp is not None else ''),
                 # The global top-100 list is dominated by ddr_ui_clk; keep the
                 # APB/fabric domain's worst paths visible as well.

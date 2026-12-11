@@ -38,6 +38,7 @@ AE350_CLOSURE = (
     'gateware/machines/mega138k_ae350/peripherals/ethernet_dma.py',
     'gateware/machines/mega138k_ae350/peripherals/ethernet_rgmii.py',
     'gateware/machines/mega138k_ae350/peripherals/ethernet_sfp_10g.py',
+    'gateware/machines/mega138k_ae350/peripherals/xgmac128.py',
     'gateware/machines/mega138k_ae350/peripherals/sfp_bridge.py',
     'gateware/vendor/gowin_gw5ast/sfp_pll_156m/gowin_pll.v',
     'gateware/vendor/gowin_gw5ast/sfp_mac_10g/Ten_Giga_Ethernet_MAC.v',
