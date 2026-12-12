@@ -155,7 +155,7 @@ class RouterTop(LiteXModule):
     # Caps: [7:0]=ports(2), [15:8]=pktbuf_kb(8), [23:16]=dma_hdr_bytes(16), [24]=dma_present(1)
     CAPS_VALUE = (1 << 24) | (16 << 16) | (8 << 8) | 2
     # Registered classification/lookup stages between parser meta and PacketBuffer commit
-    POLICY_STAGES = 7
+    POLICY_STAGES = 9
 
     def __init__(self, ram_bytes=1 << 30, min_address=0x100000, buf_depth_beats=512):
         # APB CSR interface (50 MHz sys domain, ROUTER_BASE = 0xF80D0000)
@@ -395,9 +395,10 @@ class RouterTop(LiteXModule):
             #   S1b: hold for the shared IPv4/IPv6 LPM engine slot (VRF from S1)
             #   S1c: LPM engine match-vector cycle
             #   S1d: LPM engine priority-select cycle
-            #   S2:  LPM result + all S1 fields registered; nexthop metadata lookup
-            #   S2b: nexthop lookup result + LPM result registered (64:1 mux off the decision path)
-            #   S3:  decision, registered into meta_in
+            #   S2:  LPM result registered; nexthop metadata BSRAM read issued
+            #   S2b: nexthop BSRAM output; MTU / VLAN-state / validity compares
+            #   S3:  every decision input is a flop; decision registered
+            #   S4:  registered decision merged into the ring metadata -> meta_in
             # Every stage shifts each cycle, so back-to-back frames never stall.
             vif_lk = vif_table.lookups[idx]
             nh_lk = nexthop.ingress[idx]
@@ -427,10 +428,18 @@ class RouterTop(LiteXModule):
                 ('vif_l3', vif_lk.l3_en),
                 ('vif', vif_lk.vif_id),
                 ('vrf', vif_lk.vrf_id),
+                # Parser fields the decision needs, carried in flops so no BSRAM output
+                # (metadata ring) sits on the decision path
+                ('l3_type', parser.meta.l3_type),
+                ('ttl', parser.meta.ttl),
+                ('has_vlan', parser.meta.has_vlan),
+                ('in_port', parser.meta.in_port),
+                ('short', parser.meta.pkt_len <= 16),
             ]
             if idx == 0:
                 s1_fields.append(('cpu_port', p0_cpu_out_port_reg))
-            s1 = {n: _reg(v, f's1_{n}', 1 if n in ('bcast_arp', 'mcast', 'mymac', 'hdr_ok', 'slow') else None)
+            s1 = {n: _reg(v, f's1_{n}', 1 if n in ('bcast_arp', 'mcast', 'mymac', 'hdr_ok', 'slow',
+                                                   'has_vlan', 'short') else None)
                   for n, v in s1_fields}
             # Only frames of >= 2 beats claim an LPM slot (see rt_slot)
             s1_valid = _reg(parser.meta_valid & (parser.meta.pkt_len > 16), 's1_valid', 1)
@@ -442,39 +451,55 @@ class RouterTop(LiteXModule):
             s1b_req = _reg(s1_req, 's1b_req')
             rt_req.append((s1_valid, s1_req, s1b_valid, s1b_req))
 
-            # ---- S2b: small decision inputs, delayed S1a -> S1b -> S1c -> S1d -> S2 -> S2b ----
-            def _delay(src, name, n=self.POLICY_STAGES - 2):
+            # ---- S2b / S3: small decision inputs, delayed S1a -> S1b -> S1c -> S1d -> S2 -> S2b -> S3 ----
+            def _delay(src, name, n):
                 for k in range(n):
                     src = _reg(src, f'{name}_d{k + 1}')
                 return src
-            s2 = {n: _delay(v, f's2_{n}') for n, v in s1.items()}
-            is_arp_or_bcast = s2['bcast_arp']
-            is_mcast = s2['mcast']
-            is_mymac = s2['mymac']
-            hdr_ok = s2['hdr_ok']
-            slow_path = s2['slow']
-            ip_len = s2['ip_len']
-            cpu_out_port = s2['cpu_port'] if idx == 0 else Constant(0, 2)
-            vif_hit = s2['vif_hit']
-            vif_l3 = s2['vif_l3']
-            vif_id = s2['vif']
-            vrf_id = s2['vrf']
+            s2b = {n: _delay(v, f's2_{n}', self.POLICY_STAGES - 4) for n, v in s1.items()}
+            s3 = {n: _reg(v, f's3_{n}') for n, v in s2b.items()}
+            is_arp_or_bcast = s3['bcast_arp']
+            is_mcast = s3['mcast']
+            is_mymac = s3['mymac']
+            hdr_ok = s3['hdr_ok']
+            slow_path = s3['slow']
+            cpu_out_port = s3['cpu_port'] if idx == 0 else Constant(0, 2)
+            vif_hit = s3['vif_hit']
+            vif_l3 = s3['vif_l3']
+            vif_id = s3['vif']
+            vrf_id = s3['vrf']
+            l3_type = s3['l3_type']
             # S2: nexthop ingress lookup from the LPM result (a synchronous BSRAM read, so
-            # nh_lk.* is valid at S2b) and the LPM result registered alongside it.
+            # nh_lk.* is valid at S2b). S2b compares the BSRAM output and registers only the
+            # results, so the S3 decision starts from flops.
             self.comb += nh_lk.idx.eq(rt_s2[idx].nh)
-            rt_hit = _reg(rt_s2[idx].hit, 's2b_rt_hit')
-            rt_action = _reg(rt_s2[idx].action, 's2b_rt_action')
-            rt_nh = _reg(rt_s2[idx].nh, 's2b_rt_nh')
+            rt_hit = _reg(_reg(rt_s2[idx].hit, 's2b_rt_hit'), 's3_rt_hit')
+            rt_action = _reg(_reg(rt_s2[idx].action, 's2b_rt_action'), 's3_rt_action')
+            rt_nh = _reg(_reg(rt_s2[idx].nh, 's2b_rt_nh'), 's3_rt_nh')
+            nh_valid = _reg(nh_lk.valid, 's3_nh_valid')
+            # Nexthop MTU is an L3 MTU: compare the declared datagram length (validated
+            # against the received bytes by parser.l3_hdr_ok).
+            mtu_exceeded = _reg(s2b['ip_len'] > nh_lk.mtu, 's3_mtu_exc')
+            # The rewriter implements VLAN NONE (untagged in/out) and SWAP (tagged in/out) only;
+            # PUSH/POP and tag-state mismatches go to the CPU slow path instead of leaking a VID.
+            vlan_ok = _reg(((nh_lk.vlan_op == VLAN_OP_NONE) & ~s2b['has_vlan'])
+                           | ((nh_lk.vlan_op == VLAN_OP_SWAP) & s2b['has_vlan']), 's3_vlan_ok')
+            nh_out_port = _reg(nh_lk.out_port, 's3_nh_out_port')
+            nh_vlan_op = _reg(nh_lk.vlan_op, 's3_nh_vlan_op')
+            nh_out_vlan = _reg(nh_lk.out_vlan, 's3_nh_out_vlan')
 
-            # Full parser metadata for the same frame (POLICY_STAGES - 1 cycles old) comes
-            # from a small block-RAM ring buffer (soc.py pins it to BSRAM) instead of four
+            # Full parser metadata for the same frame (POLICY_STAGES - 1 cycles old, used at
+            # S4) comes from a small block-RAM ring buffer (soc.py pins it to BSRAM) instead of
             # 257-bit register stages. The read is synchronous: the address presented one
             # cycle earlier points at the slot written POLICY_STAGES - 1 cycles before now.
-            meta_dl = Memory(len(parser.meta.raw_bits()), 8, name=f'rtr_p{idx}_meta_dl')
+            # The ring is deeper than that age so a slot is never rewritten on its read edge.
+            meta_dl_depth = 16
+            assert self.POLICY_STAGES - 1 < meta_dl_depth
+            meta_dl = Memory(len(parser.meta.raw_bits()), meta_dl_depth, name=f'rtr_p{idx}_meta_dl')
             meta_dl_w = meta_dl.get_port(write_capable=True, clock_domain='eth_xgmac')
             meta_dl_r = meta_dl.get_port(async_read=False, clock_domain='eth_xgmac')
             self.specials += meta_dl, meta_dl_w, meta_dl_r
-            meta_dl_ptr = Signal(3, name=f'rtr_p{idx}_meta_dl_ptr')
+            meta_dl_ptr = Signal(4, name=f'rtr_p{idx}_meta_dl_ptr')
             self.sync.eth_xgmac += meta_dl_ptr.eq(meta_dl_ptr + 1)
             m = Record(packet_meta_layout())
             self.comb += [
@@ -485,23 +510,10 @@ class RouterTop(LiteXModule):
                 m.raw_bits().eq(meta_dl_r.dat_r),
             ]
 
-            # ---- S3 ----
+            # ---- S3: decision (all inputs are flops) ----
             policy_meta = Record(packet_meta_layout())
             peer_act = ACT_FWD_PORT1 if idx == 0 else ACT_FWD_PORT0
-            is_ip = (m.l3_type == L3_IPV4) | (m.l3_type == L3_IPV6)
-            # Nexthop MTU is an L3 MTU: compare the declared datagram length (validated
-            # against the received bytes by parser.l3_hdr_ok).
-            # The rewriter implements VLAN NONE (untagged in/out) and SWAP (tagged in/out) only;
-            # PUSH/POP and tag-state mismatches go to the CPU slow path instead of leaking a VID.
-            vlan_ok = Signal()
-            self.comb += vlan_ok.eq(
-                ((nh_lk.vlan_op == VLAN_OP_NONE) & ~m.has_vlan)
-                | ((nh_lk.vlan_op == VLAN_OP_SWAP) & m.has_vlan)
-            )
-
-            # Copy all parsed fields first, then override decision & rewrite fields
-            self.comb += policy_meta.raw_bits().eq(m.raw_bits())
-            self.sync.eth_xgmac += pktbuf.meta_in.raw_bits().eq(policy_meta.raw_bits())
+            is_ip = (l3_type == L3_IPV4) | (l3_type == L3_IPV6)
 
             act = Signal(3)
             preason = Signal(4)
@@ -518,7 +530,7 @@ class RouterTop(LiteXModule):
                 nh_id.eq(0),
                 out_vif.eq(Mux(vif_hit, vif_id, 0)),
                 out_vrf.eq(Mux(vif_hit, vrf_id, 0)),
-                If(m.in_port == PORT_CPU,
+                If(s3['in_port'] == PORT_CPU,
                     # CPU Inject: validate out_port in {0, 1}; drop invalid ports (Should-Fix #6)
                     If(cpu_out_port == 0,
                         act.eq(ACT_FWD_PORT0),
@@ -540,7 +552,7 @@ class RouterTop(LiteXModule):
                         # Unicast not addressed to the router: not ours to route or punt
                         act.eq(ACT_DROP),
                         preason.eq(PUNT_NONE),
-                    ).Elif(~vif_hit | ~vif_l3 | ~is_ip | (m.pkt_len <= 16),
+                    ).Elif(~vif_hit | ~vif_l3 | ~is_ip | s3['short'],
                         # (<= 16 bytes: no LPM slot was claimed, see rt_slot)
                         act.eq(ACT_PUNT_CPU),
                         preason.eq(PUNT_LOCAL_CPU),
@@ -561,25 +573,25 @@ class RouterTop(LiteXModule):
                     ).Elif(rt_action == ROUTE_DROP,
                         act.eq(ACT_DROP),
                         preason.eq(PUNT_NONE),
-                    ).Elif(m.ttl <= 1,
+                    ).Elif(s3['ttl'] <= 1,
                         # Transit only: local delivery and drop routes are resolved above
                         act.eq(ACT_PUNT_CPU),
                         preason.eq(PUNT_TTL_EXPIRED),
-                    ).Elif(~nh_lk.valid,
+                    ).Elif(~nh_valid,
                         act.eq(ACT_PUNT_CPU),
                         preason.eq(PUNT_L3_MISS),
-                    ).Elif(ip_len > nh_lk.mtu,
+                    ).Elif(mtu_exceeded,
                         act.eq(ACT_PUNT_CPU),
                         preason.eq(PUNT_MTU_EXCEEDED),
                     ).Elif(~vlan_ok,
                         act.eq(ACT_PUNT_CPU),
                         preason.eq(PUNT_LOCAL_CPU),
                     ).Else(
-                        act.eq(Mux(nh_lk.out_port == 0, ACT_FWD_PORT0, ACT_FWD_PORT1)),
+                        act.eq(Mux(nh_out_port == 0, ACT_FWD_PORT0, ACT_FWD_PORT1)),
                         preason.eq(PUNT_NONE),
                         rw_op.eq(0b111),  # L2 MAC rewrite + TTL/HopLimit-1 + VLAN op
-                        vlan_op.eq(nh_lk.vlan_op),
-                        out_vlan.eq(nh_lk.out_vlan),
+                        vlan_op.eq(nh_vlan_op),
+                        out_vlan.eq(nh_out_vlan),
                         nh_id.eq(rt_nh),
                     ),
                 ).Elif(port_mode_mac[idx] == MODE_PUNT_ALL,
@@ -598,7 +610,7 @@ class RouterTop(LiteXModule):
                     preason.eq(PUNT_NONE),
                 ).Else(
                     # MODE_BRIDGE_CROSS (default)
-                    If(arp_punt_mac & (m.l3_type == L3_ARP),
+                    If(arp_punt_mac & (l3_type == L3_ARP),
                         act.eq(ACT_PUNT_CPU),
                         preason.eq(PUNT_ARP_ND),
                     ).Else(
@@ -606,15 +618,16 @@ class RouterTop(LiteXModule):
                         preason.eq(PUNT_NONE),
                     ),
                 ),
-                policy_meta.vif.eq(out_vif),
-                policy_meta.vrf.eq(out_vrf),
-                policy_meta.action.eq(act),
-                policy_meta.punt_reason.eq(preason),
-                policy_meta.rw_op.eq(rw_op),
-                policy_meta.vlan_op.eq(vlan_op),
-                policy_meta.out_vlan.eq(out_vlan),
-                policy_meta.nexthop_id.eq(nh_id),
             ]
+            # ---- S4: registered decision overrides the ring metadata copy -> meta_in ----
+            dec = _reg(Cat(out_vif, out_vrf, act, preason, rw_op, vlan_op, out_vlan, nh_id), 's4_dec')
+            self.comb += [
+                policy_meta.raw_bits().eq(m.raw_bits()),
+                Cat(policy_meta.vif, policy_meta.vrf, policy_meta.action, policy_meta.punt_reason,
+                    policy_meta.rw_op, policy_meta.vlan_op, policy_meta.out_vlan,
+                    policy_meta.nexthop_id).eq(dec),
+            ]
+            self.sync.eth_xgmac += pktbuf.meta_in.raw_bits().eq(policy_meta.raw_bits())
 
         # Shared LPM engine: in its slot a pipe presents its S1b request if one is waiting
         # (it missed its slot while in S1a), otherwise its S1a request. The engine answers
