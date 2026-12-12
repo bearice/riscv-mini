@@ -238,6 +238,8 @@ class TestRouterPhase1(unittest.TestCase):
         f_bad = _build_ipv4_pkt(payload=b'BAD_FCS_MUST_BE_ABORTED!')
         f_drop = _build_ipv4_pkt(payload=b'POLICY_DROP_FRAME')
         f_good2 = _build_ipv4_pkt(payload=b'GOOD_FRAME_TWO_ABCDEFGHIJKLMNOP')
+        # 1-beat frame (e.g. minimum CPU TX: 14-byte header, XGMAC pads on egress) must commit
+        f_tiny = bytes(range(0xA0, 0xAE))
 
         received = []
         done = [False]
@@ -248,6 +250,7 @@ class TestRouterPhase1(unittest.TestCase):
                 (f_bad, 1, ACT_FWD_PORT1),
                 (f_drop, 0, ACT_DROP),
                 (f_good2, 0, ACT_FWD_PORT1),
+                (f_tiny, 0, ACT_FWD_PORT1),
             ]
             for frame, err, act in plan:
                 for word, keep, first, last in _bytes_to_beats(frame):
@@ -281,11 +284,17 @@ class TestRouterPhase1(unittest.TestCase):
                         cur = []
 
         _sim(dut, [tx_gen(), rx_gen()])
-        self.assertEqual(received, [f_good1, f_good2])
+        self.assertEqual(received, [f_good1, f_good2, f_tiny])
 
     def test_pkt_buffer_back_to_back_full_no_overwrite(self):
         """Must-Fix 1 regression: 0-gap back-to-back SOP when buffer is full must drop, not overwrite."""
-        dut = PacketBuffer(depth_beats=256, max_frame_beats=99, meta_depth=16)
+        # Also with RouterTop.POLICY_STAGES (beats charged at commit, push delayed).
+        for delay in (0, RouterTop.POLICY_STAGES):
+            with self.subTest(commit_delay=delay):
+                self._back_to_back_full_no_overwrite(delay)
+
+    def _back_to_back_full_no_overwrite(self, commit_delay):
+        dut = PacketBuffer(depth_beats=256, max_frame_beats=99, meta_depth=16, commit_delay=commit_delay)
         # 96-beat frames (1536B each): 2 frames = 192 beats fit, free=64 < 99 so 3rd MUST drop.
         f0 = bytes((i & 0xFF) for i in range(1536))
         f1 = bytes(((i + 0x55) & 0xFF) for i in range(1536))

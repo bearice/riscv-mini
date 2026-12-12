@@ -32,15 +32,19 @@ def _desc_layout(addr_bits=10, beat_bits=8):
 class PacketBuffer(LiteXModule):
     """Store-and-forward 128-bit packet buffer with atomic error abort."""
 
-    def __init__(self, depth_beats=512, max_frame_beats=99, meta_depth=32, name_prefix='pktbuf'):
+    def __init__(self, depth_beats=512, max_frame_beats=99, meta_depth=32, name_prefix='pktbuf',
+                 commit_delay=0):
         assert (depth_beats & (depth_beats - 1)) == 0
+        # has_room resets to 1: an empty buffer must hold one maximum frame and descriptor
+        assert depth_beats >= max_frame_beats and meta_depth > 3
         addr_bits = (depth_beats - 1).bit_length()
         beat_bits = max_frame_beats.bit_length() + 1
         meta_width = sum(w for _, w in packet_meta_layout())
 
         # Ingress stream (never stalls: ready is tied to 1)
         self.sink = stream.Endpoint(mac128_layout())
-        # Metadata arriving 1 cycle after sink.last (from PacketParser + Policy)
+        # Metadata for a frame, valid commit_delay cycles after its commit (the cycle after
+        # sink.last), sampled when the delayed descriptor is pushed (PacketParser + Policy)
         self.meta_in = Record(packet_meta_layout())
 
         # Egress stream + sideband metadata (stable throughout the frame)
@@ -53,6 +57,9 @@ class PacketBuffer(LiteXModule):
         self.rx_buf_drops = Signal(32)
         self.rx_err_drops = Signal(32)
         self.policy_drops = Signal(32)
+        # Frames retired from the queue (policy-dropped at the head, or last beat handed
+        # downstream). With rx_ok_frames this gives software an exact drain fence.
+        self.frames_done = Signal(32)
 
         # ------------------------------------------------------------------
         # Data BSRAM (1024 x 128-bit = 16 KiB)
@@ -84,17 +91,42 @@ class PacketBuffer(LiteXModule):
         commit_beats = Signal(beat_bits)
         commit_keep = Signal(16)
 
-        # Must-Fix 1: include in-flight commit_beats & commit_valid so a 0-gap
-        # back-to-back SOP arriving 1 cycle after last never over-commits.
-        free_beats = Signal(addr_bits + 1)
-        has_room = Signal()
+        # commit_delay: the caller's registered policy pipeline delivers meta_in this many
+        # cycles after the parser; the descriptor waits in a matching delay line.
+        dl_valid = [commit_valid]
+        dl_start = [commit_start]
+        dl_beats = [commit_beats]
+        dl_keep = [commit_keep]
+        for _ in range(commit_delay):
+            v, st, bt, kp = Signal(), Signal(addr_bits), Signal(beat_bits), Signal(16)
+            self.sync += [v.eq(dl_valid[-1]), st.eq(dl_start[-1]), bt.eq(dl_beats[-1]), kp.eq(dl_keep[-1])]
+            dl_valid.append(v); dl_start.append(st); dl_beats.append(bt); dl_keep.append(kp)
+        out_valid, out_start, out_beats, out_keep = dl_valid[-1], dl_start[-1], dl_beats[-1], dl_keep[-1]
+
+        # Must-Fix 1: a commit's beats count as used from the cycle after commit_valid
+        # (used_beats reserves them before the delayed push), and descriptors still in the
+        # delay line are tracked in pending_descs, so a 0-gap back-to-back SOP never
+        # over-commits. has_room is registered: it is computed one cycle ahead from
+        # registered counters plus the commit the current beat may cause next cycle.
+        # Frees and FIFO pops in that cycle are ignored, so the prediction can only be
+        # conservative (by at most one cycle's release).
+        has_room = Signal(reset=1)
+        pending_descs = Signal(max=commit_delay + 2)
+        self.sync += pending_descs.eq(pending_descs + commit_valid - out_valid)
+        last_now = Signal()
+        next_beats = Signal(beat_bits)
+        beats_now = Signal(beat_bits)
+        need_beats = Signal(addr_bits + 3)
         self.comb += [
-            free_beats.eq(depth_beats - self.used_beats - Mux(commit_valid, commit_beats, 0)),
-            has_room.eq(
-                (free_beats >= max_frame_beats)
-                & ((meta_fifo.level + commit_valid) < (meta_depth - 2))
-            ),
+            last_now.eq(self.sink.valid & self.sink.last),
+            next_beats.eq(Mux(last_now, Mux(sop, 1, wr_beat_cnt + 1), 0)),
+            beats_now.eq(Mux(commit_valid, commit_beats, 0)),
+            need_beats.eq(self.used_beats + beats_now + next_beats + max_frame_beats),
         ]
+        self.sync += has_room.eq(
+            (need_beats <= depth_beats)
+            & ((meta_fifo.level + pending_descs + commit_valid + last_now) < (meta_depth - 2))
+        )
 
         # Effective drop decision on current beat
         cur_drop = Signal()
@@ -184,13 +216,16 @@ class PacketBuffer(LiteXModule):
 
         # Push committed frame descriptor + parser/policy metadata into meta_fifo
         self.comb += [
-            meta_fifo.sink.valid.eq(commit_valid),
-            meta_fifo.sink.start_ptr.eq(commit_start),
-            meta_fifo.sink.beat_count.eq(commit_beats),
-            meta_fifo.sink.last_keep.eq(commit_keep),
+            meta_fifo.sink.valid.eq(out_valid),
+            meta_fifo.sink.start_ptr.eq(out_start),
+            meta_fifo.sink.beat_count.eq(out_beats),
+            meta_fifo.sink.last_keep.eq(out_keep),
             meta_fifo.sink.meta_raw.eq(self.meta_in.raw_bits()),
             beats_added.eq(Mux(commit_valid, commit_beats, 0)),
         ]
+        # Counted at commit (not at the delayed push): a frame commits no later than its
+        # policy lookup, so the drain fence covers every frame that may have used a table
+        # entry before a write. frames_done still counts it once it leaves (or is dropped).
         self.sync += If(commit_valid, self.rx_ok_frames.eq(self.rx_ok_frames + 1))
 
         # ------------------------------------------------------------------
@@ -348,6 +383,8 @@ class PacketBuffer(LiteXModule):
                 ),
             ),
 
+            self.frames_done.eq(self.frames_done
+                                + drop_pop + (self.source.valid & self.source.ready & self.source.last)),
             If(drop_pop,
                 self.policy_drops.eq(self.policy_drops + 1),
             ).Elif(start_pop,

@@ -51,11 +51,20 @@ VLAN_OP_POP = 1
 VLAN_OP_PUSH = 2
 VLAN_OP_SWAP = 3
 
-# Port forwarding modes (Phase 1 APB CTRL)
+# Port forwarding modes (APB CTRL)
 MODE_BRIDGE_CROSS = 0  # SFP0 <-> SFP1 wire-speed through full router pipeline
 MODE_PUNT_ALL = 1      # Punt all frames to CPU via RouterDMA
 MODE_L2_ARP_PUNT = 2   # Punt ARP/broadcast to CPU, bridge unicast across ports
 MODE_DROP_ALL = 3      # Drop all frames
+MODE_L3_ROUTE = 4      # Phase 2: VIF + IPv4/IPv6 LPM + Nexthop L3 wire-speed routing
+
+# APB Table Command table_id (CMD_OP[7:4])
+TABLE_SCRATCH = 0
+TABLE_VIF = 1
+TABLE_L3_V4 = 2
+TABLE_L3_V6 = 3
+TABLE_NEXTHOP = 4
+TABLE_MY_MAC = 5
 
 # RouterDMA header flags (word 0 bits [7:4])
 DMA_FLAG_DIRECT_TX = 1 << 0

@@ -512,6 +512,13 @@ class DDRSoC(LiteXModule):
                 'puts $syn_constraints {INS "f3d_sb6_mem" syn_ramstyle=block_ram}',
                 'puts $syn_constraints {INS "g3d_recip_lut" syn_romstyle=block_rom}',
             ] if self.gfx2d is not None else []),
+            # Router policy metadata delay rings and nexthop ingress tables: keep them out
+            # of the congested fabric
+            *([
+                'puts $syn_constraints {INS "%s" syn_ramstyle=block_ram}' % name
+                for j in range(2)
+                for name in ('rtr_p%d_meta_dl' % j, 'rtr_nh_meta%d' % j)
+            ] if self.router is not None else []),
             'close $syn_constraints',
         ]
         # Onboard RGMII management PHY is always dedicated to EthernetDMA as the OS management port.
