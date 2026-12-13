@@ -81,6 +81,8 @@ class TestRouterPhase2(unittest.TestCase):
             yield dut.off.eq(off); yield dut.write.eq(0)
             yield dut.selected.eq(1); yield dut.commit.eq(0); yield
             self.assertEqual((yield dut.ok), 1, f'APB read rejected at 0x{off:x}')
+            for _ in range(dut.READ_LATENCY):   # registered two-level read mux
+                yield
             val = (yield dut.rdata)
             yield dut.selected.eq(0); yield
             return val
@@ -438,7 +440,7 @@ class TestL3RouteTable(unittest.TestCase):
             yield dut.v4_wr_en.eq(1)
             yield
             yield dut.v4_wr_en.eq(0)
-            for _ in range(3):
+            for _ in range(3 + dut.WR_LATENCY):
                 seen.append(((yield lk.hit), (yield lk.action), (yield lk.nexthop_id)))
                 yield
 
@@ -477,12 +479,12 @@ class TestL3RouteTable(unittest.TestCase):
             yield   # LATENCY == 2: let the steady-state result reach the outputs
             # Identical rewrite of the DROP row while lookups keep flowing
             yield from write(0, 0x0A000000, 0xFF000000, 1 | (ROUTE_DROP << 1))
-            for _ in range(4):
+            for _ in range(4 + dut.WR_LATENCY):
                 seen.append(((yield lk.hit), (yield lk.action), (yield lk.nexthop_id)))
                 yield
 
         run_simulation(dut, gen())
-        self.assertEqual(seen, [(1, ROUTE_DROP, 0)] * 4)
+        self.assertEqual(seen, [(1, ROUTE_DROP, 0)] * (4 + dut.WR_LATENCY))
 
 
 if __name__ == '__main__':

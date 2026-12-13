@@ -60,10 +60,11 @@ class NexthopTable(LiteXModule):
         self.wr_data3 = Signal(32)
 
         # Gowin BSRAM does not define the read data when the same address is written on
-        # the same edge from the other port. Every read below therefore skips the physical
-        # read on a collision (re = 0) and returns the complete word being written instead,
-        # so a lookup sees either the whole old entry (write on a later edge) or the whole
-        # new one. BSRAM contents also survive an eth_xgmac reset, so validity lives in a
+        # the same edge from the other port, and UG300 prohibits that access outright.
+        # Every read below therefore skips the physical read on a collision (re = 0) and
+        # returns the complete word being written instead, so a lookup sees either the
+        # whole old entry (write on a later edge) or the whole new one. The read index
+        # comes from registered packet-buffer metadata, so this compare is short. BSRAM contents also survive an eth_xgmac reset, so validity lives in a
         # reset-cleared bitmap that is sampled together with the RAM word.
         wr_dmac = Cat(self.wr_data0, self.wr_data1[0:16])
         wr_smac = Cat(self.wr_data1[16:32], self.wr_data2)
@@ -118,17 +119,29 @@ class NexthopTable(LiteXModule):
                 lk.valid.eq(valid_q),
             ]
 
-        # 2 Egress MAC lookup ports (Rewriter 0 & Rewriter 1, 1-cycle synchronous read)
+        # 2 Egress MAC lookup ports (Rewriter 0 & Rewriter 1, 1-cycle synchronous read).
+        # Each egress arbiter has 2 sources; every source has its own MAC copy read at
+        # that source's head-frame nexthop id (idx0/idx1, straight from the packet
+        # buffer meta), and the arbiter's choice for this read (sel, the grant or the
+        # round-robin lookahead) is registered and picks the copy after the BSRAM. The
+        # arbitration decision thus never reaches a BSRAM address/enable pin.
         self.egress = []
         for i in range(2):
             eg = Record([
-                ('idx', addr_bits),
+                ('idx0', addr_bits),
+                ('idx1', addr_bits),
+                ('sel', 1),
                 ('dmac', 48),
                 ('smac', 48),
             ])
             self.egress.append(eg)
-            mac = bsram_read(f'rtr_nh_mac{i}', 96, wr_mac_word, eg.idx)
+            macs = [bsram_read(f'rtr_nh_mac{i}_{src}', 96, wr_mac_word, idx)
+                    for src, idx in enumerate((eg.idx0, eg.idx1))]
+            sel_q = Signal()
+            mac = Signal(96)
+            self.sync += sel_q.eq(eg.sel)
             self.comb += [
+                mac.eq(Mux(sel_q, macs[1], macs[0])),
                 eg.dmac.eq(mac[0:48]),
                 eg.smac.eq(mac[48:96]),
             ]

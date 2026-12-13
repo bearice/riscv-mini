@@ -21,7 +21,14 @@ from gateware.machines.mega138k_ae350.peripherals.router.priority import priorit
 
 
 class VIFTable(LiteXModule):
-    """Dual-port-readable 16-entry VIF CAM (0 BSRAM, combinational 2-pipe lookup)."""
+    """Dual-port-readable 16-entry VIF CAM (0 BSRAM, 2-pipe lookup).
+
+    The per-entry match vector is registered from the lookup inputs of the PREVIOUS
+    cycle; the priority select of the result is combinational from that register.
+    The caller must hold ``port``/``has_vlan``/``vlan_id`` for at least one cycle
+    before it samples the result (the router's parser latches them on beat 0 and
+    reads the result after the last beat, so this holds for frames of >= 2 beats).
+    """
 
     def __init__(self, n_entries=16, n_pipes=2):
         # Write interface (eth_xgmac domain, driven by APB table CDC)
@@ -52,19 +59,44 @@ class VIFTable(LiteXModule):
         e_l3_en = [Signal() for _ in range(n_entries)]
         e_mtu = [Signal(12) for _ in range(n_entries)]
 
+        # Writes are registered once before they land (WR_LATENCY, as in
+        # L3RouteTable): the one-hot row enables and the data are flops, so the
+        # snapshot below reads its old row through a flop-driven index.
+        self.WR_LATENCY = 1
+        we = Signal(n_entries)
+        wq_idx = Signal(max=n_entries)
+        wq_d0 = Signal(32)
+        wq_d1 = Signal(32)
+        self.sync += [
+            we.eq(Cat(*[self.wr_en & (self.wr_idx == i) for i in range(n_entries)])),
+            wq_idx.eq(self.wr_idx),
+            wq_d0.eq(self.wr_data0),
+            wq_d1.eq(self.wr_data1),
+        ]
         for i in range(n_entries):
             self.sync += [
-                If(self.wr_en & (self.wr_idx == i),
-                    e_valid[i].eq(self.wr_data0[0]),
-                    e_port[i].eq(self.wr_data0[1]),
-                    e_m_vlan[i].eq(self.wr_data0[2]),
-                    e_vid[i].eq(self.wr_data0[4:16]),
-                    e_vif[i].eq(self.wr_data0[16:24]),
-                    e_vrf[i].eq(self.wr_data0[24:28]),
-                    e_l3_en[i].eq(self.wr_data0[28]),
-                    e_mtu[i].eq(self.wr_data1[0:12]),
+                If(we[i],
+                    e_valid[i].eq(wq_d0[0]),
+                    e_port[i].eq(wq_d0[1]),
+                    e_m_vlan[i].eq(wq_d0[2]),
+                    e_vid[i].eq(wq_d0[4:16]),
+                    e_vif[i].eq(wq_d0[16:24]),
+                    e_vrf[i].eq(wq_d0[24:28]),
+                    e_l3_en[i].eq(wq_d0[28]),
+                    e_mtu[i].eq(wq_d1[0:12]),
                 ),
             ]
+
+        # A row rewritten on the edge that captures the match vector must still answer
+        # with its old payload in the next cycle, so the written row and its old payload
+        # are snapshotted (as in L3RouteTable).
+        pay = [Cat(e_vif[i], e_vrf[i], e_l3_en[i], e_mtu[i]) for i in range(n_entries)]
+        wr_oh = Signal(n_entries)
+        old_pay = Signal(25)
+        self.sync += [
+            wr_oh.eq(we),
+            old_pay.eq(Array(pay)[wq_idx]),
+        ]
 
         # Dual independent lookup ports (Pipe 0 and Pipe 1)
         self.lookups = []
@@ -81,15 +113,17 @@ class VIFTable(LiteXModule):
             ])
             self.lookups.append(lk)
 
-            matches = [
+            matches = Signal(n_entries)
+            self.sync += matches.eq(Cat(*[
                 e_valid[i]
                 & (e_port[i] == lk.port)
                 & (e_m_vlan[i] == lk.has_vlan)
                 & (~e_m_vlan[i] | (e_vid[i] == lk.vlan_id))
                 for i in range(n_entries)
-            ]
+            ]))
             hit_expr, sel = priority_select(
-                matches, [Cat(e_vif[i], e_vrf[i], e_l3_en[i], e_mtu[i]) for i in range(n_entries)])
+                [matches[i] for i in range(n_entries)],
+                [Mux(wr_oh[i], old_pay, pay[i]) for i in range(n_entries)])
             vif_expr = Mux(hit_expr, sel[0:8], 0)
             vrf_expr = Mux(hit_expr, sel[8:12], 0)
             l3_expr = hit_expr & sel[12]

@@ -363,6 +363,8 @@ class TestRouterPhase1(unittest.TestCase):
             yield dut.off.eq(off); yield dut.write.eq(0)
             yield dut.selected.eq(1); yield dut.commit.eq(0); yield
             self.assertEqual((yield dut.ok), 1, f'APB read rejected at 0x{off:x}')
+            for _ in range(dut.READ_LATENCY):   # registered two-level read mux
+                yield
             val = (yield dut.rdata)
             yield dut.selected.eq(0); yield
             return val
@@ -472,6 +474,141 @@ class TestRouterPhase1(unittest.TestCase):
             clocks={'sys': 20, 'ddr': 10, 'eth_xgmac': 13},
         )
 
+    def test_dma_reset_races_queued_tx(self):
+        """A software reset presented right after a TX doorbell must not let the
+        descriptor FSM launch between the reset's ok sample and its commit: either the
+        reset is rejected (busy) or the DMA is idle with empty rings afterwards."""
+        launched = []
+        for gap in range(6):
+            with self.subTest(gap=gap):
+                launched.append(self._dma_reset_race(gap))
+        # The sweep must include alignments where the reset is rejected because the
+        # FSM already launched, i.e. it really exercises the race window.
+        self.assertIn(False, launched)
+
+    def _dma_reset_race(self, gap):
+        dut = RouterTop(ram_bytes=1 << 24, min_address=0x100000, buf_depth_beats=256)
+        res = {}
+
+        def apb_write(off, val):
+            # Fabric timing: selected for the ok-sample cycle and the commit cycle.
+            yield dut.off.eq(off); yield dut.wdata.eq(val); yield dut.write.eq(1)
+            yield dut.selected.eq(1); yield dut.commit.eq(0); yield
+            ok = (yield dut.ok)
+            yield dut.commit.eq(1); yield
+            yield dut.selected.eq(0); yield dut.commit.eq(0); yield dut.write.eq(0)
+            return ok
+
+        @passive
+        def ddr_idle():
+            ui = dut.memory.ui
+            yield ui.cmd_ready.eq(0)
+            while True:
+                yield
+
+        def main_gen():
+            for _ in range(32):                    # let the xgmac lock-hold stretch expire
+                yield
+            for off, val in ((0x88, 0x100000), (0x8C, 0x101000), (0x90, 3), (0x80, 1)):
+                self.assertEqual((yield from apb_write(off, val)), 1, hex(off))
+            yield
+            self.assertEqual((yield from apb_write(0x94, 1)), 1)   # doorbell: one TX queued
+            for _ in range(gap):
+                yield
+            ok = yield from apb_write(0x80, 2)     # software reset
+            for _ in range(4):
+                yield
+            res.update(ok=ok, busy=(yield dut.dma.busy), idle=(yield idle))
+
+        idle = dut.dma.fsm.ongoing('IDLE')
+        _sim(dut, {'sys': main_gen(), 'ddr': ddr_idle()}, clocks={'sys': 20, 'ddr': 10, 'eth_xgmac': 13})
+        if res["ok"]:
+            self.assertTrue(res['idle'] and not res['busy'],
+                            f'reset accepted but DMA left busy (gap={gap}): {res}')
+        else:
+            self.assertTrue(res['busy'], f'reset rejected while DMA idle (gap={gap}): {res}')
+        return res['ok']
+
+    def test_dma_rx_drop_count_on_reset(self):
+        """A punt frame aborted by a CDC (lock loss) or software reset is counted in
+        rx_drops at the reset, exactly once: its residue (through its last) adds
+        nothing, and a later complete discarded frame counts once more."""
+        for mode in ('cdc', 'sw'):
+            with self.subTest(mode=mode):
+                self.assertEqual(self._dma_rx_drop_count(mode), [1, 1, 2])
+
+    def _dma_rx_drop_count(self, mode):
+        from gateware.machines.mega138k_ae350.peripherals.router.router_dma import RouterDMA
+        dut = RouterDMA(ram_bytes=1 << 24, min_address=0x100000)
+        counts = []
+        state = {'phase': 0}
+
+        def send(n, last):
+            for i in range(n):
+                yield dut.punt_sink.valid.eq(1)
+                yield dut.punt_sink.data.eq(0x1000 + i)
+                yield dut.punt_sink.keep.eq(0xffff)
+                yield dut.punt_sink.last.eq(last and i == n - 1)
+                yield
+                while not (yield dut.punt_sink.ready):
+                    yield
+            yield dut.punt_sink.valid.eq(0); yield dut.punt_sink.last.eq(0)
+
+        def xgmac_gen():
+            yield from send(3, False)            # open frame (DMA disabled: discarded)
+            state['phase'] = 1
+            while state['phase'] != 2:
+                yield
+            yield from send(2, True)             # residue through its last
+            for _ in range(40):
+                yield
+            state['phase'] = 3
+            while state['phase'] != 4:
+                yield
+            yield from send(3, True)             # a complete (discarded) frame
+            for _ in range(40):
+                yield
+            state['phase'] = 5
+
+        def sys_gen():
+            for _ in range(32):                  # lock-hold stretch
+                yield
+            while state['phase'] != 1:
+                yield
+            for _ in range(30):                  # beats cross the CDC FIFO
+                yield
+            if mode == 'cdc':
+                yield dut.xgmac_lock_sys.eq(0)
+                for _ in range(4):
+                    yield
+                counts.append((yield dut.rx_drops))
+                yield dut.xgmac_lock_sys.eq(1)
+                for _ in range(16):
+                    yield
+            else:
+                yield dut.off.eq(0x80); yield dut.wdata.eq(2); yield dut.write.eq(1)
+                yield dut.selected.eq(1); yield
+                self.assertEqual((yield dut.ok), 1)
+                yield dut.commit.eq(1); yield
+                yield dut.selected.eq(0); yield dut.commit.eq(0); yield dut.write.eq(0)
+                yield
+                yield                                # rx_drops lags its pulses by a cycle
+                counts.append((yield dut.rx_drops))
+            state['phase'] = 2
+            while state['phase'] != 3:
+                yield
+            counts.append((yield dut.rx_drops))
+            state['phase'] = 4
+            while state['phase'] != 5:
+                yield
+            for _ in range(20):
+                yield
+            counts.append((yield dut.rx_drops))
+
+        _sim(dut, {'sys': sys_gen(), 'eth_xgmac': xgmac_gen()},
+             clocks={'sys': 20, 'ddr': 10, 'eth_xgmac': 13})
+        return counts
+
     def test_rewriter_mac_ttl_vlan_csum(self):
         new_dmac = b'\xde\xad\xbe\xef\x00\x01'
         new_smac = b'\xca\xfe\xba\xbe\x00\x02'
@@ -569,6 +706,8 @@ class TestRouterPhase1(unittest.TestCase):
             yield dut.commit.eq(0)
             yield
             self.assertEqual((yield dut.ok), 1, f'APB read rejected at 0x{off:x}')
+            for _ in range(dut.READ_LATENCY):   # registered two-level read mux
+                yield
             val = (yield dut.rdata)
             yield dut.selected.eq(0)
             yield

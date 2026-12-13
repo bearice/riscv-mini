@@ -11,6 +11,9 @@ Supports:
 - 32-bit folded 5-tuple hash covering both IPv4 and IPv6
 - Broadcast/multicast destination MAC detection (for L2/ARP punt policy)
 """
+from functools import reduce
+from operator import or_
+
 from migen import *
 from litex.gen import LiteXModule
 from litex.soc.interconnect import stream
@@ -81,15 +84,17 @@ class PacketParser(LiteXModule):
         fire = Signal()
         self.comb += fire.eq(self.snoop_valid & self.snoop_ready)
 
-        # Fast 4-bit chunked popcount for unary keep (same low-LUT pattern as XGMAC128TX)
-        keep_nibs = [Signal(3) for _ in range(4)]
+        # keep is unary (contiguous from byte 0), so its byte count is a thermometer-to-binary
+        # decode: each output bit is an OR of edge terms k[i] & ~k[j], one or two LUT levels
+        # instead of an adder tree in front of the length accumulator.
+        k = self.snoop_keep
+        def _edge(i):
+            return k[i] & ~k[i + 1] if i < 15 else k[15]
         keep_bytes = Signal(5)
-        for k in range(4):
-            self.comb += keep_nibs[k].eq(
-                self.snoop_keep[4 * k + 0] + self.snoop_keep[4 * k + 1]
-                + self.snoop_keep[4 * k + 2] + self.snoop_keep[4 * k + 3]
-            )
-        self.comb += keep_bytes.eq((keep_nibs[0] + keep_nibs[1]) + (keep_nibs[2] + keep_nibs[3]))
+        self.comb += keep_bytes.eq(Cat(*[
+            reduce(or_, [_edge(i) for i in range(16) if ((i + 1) >> bit) & 1])
+            for bit in range(5)
+        ]))
 
         beat = Signal(3)  # saturates at 4
         byte_acc = Signal(12)
@@ -99,6 +104,11 @@ class PacketParser(LiteXModule):
         r_dmac = Signal(48)
         r_v6_dst_hi64 = Signal(64)
         r_v6_tmp48 = Signal(48)
+        # IPv6 tagged/untagged flags latched with r_l3_type (beat 0, or beat 1 behind a
+        # VLAN tag), so
+        # the beat-2/3 capture enables (64-bit IPv6 dst) decode from a single flop.
+        r_v6_untag = Signal()
+        r_v6_tag = Signal()
         r_has_vlan = Signal()
         r_vlan_id = Signal(12)
         r_ethertype = Signal(16)
@@ -171,7 +181,14 @@ class PacketParser(LiteXModule):
 
         # IPv4 header checksum partial sums per beat (header = 10 BE16 words)
         def _wsum(offs):
-            return sum((_be16(d, o) for o in offs), Constant(0, 20))
+            # Balanced adder tree (log2 depth); sum() would build a linear chain.
+            terms = [_be16(d, o) for o in offs]
+            while len(terms) > 1:
+                nxt = [terms[k] + terms[k + 1] for k in range(0, len(terms) - 1, 2)]
+                if len(terms) % 2:
+                    nxt.append(terms[-1])
+                terms = nxt
+            return terms[0]
         b1_sum_untag = Signal(20)   # beat1 bytes 16..31 = header words 1..8
         b1_sum_tag = Signal(20)     # beat1 bytes 18..31 = header words 0..6
         b2_sum_untag = Signal(20)   # beat2 bytes 32..33 = header word 9
@@ -280,6 +297,8 @@ class PacketParser(LiteXModule):
                     r_v6_dst_hi64.eq(0),
                     r_v6_tmp48.eq(0),
                     r_has_vlan.eq(b0_is_vlan),
+                    r_v6_untag.eq(~b0_is_vlan & (b0_l3_type == L3_IPV6)),
+                    r_v6_tag.eq(b0_is_vlan & (b0_l3_type == L3_IPV6)),
                     r_vlan_id.eq(Mux(b0_is_vlan, b0_vlan_id, 0)),
                     r_ethertype.eq(Mux(b0_is_vlan, 0, b0_tpid)),
                     r_l3_type.eq(b0_l3_type),
@@ -311,6 +330,7 @@ class PacketParser(LiteXModule):
                     If(r_has_vlan,
                         r_ethertype.eq(b1_vlan_et),
                         r_l3_type.eq(b1_vlan_l3),
+                        r_v6_tag.eq(b1_vlan_l3 == L3_IPV6),
                         r_ip_ver.eq(d[8 * 2 + 4:8 * 3]),
                         r_ihl_raw.eq(d[8 * 2:8 * 2 + 4]),
                         r_ip_sum.eq(b1_sum_tag),
@@ -392,12 +412,16 @@ class PacketParser(LiteXModule):
                                 ),
                             ),
                         ),
-                    ).Elif(~r_has_vlan & (r_l3_type == L3_IPV6),
+                    ),
+                    # IPv6 is exclusive with the IPv4 cases above (same l3_type/VLAN decode);
+                    # independent Ifs keep the IPv4/L4 conditions off the IPv6 register enables.
+                    If(r_v6_untag,
                         # Untagged IPv6: SrcIP[47:0] @ 32..37 (off 0..5), DstIP[127:64] @ 38..45 (off 6..13)
                         r_src_ip.eq(_be32(d, 2)),
                         r_v6_dst_hi64.eq(Cat(_be32(d, 10), _be32(d, 6))),
                         r_v6_hash.eq(r_v6_hash ^ _be32(d, 0) ^ _be32(d, 6) ^ _be32(d, 10) ^ Cat(_be16(d, 14), Constant(0, 16))),
-                    ).Elif(r_has_vlan & (r_l3_type == L3_IPV6),
+                    ),
+                    If(r_v6_tag,
                         # Tagged IPv6: SrcIP[79:0] @ 32..41 (off 0..9), DstIP[127:80] @ 42..47 (off 10..15)
                         r_src_ip.eq(_be32(d, 6)),
                         r_v6_tmp48.eq(Cat(_be16(d, 14), _be32(d, 10))),
@@ -410,7 +434,10 @@ class PacketParser(LiteXModule):
                     If(r_has_vlan & (r_l3_type == L3_IPV4) & (r_ipv4_ihl_bytes == 20) & (r_l4_proto == 6),
                         # Tagged IPv4 TCP flags @ byte 51 (off 3)
                         r_tcp_flags.eq(d[8 * 3:8 * 3 + 6]),
-                    ).Elif(~r_has_vlan & (r_l3_type == L3_IPV6),
+                    ),
+                    # IPv6 is exclusive with the IPv4 cases above (same l3_type/VLAN decode);
+                    # independent Ifs keep the IPv4/L4 conditions off the IPv6 register enables.
+                    If(r_v6_untag,
                         # Untagged IPv6: DstIP[47:0] @ 48..53 (off 0..5), L4 @ 54..57 (off 6..9)
                         r_dst_ip.eq(_be32(d, 2)),
                         r_v6_hash.eq(r_v6_hash ^ _be32(d, 0)),
@@ -421,7 +448,8 @@ class PacketParser(LiteXModule):
                                 r_tunnel_type.eq(TUN_VXLAN),
                             ),
                         ),
-                    ).Elif(r_has_vlan & (r_l3_type == L3_IPV6),
+                    ),
+                    If(r_v6_tag,
                         # Tagged IPv6: DstIP[79:64] @ 48..49 (off 0..1), DstIP[63:0] @ 50..57, L4 @ 58..61
                         r_v6_dst_hi64.eq(Cat(_be16(d, 0), r_v6_tmp48)),
                         r_dst_ip.eq(_be32(d, 6)),

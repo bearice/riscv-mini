@@ -18,6 +18,7 @@ from litex.gen import LiteXModule
 from litex.soc.interconnect import stream
 
 from gateware.machines.mega138k_ae350.peripherals.ethernet_dma import EthernetDDRPort
+from gateware.machines.mega138k_ae350.sd_cdc import name_memory
 from gateware.machines.mega138k_ae350.peripherals.xgmac128 import mac128_layout
 from gateware.machines.mega138k_ae350.peripherals.router.layout import (
     pack_dma_header,
@@ -45,7 +46,7 @@ class RouterDMA(LiteXModule):
         self.xgmac_lock_sys = Signal(reset=1)
 
         # DDR3 arbiter port (ddr domain)
-        self.memory = EthernetDDRPort()
+        self.memory = EthernetDDRPort(name='rtr')
         q = self.memory.requests.sink
         r = self.memory.responses.source
 
@@ -91,6 +92,15 @@ class RouterDMA(LiteXModule):
             )
         )
         self.submodules.punt_cdc = punt_cdc
+        name_memory(punt_cdc, 'rtr_punt_cdc')
+        name_memory(inject_cdc, 'rtr_inject_cdc')
+        # 2-entry eth_xgmac FIFO between the header prepender and the CDC FIFO: the
+        # punt ready (which fans back through the egress arbiter into the PacketBuffer
+        # skid) then comes from a local level register instead of the AsyncFIFO's
+        # cross-domain Gray-pointer compare.
+        punt_q = ClockDomainsRenamer('eth_xgmac')(stream.SyncFIFO(mac128_layout(), 2))
+        self.submodules.punt_q = punt_q
+        self.comb += punt_q.source.connect(punt_cdc.sink)
         self.submodules.inject_cdc = inject_cdc
         self.comb += [
             punt_cdc.reset_sys.eq(cdc_rst_sys),
@@ -106,30 +116,30 @@ class RouterDMA(LiteXModule):
 
         self.comb += [
             If(~punt_hdr_sent,
-                punt_cdc.sink.valid.eq(self.punt_sink.valid),
-                punt_cdc.sink.data.eq(punt_hdr_word),
-                punt_cdc.sink.keep.eq(0xFFFF),
-                punt_cdc.sink.first.eq(1),
-                punt_cdc.sink.last.eq(0),
-                punt_cdc.sink.error.eq(0),
+                punt_q.sink.valid.eq(self.punt_sink.valid),
+                punt_q.sink.data.eq(punt_hdr_word),
+                punt_q.sink.keep.eq(0xFFFF),
+                punt_q.sink.first.eq(1),
+                punt_q.sink.last.eq(0),
+                punt_q.sink.error.eq(0),
                 self.punt_sink.ready.eq(0),
             ).Else(
-                punt_cdc.sink.valid.eq(self.punt_sink.valid),
-                punt_cdc.sink.data.eq(self.punt_sink.data),
-                punt_cdc.sink.keep.eq(self.punt_sink.keep),
-                punt_cdc.sink.first.eq(0),
-                punt_cdc.sink.last.eq(self.punt_sink.last),
-                punt_cdc.sink.error.eq(self.punt_sink.error),
-                self.punt_sink.ready.eq(punt_cdc.sink.ready),
+                punt_q.sink.valid.eq(self.punt_sink.valid),
+                punt_q.sink.data.eq(self.punt_sink.data),
+                punt_q.sink.keep.eq(self.punt_sink.keep),
+                punt_q.sink.first.eq(0),
+                punt_q.sink.last.eq(self.punt_sink.last),
+                punt_q.sink.error.eq(self.punt_sink.error),
+                self.punt_sink.ready.eq(punt_q.sink.ready),
             )
         ]
         self.sync.eth_xgmac += [
             If(~punt_hdr_sent,
-                If(self.punt_sink.valid & punt_cdc.sink.ready,
+                If(self.punt_sink.valid & punt_q.sink.ready,
                     punt_hdr_sent.eq(1),
                 ),
             ).Else(
-                If(self.punt_sink.valid & punt_cdc.sink.ready & self.punt_sink.last,
+                If(self.punt_sink.valid & punt_q.sink.ready & self.punt_sink.last,
                     punt_hdr_sent.eq(0),
                 ),
             ),
@@ -240,24 +250,37 @@ class RouterDMA(LiteXModule):
         rx_first = Signal(reset=1)
         rx_release = Signal()
 
-        rx_src = punt_cdc.source
-        rx_keep_nibs = [Signal(3) for _ in range(4)]
+        # The CDC FIFO output (BSRAM) is registered once before it drives the byte count,
+        # the MTU compare and the rx_buf write enable. The FIFO is always drained
+        # (ready=1), so the stage is a plain delay line.
+        rx_src = stream.Endpoint(mac128_layout())
+        self.comb += punt_cdc.source.ready.eq(1)
+        self.sync += [
+            rx_src.valid.eq(punt_cdc.source.valid & ~cdc_rst_sys),
+            rx_src.payload.eq(punt_cdc.source.payload),
+            rx_src.first.eq(punt_cdc.source.first),
+            rx_src.last.eq(punt_cdc.source.last),
+        ]
+        # keep is unary: thermometer-to-binary byte count (see PacketParser)
         rx_keep_bytes = Signal(5)
-        for k in range(4):
-            self.comb += rx_keep_nibs[k].eq(
-                rx_src.keep[4 * k + 0] + rx_src.keep[4 * k + 1]
-                + rx_src.keep[4 * k + 2] + rx_src.keep[4 * k + 3]
-            )
-        self.comb += rx_keep_bytes.eq((rx_keep_nibs[0] + rx_keep_nibs[1]) + (rx_keep_nibs[2] + rx_keep_nibs[3]))
+        def _edge(i):
+            return rx_src.keep[i] & ~rx_src.keep[i + 1] if i < 15 else rx_src.keep[15]
+        self.comb += rx_keep_bytes.eq(Cat(*[
+            reduce(or_, [_edge(i) for i in range(16) if ((i + 1) >> bit) & 1])
+            for bit in range(5)
+        ]))
 
         rx_discard = Signal()
         rx_frame_end = Signal(12)
         eff_enabled = Signal()
         self.comb += [
             eff_enabled.eq(enabled & ~cdc_rst_sys),
-            rx_src.ready.eq(1),
-            rx_discard.eq(Mux(rx_first, rx_pending | ~eff_enabled | (fault != 0), rx_drop)),
-            rx_frame_end.eq(Mux(rx_first, rx_keep_bytes, rx_bytes_acc + rx_keep_bytes)),
+            # A frame starts on the beat marked first (the prepended header beat), not
+            # on whatever follows a last: a frame cut by a CDC reset or a software
+            # reset leaves orphan beats (first=0 while rx_first) that are dropped, and
+            # a first beat always restarts assembly, so frames never merge.
+            rx_discard.eq(Mux(rx_src.first, rx_pending | ~eff_enabled | (fault != 0), rx_drop | rx_first)),
+            rx_frame_end.eq(Mux(rx_src.first, rx_keep_bytes, rx_bytes_acc + rx_keep_bytes)),
         ]
 
         rx_mem = Memory(128, 128, name='router_dma_rx_buf')
@@ -267,19 +290,59 @@ class RouterDMA(LiteXModule):
         self.specials += rx_wr, rx_rd
 
         self.comb += [
-            rx_wr.adr.eq(Mux(rx_first, 0, rx_beat_idx)),
+            rx_wr.adr.eq(Mux(rx_src.first, 0, rx_beat_idx)),
             rx_wr.dat_w.eq(rx_src.data),
             rx_wr.we.eq(rx_src.valid & ~rx_discard & (rx_frame_end <= self.mtu)),
         ]
 
+        # rx_drops has one incrementer fed by every drop source, so two drops in one
+        # cycle (a cut frame and a dropped single-beat frame, or an RX drop and an FSM
+        # drop) are both counted. Each frame is counted exactly once: at its last
+        # (discarded/orphan/oversize/error), when a first beat cuts it open, when a
+        # software reset withdraws it after it was published, or when a CDC/software
+        # reset aborts it while open (drop_abort, at the reset itself so the count does
+        # not wait for traffic; rx_counted then keeps its residue from counting again).
+        # A last staged in the first CDC reset cycle is dropped, never published.
+        drop_cut = Signal()
+        drop_last = Signal()
+        drop_fsm = Signal()
+        drop_reset = Signal()
+        drop_abort = Signal()
+        rx_counted = Signal()  # the open frame was already counted by drop_abort
+        old_counted = Signal()  # rx_counted applies to this beat (not a new first)
+        reset_cmd = Signal()  # driven with the CSR logic below
+        rx_publish = Signal()
+        rx_open_after = Signal()  # a frame is still open after this cycle's beat
+        self.comb += [
+            rx_open_after.eq(Mux(rx_src.valid, ~rx_src.last, ~rx_first)),
+            # a software reset withdraws a frame published this cycle or still pending
+            drop_reset.eq(reset_cmd & (rx_publish | rx_pending)),
+            old_counted.eq(rx_counted & ~rx_src.first),
+            drop_cut.eq(rx_src.valid & rx_src.first & ~rx_first & ~rx_counted),
+            drop_last.eq(rx_src.valid & rx_src.last &
+                         (rx_discard | (rx_frame_end > self.mtu) | rx_src.error | cdc_rst_sys)),
+            rx_publish.eq(rx_src.valid & rx_src.last & ~drop_last),
+            # the frame left open by this cycle is aborted; count it unless it is the
+            # already-counted one (a new first beat opens a fresh frame)
+            drop_abort.eq((cdc_rst_sys | reset_cmd) & rx_open_after &
+                          ~(rx_counted & ~(rx_src.valid & rx_src.first))),
+        ]
+        # The pulse sum is registered before the 32-bit add (the counter lags one
+        # cycle), so the CDC-reset / lock-hold decode never reaches the carry chain.
+        drop_inc = Signal(3)
+        self.sync += [
+            drop_inc.eq(drop_cut + (drop_last & ~old_counted) + drop_fsm + drop_reset + drop_abort),
+            self.rx_drops.eq(self.rx_drops + drop_inc),
+        ]
         self.sync += [
             If(rx_release, rx_pending.eq(0)),
             If(rx_src.valid,
-                If(rx_first,
+                If(rx_src.first,
                     rx_drop.eq(rx_pending | ~eff_enabled | (fault != 0)),
                     rx_beat_idx.eq(1),
                     rx_bytes_acc.eq(rx_keep_bytes),
                 ).Else(
+                    If(rx_first, rx_drop.eq(1)),  # orphan beats: drop through their last
                     If(rx_beat_idx < 127,
                         rx_beat_idx.eq(rx_beat_idx + 1),
                     ),
@@ -288,14 +351,14 @@ class RouterDMA(LiteXModule):
                     ),
                 ),
                 rx_first.eq(0),
+                If(rx_src.first, rx_counted.eq(0)),
                 If(rx_src.last,
                     rx_first.eq(1),
+                    rx_counted.eq(0),
                     rx_beat_idx.eq(0),
                     rx_bytes_acc.eq(0),
                     rx_drop.eq(0),
-                    If(rx_discard | (rx_frame_end > self.mtu) | rx_src.error,
-                        self.rx_drops.eq(self.rx_drops + 1),
-                    ).Else(
+                    If(rx_publish,
                         rx_pending.eq(1),
                         rx_length.eq(rx_frame_end),
                     ),
@@ -317,11 +380,16 @@ class RouterDMA(LiteXModule):
         # Software reset requires ~self.busy (never aborts in-flight DDR requests
         # or causes one-sided CDC resets). Only PLL unlock (cdc_rst_sys) aborts
         # TX_PUSH cleanly while simultaneously resetting both sides of the CDC.
-        reset_cmd = Signal()
+        ok_q = Signal()  # self.ok sampled the cycle before commit (see writes below)
         irq_clear = Signal(3)
         self.comb += [
             self.irq.eq((irq_pending & irq_enable) != 0),
-            reset_cmd.eq(self.selected & self.commit & self.write & (self.off == 0x80) & self.wdata[1] & ~self.busy),
+            # Admitted on ok_q like every other write, so it agrees with the APB
+            # response (sampled the cycle before commit). Neither side can go busy
+            # between that sample and the commit unnoticed: the descriptor FSM stays in
+            # IDLE while any write is presented (selected spans exactly the sample and
+            # commit cycles), and RX assembly resynchronizes on first.
+            reset_cmd.eq(self.selected & self.commit & ok_q & self.write & (self.off == 0x80) & self.wdata[1]),
             irq_clear.eq(Mux(self.selected & self.commit & self.write & (self.off == 0xA4), self.wdata[:3], 0)),
         ]
         self.sync += irq_pending.eq((irq_pending & ~irq_clear) | event)
@@ -383,7 +451,6 @@ class RouterDMA(LiteXModule):
             }),
         ]
 
-        ok_q = Signal()
         self.sync += [
             ok_q.eq(self.ok),
             If(self.selected & self.commit & ok_q & self.write,
@@ -397,10 +464,16 @@ class RouterDMA(LiteXModule):
                     0xA8: irq_enable.eq(self.wdata[:3]),
                 }),
             ),
+            # CDC reset (PLL relock) or software reset: a frame still open after this
+            # cycle's beat is put in drop-through mode rather than restarted, and is
+            # counted now (drop_abort). Its residue is discarded through its last, or
+            # cut by the next first beat, without counting it again (rx_counted).
+            If((cdc_rst_sys | reset_cmd) & rx_open_after,
+                rx_first.eq(0), rx_drop.eq(1), rx_counted.eq(1),
+            ),
             If(reset_cmd,
                 txprod.eq(0), txcons.eq(0), rxprod.eq(0), rxcons.eq(0),
-                fault.eq(0), rx_first.eq(1), rx_beat_idx.eq(0),
-                rx_bytes_acc.eq(0), rx_drop.eq(0), rx_pending.eq(0),
+                fault.eq(0), rx_pending.eq(0),
             ),
         ]
 
@@ -455,21 +528,43 @@ class RouterDMA(LiteXModule):
             inject_cdc.sink.error.eq(0),
         ]
 
+        # The wide terms of the IDLE decision (32-bit ring compares and descriptor address
+        # adds) are registered. They only change through this FSM's own actions or a CSR
+        # write, so IDLE acts only when the previous cycle was an IDLE cycle with neither:
+        # the registered values then match the live ones. Single-bit inputs stay live.
+        avail_rx_q = Signal()
+        tx_work_q = Signal()
+        rx_da_q = Signal(32)
+        tx_da_q = Signal(32)
+        idle_act = Signal()
+        fresh = Signal()
+        self.sync += [
+            avail_rx_q.eq(available_rx),
+            tx_work_q.eq(txprod != txcons),
+            rx_da_q.eq(rxbase + ((rxprod & mask) << 5)),
+            tx_da_q.eq(txbase + ((txcons & mask) << 5)),
+            fresh.eq(f.ongoing('IDLE') & ~idle_act & ~(self.selected & self.commit & self.write)),
+        ]
         f.act('IDLE',
-            If(rx_pending & (~available_rx | (fault != 0)),
+            If(~fresh | (self.selected & self.write),
+            ).Elif(rx_pending & (~avail_rx_q | (fault != 0)),
+                idle_act.eq(1),
                 rx_release.eq(1),
-                NextValue(self.rx_drops, self.rx_drops + 1),
+                drop_fsm.eq(1),
             ).Elif(rx_pending & (last_rx == 0),
+                idle_act.eq(1),
                 NextValue(is_rx, 1), NextValue(last_rx, 1),
-                NextValue(descaddr, rxbase + ((rxprod & mask) << 5)),
+                NextValue(descaddr, rx_da_q),
                 NextState('DESC_ADDR'),
-            ).Elif(eff_enabled & (fault == 0) & (txprod != txcons),
+            ).Elif(eff_enabled & (fault == 0) & tx_work_q,
+                idle_act.eq(1),
                 NextValue(is_rx, 0), NextValue(last_rx, 0),
-                NextValue(descaddr, txbase + ((txcons & mask) << 5)),
+                NextValue(descaddr, tx_da_q),
                 NextState('DESC_ADDR'),
             ).Elif(rx_pending,
+                idle_act.eq(1),
                 NextValue(is_rx, 1), NextValue(last_rx, 1),
-                NextValue(descaddr, rxbase + ((rxprod & mask) << 5)),
+                NextValue(descaddr, rx_da_q),
                 NextState('DESC_ADDR'),
             ),
         )
@@ -492,7 +587,7 @@ class RouterDMA(LiteXModule):
             If(~flags[31],
                 event.eq(4),
                 NextValue(fault, 2),
-                If(is_rx, rx_release.eq(1), NextValue(self.rx_drops, self.rx_drops + 1)),
+                If(is_rx, rx_release.eq(1), drop_fsm.eq(1)),
                 NextState('IDLE'),
             ).Else(
                 NextValue(desc_err, ~valid_buffer | Mux(

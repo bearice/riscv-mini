@@ -77,24 +77,19 @@ def crc32_step_expr(crc_in, data_in, n_bytes):
 
 
 def crc32_stage1_hi(module, crc_in, data_in, length_hi):
-    """Stage 1 of pipelined variable CRC-32: advance by 8B (bit 3) and 4B (bit 2).
+    """Stage 1 of pipelined variable CRC-32: advance by 0/4/8/12 bytes.
 
-    ``length_hi`` is 2 bits: ``length[2:4]`` (bit 1 = +8B, bit 0 = +4B).
+    ``length_hi`` is 2 bits: ``length[2:4]`` (advance by ``4 * length_hi`` bytes).
+    The four candidates are independent flat XOR trees selected by one 4:1 mux,
+    instead of two chained 8B/4B steps.
     Returns ``(crc_mid, data_rem_32b)`` for Stage 2 (2B -> 1B).
     """
-    c8 = Signal(32)
-    c_a = Signal(32)
-    d_a = Signal(64)
-    c4 = Signal(32)
     c_b = Signal(32)
     d_b = Signal(32)
+    cands = [crc_in] + [crc32_step_expr(crc_in, data_in[:32 * n], 4 * n) for n in (1, 2, 3)]
     module.comb += [
-        c8.eq(crc32_step_expr(crc_in, data_in[:64], 8)),
-        c_a.eq(Mux(length_hi[1], c8, crc_in)),
-        d_a.eq(Mux(length_hi[1], data_in[64:128], data_in[:64])),
-        c4.eq(crc32_step_expr(c_a, d_a[:32], 4)),
-        c_b.eq(Mux(length_hi[0], c4, c_a)),
-        d_b.eq(Mux(length_hi[0], d_a[32:64], d_a[:32])),
+        Case(length_hi, {n: [c_b.eq(cands[n]), d_b.eq(data_in[32 * n:32 * n + 32])]
+                         for n in range(4)}),
     ]
     return c_b, d_b
 
@@ -136,7 +131,11 @@ class XGMIIGearbox64to128(LiteXModule):
     def __init__(self, xgmii_domain="xgmii", mac_domain="mac"):
         self.rx64_d = Signal(64)
         self.rx64_c = Signal(8)
-        self.tx64_d = Signal(64, reset=0x0707070707070707)
+        # Data registers carry no reset (only the control-lane registers reset to
+        # all-control): the xgmii reset otherwise fans out to every data flop. After
+        # reset release a beat of stale data with control set can at most produce
+        # one errored frame, which the MAC drops.
+        self.tx64_d = Signal(64, reset_less=True)
         self.tx64_c = Signal(8, reset=0xFF)
 
         self.rx128_d = Signal(128, reset=0x07070707070707070707070707070707)
@@ -163,22 +162,49 @@ class XGMIIGearbox64to128(LiteXModule):
             phase[k].attr.update({("syn_preserve", 1), ("syn_keep", 1)})
             sync_fast += phase[k].eq(~(slow_tog ^ tog_d))
 
+        # Data registers carry no domain reset (it fanned out to every bit from one
+        # synchronizer FF). Instead each bank has a local registered clear, high
+        # during reset and the first cycle after it, that loads XGMII IDLE (0x07):
+        # the control registers reset to all-control, so data must read as IDLE
+        # until both have been reloaded, or a control lane could carry a random
+        # code (a false /S/ on RX, an error block on TX). It maps to the sync
+        # set/reset pins and fans out only within its bank.
+        IDLE64 = 0x0707070707070707
+        # One clear copy per 16 data bits (a single copy per bank failed timing).
+        clr_all = []
+        def _bank_clear(name, nbits):
+            copies = []
+            for k in range(nbits // 16):
+                c = Signal(reset=1, name=f"gb_clr_{name}_{k}")
+                c.attr.update({("syn_preserve", 1), ("syn_keep", 1)})
+                copies.append(c)
+            clr_all.extend(copies)
+            return copies
+        def _cleared(copies, value):
+            # 64-bit IDLE pattern / data, cleared per 16-bit slice
+            return Cat(*[Mux(copies[k % len(copies)], (IDLE64 >> (16 * (k % 4))) & 0xFFFF,
+                             value[16 * k:16 * (k + 1)]) for k in range(len(value) // 16)])
+        clr_rx_in, clr_rx_lo = _bank_clear("rx_in", 64), _bank_clear("rx_lo", 64)
+        clr_rx_pair_lo, clr_rx_pair_hi = _bank_clear("rx_pair_lo", 64), _bank_clear("rx_pair_hi", 64)
+        clr_tx_hi, clr_tx_pre, clr_tx_out = _bank_clear("tx_hi", 64), _bank_clear("tx_pre", 64), _bank_clear("tx_out", 64)
+        sync_fast += [c.eq(0) for c in clr_all]
+
         # 1-cycle input/output pipeline registers in xgmii_clk domain to break
         # long cross-chip routing hops between SerDes Quad 1 PCS and fabric MACs.
-        rx64_d_q = Signal(64, reset=0x0707070707070707)
+        rx64_d_q = Signal(64, reset_less=True)
         rx64_c_q = Signal(8, reset=0xFF)
         rx64_d_q.attr.add(("syn_preserve", 1))
         rx64_c_q.attr.add(("syn_preserve", 1))
         sync_fast += [
-            rx64_d_q.eq(self.rx64_d),
-            rx64_c_q.eq(self.rx64_c),
+            rx64_d_q.eq(_cleared(clr_rx_in, self.rx64_d)),
+            rx64_c_q.eq(Mux(clr_rx_in[0], 0xFF, self.rx64_c)),
         ]
 
         # RX: split into low/high halves with separate phase signals.
-        rx_lo_d = Signal(64, reset=0x0707070707070707)
+        rx_lo_d = Signal(64, reset_less=True)
         rx_lo_c = Signal(8, reset=0xFF)
-        rx_pair_lo_d = Signal(64, reset=0x0707070707070707)
-        rx_pair_hi_d = Signal(64, reset=0x0707070707070707)
+        rx_pair_lo_d = Signal(64, reset_less=True)
+        rx_pair_hi_d = Signal(64, reset_less=True)
         rx_pair_lo_c = Signal(8, reset=0xFF)
         rx_pair_hi_c = Signal(8, reset=0xFF)
         sync_fast += [
@@ -193,6 +219,12 @@ class XGMIIGearbox64to128(LiteXModule):
                 rx_pair_hi_d.eq(rx64_d_q),
                 rx_pair_hi_c.eq(rx64_c_q),
             ),
+            *[If(clr_rx_lo[k], rx_lo_d[16 * k:16 * (k + 1)].eq(0x0707)) for k in range(4)],
+            If(clr_rx_lo[0], rx_lo_c.eq(0xFF)),
+            If(clr_rx_pair_lo[0], rx_pair_lo_c.eq(0xFF)),
+            If(clr_rx_pair_hi[0], rx_pair_hi_c.eq(0xFF)),
+            *[If(clr_rx_pair_lo[k], rx_pair_lo_d[16 * k:16 * (k + 1)].eq(0x0707)) for k in range(4)],
+            *[If(clr_rx_pair_hi[k], rx_pair_hi_d[16 * k:16 * (k + 1)].eq(0x0707)) for k in range(4)],
         ]
         sync_slow += [
             self.rx128_d.eq(Cat(rx_pair_lo_d, rx_pair_hi_d)),
@@ -200,9 +232,9 @@ class XGMIIGearbox64to128(LiteXModule):
         ]
 
         # TX: separate phase signals for tx64_d/c and tx_hi_d/c + output pipe reg.
-        tx_hi_d = Signal(64, reset=0x0707070707070707)
+        tx_hi_d = Signal(64, reset_less=True)
         tx_hi_c = Signal(8, reset=0xFF)
-        tx64_d_pre = Signal(64, reset=0x0707070707070707)
+        tx64_d_pre = Signal(64, reset_less=True)
         tx64_c_pre = Signal(8, reset=0xFF)
         tx64_d_pre.attr.add(("syn_preserve", 1))
         tx64_c_pre.attr.add(("syn_preserve", 1))
@@ -220,6 +252,12 @@ class XGMIIGearbox64to128(LiteXModule):
             ),
             self.tx64_d.eq(tx64_d_pre),
             self.tx64_c.eq(tx64_c_pre),
+            *[If(clr_tx_hi[k], tx_hi_d[16 * k:16 * (k + 1)].eq(0x0707)) for k in range(4)],
+            If(clr_tx_hi[0], tx_hi_c.eq(0xFF)),
+            If(clr_tx_pre[0], tx64_c_pre.eq(0xFF)),
+            If(clr_tx_out[0], self.tx64_c.eq(0xFF)),
+            *[If(clr_tx_pre[k], tx64_d_pre[16 * k:16 * (k + 1)].eq(0x0707)) for k in range(4)],
+            *[If(clr_tx_out[k], self.tx64_d[16 * k:16 * (k + 1)].eq(0x0707)) for k in range(4)],
         ]
 
 
@@ -272,14 +310,24 @@ class XGMAC128RX(LiteXModule):
             3: [aln_d.eq(win_d[96:224]),  aln_c.eq(win_c[12:28])],
         })
 
-        is_term = [Signal() for _ in range(16)]
+        # /T/ is detected per raw lane before alignment (the previous beat's flags
+        # are registered), so the 4-way alignment selects 16 of 32 one-bit flags
+        # instead of muxing 128 data bits ahead of 16 byte compares.
+        cur_term = Signal(16)
+        prev_term = Signal(16)
+        self.comb += cur_term.eq(Cat(*[self.rxc[i] & (self.rxd[8 * i:8 * (i + 1)] == XGMII_TERM)
+                                       for i in range(16)]))
+        self.sync += prev_term.eq(cur_term)
+        win_term = Signal(32)
+        aln_term = Signal(16)
+        self.comb += [
+            win_term.eq(Cat(prev_term, cur_term)),
+            Case(shift_sel, {k: aln_term.eq(win_term[4 * k:4 * k + 16]) for k in range(4)}),
+        ]
+        is_term = [aln_term[i] for i in range(16)]
         is_ctrl_err = [Signal() for _ in range(16)]
         for i in range(16):
-            b = aln_d[8 * i:8 * (i + 1)]
-            self.comb += [
-                is_term[i].eq(aln_c[i] & (b == XGMII_TERM)),
-                is_ctrl_err[i].eq(aln_c[i] & (b != XGMII_TERM)),
-            ]
+            self.comb += is_ctrl_err[i].eq(aln_c[i] & ~aln_term[i])
 
         term_found = Signal()
         term_pos = Signal(4)
@@ -360,9 +408,10 @@ class XGMAC128RX(LiteXModule):
         # ------------------------------------------------------------------
         # Stage 2a: Full 16B CRC-32 update + tail 8B->4B CRC-32 (<= 6 LUT levels)
         # ------------------------------------------------------------------
+        # crc_reg is re-seeded whenever no frame continues into the next beat, so
+        # a first beat always sees 0xFFFFFFFF without a seed mux on s2_first.
         crc_reg = Signal(32, reset=0xFFFFFFFF)
-        crc_in = Signal(32)
-        self.comb += crc_in.eq(Mux(s2_first, Constant(0xFFFFFFFF, 32), crc_reg))
+        crc_in = crc_reg
 
         crc_full16 = crc32_step_expr(crc_in, s2_data, 16)
         crc_mid_hi, data_rem_32 = crc32_stage1_hi(self, crc_in, s2_data, s2_tpos[2:4])
@@ -394,6 +443,8 @@ class XGMAC128RX(LiteXModule):
             s3_data_rem.eq(data_rem_32),
             If(s2_valid & ~s2_term,
                 crc_reg.eq(crc_full16),
+            ).Else(
+                crc_reg.eq(0xFFFFFFFF),
             ),
         ]
 
@@ -551,6 +602,14 @@ class XGMAC128TX(LiteXModule):
         in_fsm = FSM(reset_state="IDLE")
         self.submodules.in_fsm = in_fsm
 
+        # Frame error (any beat with sink.error) accumulated alongside Stage 1. A
+        # frame marked bad upstream (RX CRC error, truncated by the RX frame FIFO)
+        # is sent with an inverted FCS so the link partner can never accept it.
+        s1_err = Signal()
+        self.sync += If(self.sink.valid & self.sink.ready,
+            s1_err.eq(self.sink.error | (s1_err & ~in_fsm.ongoing("IDLE"))),
+        )
+
         # Default: no Stage-1 beat emitted unless active state drives it.
         in_fsm.act("IDLE",
             self.sink.ready.eq(1),
@@ -655,9 +714,11 @@ class XGMAC128TX(LiteXModule):
         s2_crc_8 = Signal(32)
         s2_data_rem64 = Signal(64)
         s2_crc_full16 = Signal(32)
+        s2_err = Signal()
 
         self.sync += [
             s2_valid.eq(s1_valid),
+            s2_err.eq(s1_err),
             s2_first.eq(s1_first),
             s2_last.eq(s1_last),
             s2_data.eq(s1_data),
@@ -690,9 +751,11 @@ class XGMAC128TX(LiteXModule):
         s2b_crc_mid = Signal(32)
         s2b_data_rem = Signal(32)
         s2b_crc_full16 = Signal(32)
+        s2b_err = Signal()
 
         self.sync += [
             s2b_valid.eq(s2_valid),
+            s2b_err.eq(s2_err),
             s2b_first.eq(s2_first),
             s2b_last.eq(s2_last),
             s2b_data.eq(s2_data),
@@ -722,7 +785,8 @@ class XGMAC128TX(LiteXModule):
             s3_last.eq(s2b_last),
             s3_data.eq(s2b_data),
             s3_len.eq(s2b_len),
-            s3_fcs.eq(~crc_final),
+            # Good frame: FCS = ~CRC. Errored frame: FCS = CRC (always wrong).
+            s3_fcs.eq(Mux(s2b_err, crc_final, ~crc_final)),
         ]
 
         # ------------------------------------------------------------------
@@ -753,8 +817,13 @@ class XGMAC128TX(LiteXModule):
         idle_128d = Constant(0x07070707070707070707070707070707, 128)
         idle_16c = Constant(0xFFFF, 16)
 
+        # The byte counter adds a registered increment (one cycle late) so the
+        # 32-bit adder is not chained behind the s3_len framing decode.
+        tx_bytes_inc = Signal(5)
+        self.sync += self.tx_bytes.eq(self.tx_bytes + tx_bytes_inc)
         self.sync += [
             tail_pending.eq(0),
+            tx_bytes_inc.eq(0),
             If(tail_pending,
                 self.txd.eq(tail_d),
                 self.txc.eq(tail_c),
@@ -763,17 +832,17 @@ class XGMAC128TX(LiteXModule):
                     self.txd.eq(Cat(preamble_d, s3_data[:64])),
                     self.txc.eq(Cat(preamble_c, Constant(0, 8))),
                     rem_d.eq(s3_data[64:128]),
-                    self.tx_bytes.eq(self.tx_bytes + 16),
+                    tx_bytes_inc.eq(16),
                 ).Elif(~s3_last,
                     self.txd.eq(Cat(rem_d, s3_data[:64])),
                     self.txc.eq(0),
                     rem_d.eq(s3_data[64:128]),
-                    self.tx_bytes.eq(self.tx_bytes + 16),
+                    tx_bytes_inc.eq(16),
                 ).Else(
                     self.txd.eq(comb_d[:128]),
                     self.txc.eq(comb_c[:16]),
                     self.tx_frames.eq(self.tx_frames + 1),
-                    self.tx_bytes.eq(self.tx_bytes + s3_len + 4),
+                    tx_bytes_inc.eq(s3_len + 4),
                     If(s3_len > 3,
                         tail_pending.eq(1),
                         tail_d.eq(comb_d[128:256]),
@@ -783,6 +852,113 @@ class XGMAC128TX(LiteXModule):
             ).Else(
                 self.txd.eq(idle_128d),
                 self.txc.eq(idle_16c),
+            ),
+        ]
+
+
+class XGMAC128RxFrameFIFO(LiteXModule):
+    """Elastic RX buffer behind the non-stallable XGMAC128RX output.
+
+    ``sink.ready`` is always 1: the MAC cannot pause, so any downstream stall
+    (frame-locked ingress arbiter, CPU inject, peer TX FIFO) must be absorbed
+    here. Overflow is handled per frame, never per beat:
+      - a frame is admitted only if, at its first beat, it is guaranteed room
+        for ``reserve`` beats; otherwise the whole frame is dropped;
+      - an admitted frame that still meets a nearly full FIFO (longer than
+        ``reserve`` beats under a long stall) is truncated: the beat written is
+        marked ``last`` + ``error`` and the rest of the frame is dropped.
+    Downstream therefore never sees two frames merged or a frame without ``last``.
+    XGMAC128TX sends errored frames with an inverted FCS, so a truncated frame
+    looped back or cross-forwarded is never accepted on the wire.
+    """
+    def __init__(self, depth=256, reserve=128):
+        assert 2 < reserve < depth - 4
+        self.sink = stream.Endpoint(mac128_layout())
+        self.source = stream.Endpoint(mac128_layout())
+        self.dropped = Signal()     # pulses on the first beat of a dropped frame
+        self.truncated = Signal()   # pulses on the truncating beat
+
+        self.submodules.fifo = fifo = stream.SyncFIFO(mac128_layout(), depth, buffered=True)
+        in_frame = Signal()
+        dropping = Signal()
+        start = Signal()
+        admit = Signal()
+        accept = Signal()
+        truncate = Signal()
+        self.comb += [
+            self.sink.ready.eq(1),
+            start.eq(~in_frame),
+            # Admission leaves room for ``reserve`` beats below the truncation
+            # threshold (depth - 2), so frames up to ``reserve`` beats are never cut.
+            admit.eq(fifo.level <= depth - 2 - reserve),
+            accept.eq(Mux(start, admit, ~dropping)),
+            truncate.eq(accept & ~self.sink.last & (fifo.level >= depth - 2)),
+            fifo.sink.valid.eq(self.sink.valid & accept),
+            fifo.sink.data.eq(self.sink.data),
+            fifo.sink.keep.eq(self.sink.keep),
+            fifo.sink.first.eq(start),
+            fifo.sink.last.eq(self.sink.last | truncate),
+            fifo.sink.error.eq(self.sink.error | truncate),
+            fifo.source.connect(self.source),
+            self.dropped.eq(self.sink.valid & start & ~admit),
+            self.truncated.eq(self.sink.valid & truncate),
+        ]
+        self.sync += If(self.sink.valid,
+            in_frame.eq(~self.sink.last),
+            If(start,
+                dropping.eq(~admit),
+            ),
+            If(truncate,
+                dropping.eq(1),
+            ),
+        )
+
+
+class XGMAC128TxFrameFIFO(LiteXModule):
+    """Frame-level store-and-forward FIFO in front of XGMAC128TX.
+
+    XGMII has no way to pause inside a frame: XGMAC128TX emits idle on any
+    mid-frame ``valid`` bubble, which the link partner sees as a truncated
+    (fragment/CRC-error) frame. A frame is therefore released only once its last
+    beat is in the FIFO, so the MAC always reads it back-to-back. Frames longer
+    than ``depth - 8`` beats (never produced by this design) fall back to
+    cut-through instead of deadlocking.
+    """
+    def __init__(self, depth=256):
+        self.sink = stream.Endpoint(mac128_layout())
+        self.source = stream.Endpoint(mac128_layout())
+
+        self.submodules.fifo = fifo = stream.SyncFIFO(mac128_layout(), depth, buffered=True)
+        frames = Signal(max=depth + 2)
+        in_frame = Signal()
+        in_last = Signal()
+        out_fire = Signal()
+        gate = Signal()
+        frames_nz = Signal()
+        near_full = Signal()
+        self.comb += [
+            self.sink.connect(fifo.sink),
+            in_last.eq(self.sink.valid & self.sink.ready & self.sink.last),
+            gate.eq(in_frame | frames_nz | near_full),
+            self.source.valid.eq(fifo.source.valid & gate),
+            fifo.source.ready.eq(self.source.ready & gate),
+            self.source.data.eq(fifo.source.data),
+            self.source.keep.eq(fifo.source.keep),
+            self.source.error.eq(fifo.source.error),
+            self.source.first.eq(fifo.source.first),
+            self.source.last.eq(fifo.source.last),
+            out_fire.eq(self.source.valid & self.source.ready),
+        ]
+        # gate inputs are flops: frames_nz is exact (from the next count); near_full is
+        # one cycle late, which the 8-beat margin absorbs (the FIFO cannot fill first).
+        frames_next = Signal(max=depth + 2)
+        self.comb += frames_next.eq(frames + in_last - (out_fire & self.source.last))
+        self.sync += [
+            frames.eq(frames_next),
+            frames_nz.eq(frames_next != 0),
+            near_full.eq(fifo.level >= depth - 8),
+            If(out_fire,
+                in_frame.eq(~self.source.last),
             ),
         ]
 

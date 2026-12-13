@@ -23,6 +23,7 @@ from litex.soc.interconnect import stream
 
 from gateware.machines.mega138k_ae350.peripherals.xgmac128 import (
     XGMAC128,
+    XGMAC128RxFrameFIFO, XGMAC128TxFrameFIFO,
     XGMIIGearbox64to128,
     mac128_layout,
 )
@@ -216,10 +217,17 @@ class EthernetSFP10G(LiteXModule):
         # ---------------------------------------------------------------------
         self.gearboxes = []
         self.macs = []
+        self.tx_fifos = []
         self.rx_fifos = []
         loopback_mac = [Signal() for _ in range(2)]
+        # The synchronized mode bits select the 128-bit RX/TX muxes (fanout ~300).
+        # They are quasi-static, so one more register with a fanout cap lets
+        # synthesis replicate them next to the muxes.
+        cross_fwd_sync = Signal()
+        self.specials += MultiReg(cross_forward, cross_fwd_sync, 'eth_xgmac')
         cross_fwd_mac = Signal()
-        self.specials += MultiReg(cross_forward, cross_fwd_mac, 'eth_xgmac')
+        cross_fwd_mac.attr.add(('syn_maxfan', 16))
+        self.sync.eth_xgmac += cross_fwd_mac.eq(cross_fwd_sync)
 
         # External 128-bit AXI-Stream hooks for future router pipeline
         self.ext_tx = [stream.Endpoint(mac128_layout()) for _ in range(2)]
@@ -228,23 +236,36 @@ class EthernetSFP10G(LiteXModule):
         for idx in range(2):
             gb = XGMIIGearbox64to128(xgmii_domain='eth_xgmii', mac_domain='eth_xgmac')
             mac = ClockDomainsRenamer('eth_xgmac')(XGMAC128())
-            # 256-beat x 128-bit = 4 KiB per-port RX buffer + strictly registered
-            # PipeValid stage (no combinational bypass) to cut BSRAM DO path cleanly.
-            rx_fifo = ClockDomainsRenamer('eth_xgmac')(
-                stream.SyncFIFO(mac128_layout(), depth=256, buffered=True)
-            )
+            # The MAC RX cannot be stalled, but its consumers can (the router's
+            # frame-locked ingress arbiter, CPU inject, a full peer TX FIFO).
+            # 256-beat x 128-bit = 4 KiB per-port elastic buffer with per-frame
+            # admission, then a strictly registered PipeValid stage (no
+            # combinational bypass) to cut the BSRAM DO path cleanly.
+            rx_fifo = ClockDomainsRenamer('eth_xgmac')(XGMAC128RxFrameFIFO(depth=256, reserve=128))
             rx_buf = ClockDomainsRenamer('eth_xgmac')(
                 stream.PipeValid(mac128_layout())
             )
+            # XGMII cannot pause inside a frame: every TX source (router, loopback,
+            # cut-through cross_forward) goes through a frame store-and-forward FIFO
+            tx_fifo = ClockDomainsRenamer('eth_xgmac')(XGMAC128TxFrameFIFO(depth=256))
+            # Registered stage so the FIFO's BSRAM output does not feed the MAC TX
+            # keep popcount / padding decode directly
+            tx_buf = ClockDomainsRenamer('eth_xgmac')(stream.PipeValid(mac128_layout()))
+            setattr(self.submodules, f'tx_buf{idx}', tx_buf)
             setattr(self.submodules, f'gb{idx}', gb)
             setattr(self.submodules, f'mac{idx}', mac)
+            setattr(self.submodules, f'tx_fifo{idx}', tx_fifo)
+            self.tx_fifos.append(tx_fifo)
             setattr(self.submodules, f'rx_fifo{idx}', rx_fifo)
             setattr(self.submodules, f'rx_buf{idx}', rx_buf)
             self.gearboxes.append(gb)
             self.macs.append(mac)
             self.rx_fifos.append(rx_buf)
 
-            self.specials += MultiReg(ctrl[idx][2], loopback_mac[idx], 'eth_xgmac')
+            loopback_sync = Signal()
+            self.specials += MultiReg(ctrl[idx][2], loopback_sync, 'eth_xgmac')
+            loopback_mac[idx].attr.add(('syn_maxfan', 16))
+            self.sync.eth_xgmac += loopback_mac[idx].eq(loopback_sync)
 
             self.comb += [
                 gb.rx64_d.eq(xgmii_rxd[idx]),
@@ -255,9 +276,10 @@ class EthernetSFP10G(LiteXModule):
                 mac.xgmii_rxc.eq(gb.rx128_c),
                 gb.tx128_d.eq(mac.xgmii_txd),
                 gb.tx128_c.eq(mac.xgmii_txc),
-                # Feed MAC RX into per-port SyncFIFO -> registered Buffer
                 mac.source.connect(rx_fifo.sink),
                 rx_fifo.source.connect(rx_buf.sink),
+                tx_fifo.source.connect(tx_buf.sink),
+                tx_buf.source.connect(mac.sink),
             ]
 
         # Wire-speed TX mux per port:
@@ -268,7 +290,7 @@ class EthernetSFP10G(LiteXModule):
             peer = 1 - idx
             own_src = self.rx_fifos[idx].source
             peer_src = self.rx_fifos[peer].source
-            tx_sink = self.macs[idx].sink
+            tx_sink = self.tx_fifos[idx].sink
             ext_in = self.ext_tx[idx]
             ext_out = self.ext_rx[idx]
 
@@ -280,8 +302,8 @@ class EthernetSFP10G(LiteXModule):
                 ext_out.last.eq(own_src.last),
                 ext_out.error.eq(own_src.error),
                 own_src.ready.eq(
-                    Mux(loopback_mac[idx], self.macs[idx].sink.ready,
-                        Mux(cross_fwd_mac, self.macs[peer].sink.ready,
+                    Mux(loopback_mac[idx], self.tx_fifos[idx].sink.ready,
+                        Mux(cross_fwd_mac, self.tx_fifos[peer].sink.ready,
                             ext_out.ready))
                 ),
             ]
@@ -377,11 +399,25 @@ class EthernetSFP10G(LiteXModule):
             read_hit.eq(Cat(*[self.off == o for o in read_map]) != 0),
             write_hit.eq(Cat(*[self.off == o for o in writable_offs]) != 0),
             self.ok.eq((~self.write & read_hit) | (self.write & write_hit)),
-            Case(self.off, {
-                **{o: self.rdata.eq(v) for o, v in read_map.items()},
-                'default': self.rdata.eq(0),
-            }),
         ]
+        # Registered two-level read mux (as in RouterTop): the status words sit beside
+        # two MAC/PCS lanes, too far from the far-APB relay for one cycle. Level 1 picks
+        # a word inside each 32-byte group (registered, one flop group per lane cluster);
+        # level 2 picks the group with the registered offset. The fabric's FAR_WAIT
+        # already allows one cycle after the offset settles (READ_LATENCY).
+        self.READ_LATENCY = 1
+        groups = {}
+        for o, v in read_map.items():
+            groups.setdefault(o >> 5, {})[(o >> 2) & 7] = v
+        grp_q = {}
+        for g, words in groups.items():
+            q = Signal(32, reset_less=True, name=f'sfp_csr_rd_g{g}')
+            self.sync += Case(self.off[2:5], {**{w: q.eq(v) for w, v in words.items()}, 'default': q.eq(0)})
+            grp_q[g] = q
+        off_q = Signal(12, reset_less=True, name='sfp_csr_rd_off')
+        self.sync += off_q.eq(self.off)
+        self.comb += Case(off_q[5:12], {**{g: self.rdata.eq(q) for g, q in grp_q.items()},
+                                        'default': self.rdata.eq(0)})
 
         admit = Signal()
         self.sync += admit.eq(self.selected & self.ok & self.write)

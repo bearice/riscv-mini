@@ -57,9 +57,9 @@
     "debounce_ms": 5
   },
   "rtl": {
-    "place_option": 0,
+    "place_option": 3,
     "route_option": 0,
-    "replicate_resources": false,
+    "replicate_resources": true,
     "gfx2d": false,
     "ethernet_rx_delay_ps": 2500
   },

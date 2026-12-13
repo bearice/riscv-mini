@@ -234,26 +234,20 @@ class PacketBuffer(LiteXModule):
         # Stage R0 issues rd_port.adr (1-cycle BSRAM latency -> rd_port.dat_r).
         # Stage R1 captures rd_port.dat_r into a 3-entry FF skid buffer so:
         # 1) BSRAM DO never drives downstream combinational logic, and
-        # 2) ``can_issue`` depends ONLY on local skid1/skid2 flags (zero
+        # 2) ``can_issue`` depends ONLY on the local ring occupancy (zero
         #    combinational path from downstream ``source.ready`` to BSRAM RE),
         #    while sustaining 1 beat/cycle (10 Gbps) zero-bubble throughput.
-        skid0_valid = Signal()
-        skid0_data = Signal(128, reset_less=True)
-        skid0_keep = Signal(16, reset_less=True)
-        skid0_first = Signal(reset_less=True)
-        skid0_last = Signal(reset_less=True)
-
-        skid1_valid = Signal()
-        skid1_data = Signal(128, reset_less=True)
-        skid1_keep = Signal(16, reset_less=True)
-        skid1_first = Signal(reset_less=True)
-        skid1_last = Signal(reset_less=True)
-
-        skid2_valid = Signal()
-        skid2_data = Signal(128, reset_less=True)
-        skid2_keep = Signal(16, reset_less=True)
-        skid2_first = Signal(reset_less=True)
-        skid2_last = Signal(reset_less=True)
+        # The skid is a 3-slot ring: a beat from the BSRAM is written into the slot
+        # at sk_wr (CE = local r1_valid only) and a pop only advances sk_rd, so the
+        # downstream ``source.ready`` never fans out to the 3 x 147 data flops.
+        sk_data = [Signal(128, reset_less=True) for _ in range(3)]
+        sk_keep = [Signal(16, reset_less=True) for _ in range(3)]
+        sk_first = [Signal(reset_less=True) for _ in range(3)]
+        sk_last = [Signal(reset_less=True) for _ in range(3)]
+        sk_wr = Signal(2)
+        sk_rd = Signal(2)
+        sk_rd.attr.add(('syn_maxfan', 32))   # selects 147 output bits + meta per port
+        sk_cnt = Signal(2)
 
         cur_meta_raw = Signal(meta_width)
         self.comb += self.source_meta.raw_bits().eq(cur_meta_raw)
@@ -276,20 +270,23 @@ class PacketBuffer(LiteXModule):
         r1_keep = Signal(16)
 
         skid_pop = Signal()
+        done_inc = Signal(2)
         can_issue = Signal()
         issue_read = Signal()
         self.comb += [
-            self.source.valid.eq(skid0_valid),
-            self.source.data.eq(skid0_data),
-            self.source.keep.eq(skid0_keep),
-            self.source.first.eq(skid0_first),
-            self.source.last.eq(skid0_last),
+            self.source.valid.eq(sk_cnt != 0),
+            Case(sk_rd, {k: [
+                self.source.data.eq(sk_data[k]),
+                self.source.keep.eq(sk_keep[k]),
+                self.source.first.eq(sk_first[k]),
+                self.source.last.eq(sk_last[k]),
+            ] for k in range(3)}),
             self.source.error.eq(0),
-            skid_pop.eq(skid0_valid & self.source.ready),
-            # Completely decoupled from source.ready: when skid1 & skid2 are empty,
-            # at most 2 beats (r1 + this new read) can arrive into skid1 & skid2
-            # even if source.ready drops to 0 on the very same cycle.
-            can_issue.eq(~skid1_valid & ~skid2_valid),
+            skid_pop.eq((sk_cnt != 0) & self.source.ready),
+            # Completely decoupled from source.ready: with at most 1 beat held,
+            # at most 2 beats (r1 + this new read) can still arrive, filling the
+            # ring even if source.ready drops to 0 on the very same cycle.
+            can_issue.eq(sk_cnt <= 1),
             issue_read.eq(rd_active & can_issue),
             rd_port.adr.eq(rd_ptr),
             rd_port.re.eq(issue_read),
@@ -314,77 +311,26 @@ class PacketBuffer(LiteXModule):
             r1_last.eq(rd_rem == 1),
             r1_keep.eq(Mux(rd_rem == 1, rd_last_keep, 0xFFFF)),
 
-            # 3-entry register skid buffer fed by (r1_valid, rd_port.dat_r)
-            If(skid_pop,
-                If(skid1_valid,
-                    skid0_valid.eq(1),
-                    skid0_data.eq(skid1_data),
-                    skid0_keep.eq(skid1_keep),
-                    skid0_first.eq(skid1_first),
-                    skid0_last.eq(skid1_last),
-                    If(skid2_valid,
-                        skid1_valid.eq(1),
-                        skid1_data.eq(skid2_data),
-                        skid1_keep.eq(skid2_keep),
-                        skid1_first.eq(skid2_first),
-                        skid1_last.eq(skid2_last),
-                        If(r1_valid,
-                            skid2_valid.eq(1),
-                            skid2_data.eq(rd_port.dat_r),
-                            skid2_keep.eq(r1_keep),
-                            skid2_first.eq(r1_first),
-                            skid2_last.eq(r1_last),
-                        ).Else(
-                            skid2_valid.eq(0),
-                        ),
-                    ).Elif(r1_valid,
-                        skid1_valid.eq(1),
-                        skid1_data.eq(rd_port.dat_r),
-                        skid1_keep.eq(r1_keep),
-                        skid1_first.eq(r1_first),
-                        skid1_last.eq(r1_last),
-                        skid2_valid.eq(0),
-                    ).Else(
-                        skid1_valid.eq(0),
-                        skid2_valid.eq(0),
-                    ),
-                ).Elif(r1_valid,
-                    skid0_valid.eq(1),
-                    skid0_data.eq(rd_port.dat_r),
-                    skid0_keep.eq(r1_keep),
-                    skid0_first.eq(r1_first),
-                    skid0_last.eq(r1_last),
-                    skid1_valid.eq(0),
-                    skid2_valid.eq(0),
-                ).Else(
-                    skid0_valid.eq(0),
-                    skid1_valid.eq(0),
-                    skid2_valid.eq(0),
-                ),
-            ).Elif(r1_valid,
-                If(~skid0_valid,
-                    skid0_valid.eq(1),
-                    skid0_data.eq(rd_port.dat_r),
-                    skid0_keep.eq(r1_keep),
-                    skid0_first.eq(r1_first),
-                    skid0_last.eq(r1_last),
-                ).Elif(~skid1_valid,
-                    skid1_valid.eq(1),
-                    skid1_data.eq(rd_port.dat_r),
-                    skid1_keep.eq(r1_keep),
-                    skid1_first.eq(r1_first),
-                    skid1_last.eq(r1_last),
-                ).Else(
-                    skid2_valid.eq(1),
-                    skid2_data.eq(rd_port.dat_r),
-                    skid2_keep.eq(r1_keep),
-                    skid2_first.eq(r1_first),
-                    skid2_last.eq(r1_last),
-                ),
+            # 3-slot ring skid fed by (r1_valid, rd_port.dat_r)
+            If(r1_valid,
+                Case(sk_wr, {k: [
+                    sk_data[k].eq(rd_port.dat_r),
+                    sk_keep[k].eq(r1_keep),
+                    sk_first[k].eq(r1_first),
+                    sk_last[k].eq(r1_last),
+                ] for k in range(3)}),
+                sk_wr.eq(Mux(sk_wr == 2, 0, sk_wr + 1)),
             ),
+            If(skid_pop,
+                sk_rd.eq(Mux(sk_rd == 2, 0, sk_rd + 1)),
+            ),
+            sk_cnt.eq(sk_cnt + r1_valid - skid_pop),
 
-            self.frames_done.eq(self.frames_done
-                                + drop_pop + (self.source.valid & self.source.ready & self.source.last)),
+            # Retirements are counted one cycle late (registered increment) so the
+            # egress ready chain does not feed the 16-bit adder. The fence only ever
+            # sees `retired` late, which is conservative.
+            done_inc.eq(drop_pop + (self.source.valid & self.source.ready & self.source.last)),
+            self.frames_done.eq(self.frames_done + done_inc),
             If(drop_pop,
                 self.policy_drops.eq(self.policy_drops + 1),
             ).Elif(start_pop,
@@ -406,7 +352,7 @@ class PacketBuffer(LiteXModule):
                     ),
                 ),
             ).Elif(rd_draining,
-                # Hold cur_meta_raw stable until the last beat exits skid0
+                # Hold cur_meta_raw stable until the last beat leaves the skid
                 If(self.source.valid & self.source.ready & self.source.last,
                     rd_draining.eq(0),
                 ),

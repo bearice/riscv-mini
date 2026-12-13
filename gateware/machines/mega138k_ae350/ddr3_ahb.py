@@ -177,8 +177,12 @@ class DDR3AHB(LiteXModule):
     def __init__(self, bus, ui, ready_i, base=0x2000, size=1 << 30,
                  response_timeout=200_000, ui_timeout=1 << 18, fifo_cls=None,
                  accepted_i=None, end_burst_i=None, lookahead=None, perf=True,
-                 prefetch=False):
+                 prefetch=False, trace_recorder=False):
+        # trace_recorder: also keep the last write/read handshake (address, mask,
+        # data, returned block) for JTAG debugging. The handshake counters
+        # rec_w_n / rec_r_n (image ABI) are always present.
         assert bus.data_width in (32, 64)
+        self.trace_recorder = trace_recorder
         self.bus = bus
         self.base = base
         self.size = size
@@ -196,6 +200,11 @@ class DDR3AHB(LiteXModule):
         self.n_read = Signal(16)
         self.n_write = Signal(16)
         self.n_error = Signal(16)
+        # Debug-only error counter: the FSM raises a one-cycle pulse and the count
+        # advances from a register, off the response decode path.
+        n_error_inc = Signal()
+        n_error_inc_q = Signal()
+        self.sync += [n_error_inc_q.eq(n_error_inc), self.n_error.eq(self.n_error + n_error_inc_q)]
         # Mem-domain line hits, and cycles this adapter presents HREADY low.
         # Both wrap. They are exported beside the image ABI, not inside it.
         self.n_rline_hit = Signal(32)
@@ -365,7 +374,7 @@ class DDR3AHB(LiteXModule):
         peek_same_buffer = Signal()
         for predicate in (peek_expected,peek_same_line,peek_same_buffer):
             predicate.attr.update({('syn_keep',1),('syn_preserve',1)})
-        wbuf_data = Signal(256)
+        wbuf_data = Signal(256, reset_less=True)  # qualified by wbuf_strb / wbuf_valid
         wbuf_strb = Signal(32)
         wbuf_block = Signal(27)
         wbuf_addr_blk = Signal(27)
@@ -550,7 +559,7 @@ class DDR3AHB(LiteXModule):
                     NextState("REJECT1"),
                 ).Elif(src_bad,
                     NextValue(self.write_fault, 0),
-                    NextValue(self.n_error, self.n_error + 1),
+                    n_error_inc.eq(1),
                     NextValue(saved_wdata, 0),
                     *[NextValue(s, 0) for s in saved_wdata_q],
                     NextState("REJECT1"),
@@ -641,8 +650,6 @@ class DDR3AHB(LiteXModule):
         # Its acceptance pulse is authoritative; a directly connected master
         # instead uses this slave's own HREADY address handshake.
         incoming = accepted_i if accepted_i is not None else (bus.trans[1] & bus.readyout)
-        wdata64 = Signal(64)
-        self.comb += wdata64.eq(bus.wdata)
         drain = Signal(max=max(10, 4 * ui_timeout + 2))
         # A closing beat reports the failure as its own HRESP. An idle flush
         # has already acknowledged its beats, so the next access reports it.
@@ -652,7 +659,7 @@ class DDR3AHB(LiteXModule):
                 NextValue(chain, 0),
                 NextValue(rline_valid, 0),
                 NextValue(self.error_sticky, 1),
-                NextValue(self.n_error, self.n_error + 1),
+                n_error_inc.eq(1),
                 If(retire,
                     NextState("ERROR1"),
                 ).Else(
@@ -726,7 +733,11 @@ class DDR3AHB(LiteXModule):
                 NextState("WBUF"),
                 ready_d.eq(0),
             ).Else(
-                req.din.eq(Cat(is_write, tsize, addr, wdata64, Constant(0, 1),
+                # A read request carries no data: every write reaches DDR as a
+                # full-line COMMIT (line=1), so uidata is only consumed for line=0
+                # writes, which never occur. Zeros keep HWDATA (straight from the
+                # CPU macro) off the FIFO input.
+                req.din.eq(Cat(is_write, tsize, addr, Constant(0, 64), Constant(0, 1),
                                Constant(0, 1 + 256 + 32))),
                 req.we.eq(1),
                 NextValue(retire, 1),
@@ -737,7 +748,7 @@ class DDR3AHB(LiteXModule):
                     ready_d.eq(0),
                 ).Elif(lifetime == response_timeout,
                     NextValue(self.error_sticky, 1),
-                    NextValue(self.n_error, self.n_error + 1),
+                    n_error_inc.eq(1),
                     NextState("ERROR1"),
                     ready_d.eq(0),
                 ).Else(
@@ -987,7 +998,7 @@ class DDR3AHB(LiteXModule):
                                 self.rec_w_n, self.rec_r, self.rec_r_blk,
                                 self.rec_r_sel, self.rec_r_n),
                       idle_out=self.ui_idle_ddr, data_width=bus.data_width, pending_out=self.ui_pending_ddr,
-                      perf=perf, prefetch=prefetch))
+                      perf=perf, prefetch=prefetch, trace=trace_recorder))
         self.specials += MultiReg(self.ui_idle_ddr, self.ui_idle_sys, "sys")
 
 
@@ -999,7 +1010,7 @@ class _UIEngine(LiteXModule):
     ``ClockDomainsRenamer`` that puts it in the ``ddr`` domain.
     """
     def __init__(self, ui, req, resp, base, ui_timeout, recorder=None, idle_out=None, data_width=64, pending_out=None,
-                 perf=True, prefetch=False):
+                 perf=True, prefetch=False, trace=True):
         # Write snoop from the DDR arbiter: a write to block snoop_blk was
         # accepted (from any port) two cycles ago.
         self.snoop_valid = Signal()
@@ -1075,27 +1086,38 @@ class _UIEngine(LiteXModule):
             # (ui.wr_data_mask is only valid while SEND is active, so derive it
             # from the registered byte address and size instead).
             rec_r_ev = Signal(reset=0)
-            rec_r_q = Signal(32, reset_less=True)
+            rec_w_ev = Signal(reset=0)
             self.sync += [
-                If(ui.cmd_en & ui.cmd_ready & (ui.cmd == 0),
-                   rec_w.eq(Cat(ui.cmd, ui.addr)),
-                   rec_w_mask.eq(~wr_bytes),
-                   rec_w_data.eq(ui.wr_data[0:64]),
-                   rec_w_n.eq(rec_w_n + 1),
-                ),
-                # Read handshake recorded one cycle late: the command fire is
-                # a long arbiter cone and must not drive 32 clock enables.
+                # Handshakes recorded one cycle late: the command fire is a long
+                # arbiter cone and must not drive the recorder clock enables.
+                rec_w_ev.eq(ui.cmd_en & ui.cmd_ready & (ui.cmd == 0)),
                 rec_r_ev.eq(ui.cmd_en & ui.cmd_ready & (ui.cmd != 0)),
-                rec_r_q.eq(Cat(ui.cmd, ui.addr)),
-                If(rec_r_ev, rec_r.eq(rec_r_q)),
-                If(ui.rd_data_valid,
-                   rec_r_blk.eq(ui.rd_data),
-                   # First-beat lane only. The external status window publishes
-                   # the low 32 bits of this beat at the existing offset.
-                   rec_r_sel.eq((ui.rd_data >> lane_shift)[0:64]),
-                   rec_r_n.eq(rec_r_n + 1),
-                ),
+                If(rec_w_ev, rec_w_n.eq(rec_w_n + 1)),
+                If(ui.rd_data_valid, rec_r_n.eq(rec_r_n + 1)),
             ]
+            if trace:
+                rec_r_q = Signal(32, reset_less=True)
+                rec_w_q = Signal(32, reset_less=True)
+                rec_w_mask_q = Signal(32, reset_less=True)
+                rec_w_data_q = Signal(64, reset_less=True)
+                self.sync += [
+                    rec_w_q.eq(Cat(ui.cmd, ui.addr)),
+                    rec_w_mask_q.eq(~wr_bytes),
+                    rec_w_data_q.eq(ui.wr_data[0:64]),
+                    If(rec_w_ev,
+                       rec_w.eq(rec_w_q),
+                       rec_w_mask.eq(rec_w_mask_q),
+                       rec_w_data.eq(rec_w_data_q),
+                    ),
+                    rec_r_q.eq(Cat(ui.cmd, ui.addr)),
+                    If(rec_r_ev, rec_r.eq(rec_r_q)),
+                    If(ui.rd_data_valid,
+                       rec_r_blk.eq(ui.rd_data),
+                       # First-beat lane only. The external status window publishes
+                       # the low 32 bits of this beat at the existing offset.
+                       rec_r_sel.eq((ui.rd_data >> lane_shift)[0:64]),
+                    ),
+                ]
         write_accept = Signal()
         self.comb += write_accept.eq(is_write & ui.cmd_ready & ui.wr_data_rdy
                                      & uistate.ongoing("SEND"))

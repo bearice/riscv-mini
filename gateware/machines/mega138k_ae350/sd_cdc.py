@@ -75,9 +75,26 @@ class PrefetchHeadFIFO(RegisteredFlagAsyncFIFO):
     prefetch_head = True
 
 
-def crossing(layout, source, target, fifo=RegisteredFlagAsyncFIFO):
-    return ClockDomainsRenamer({'write':source,'read':target})(
-        stream._FIFOWrapper(fifo, layout, 4))
+def name_memory(module, name):
+    """Give the single Memory inside ``module`` (e.g. a FIFO wrapper) a stable
+    Verilog name, so synthesis constraints (syn_ramstyle) can target it."""
+    memories = []
+
+    def walk(m):
+        memories.extend(s for s in m._fragment.specials if isinstance(s, Memory))
+        for _, sub in m._submodules:
+            walk(sub)
+    walk(module)
+    assert len(memories) == 1, (name, len(memories))
+    memories[0].name_override = name
+    return module
+
+
+def crossing(layout, source, target, fifo=RegisteredFlagAsyncFIFO, name=None):
+    wrapper = stream._FIFOWrapper(fifo, layout, 4)
+    if name is not None:
+        name_memory(wrapper, name)
+    return ClockDomainsRenamer({'write':source,'read':target})(wrapper)
 
 
 class AHBClockCrossing(LiteXModule):

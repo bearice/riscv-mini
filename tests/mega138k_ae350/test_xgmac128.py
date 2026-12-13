@@ -4,11 +4,15 @@ import unittest
 import zlib
 
 from migen import *
+from migen.fhdl.specials import Memory
 from migen.sim import run_simulation
+from litex.soc.interconnect import stream
 
 from gateware.machines.mega138k_ae350.peripherals.xgmac128 import (
     XGMAC128,
     XGMAC128RX,
+    XGMAC128RxFrameFIFO,
+    XGMAC128TxFrameFIFO,
     XGMIIGearbox64to128,
     XGMII_IDLE,
     XGMII_START,
@@ -16,7 +20,18 @@ from gateware.machines.mega138k_ae350.peripherals.xgmac128 import (
     XGMII_ERR,
     ETH_PREAMBLE,
     ETH_SFD,
+    mac128_layout,
 )
+
+
+def _patch_write_only_ports(fragment):
+    """Give write-only Memory ports (SyncFIFOBuffered) a dat_r for the pinned MemoryToArray."""
+    for special in fragment.specials:
+        if isinstance(special, Memory):
+            for port in special.ports:
+                if port.dat_r is None:
+                    port.dat_r = Signal(special.width)
+    return fragment
 
 
 def _make_frame(length, seed=0x10):
@@ -243,6 +258,225 @@ class TestXGMAC128(unittest.TestCase):
         for (got, err), want in zip(received, frames):
             self.assertEqual(err, 0)
             self.assertEqual(got, want)
+
+    def _tx_loopback(self, frames, bubble, use_fifo, err_beats=None):
+        """128b source with mid-frame valid bubbles -> [TX frame FIFO] -> MAC TX ->
+        XGMII loopback -> MAC RX. ``err_beats[k]`` marks sink.error on that beat of
+        frame k. Returns [(bytes, error)] received."""
+        class Top(Module):
+            def __init__(self):
+                self.submodules.mac = XGMAC128()
+                if use_fifo:
+                    self.submodules.txf = XGMAC128TxFrameFIFO(depth=256)
+                    self.comb += self.txf.source.connect(self.mac.sink)
+                    self.sink = self.txf.sink
+                else:
+                    self.sink = self.mac.sink
+                self.comb += [
+                    self.mac.xgmii_rxd.eq(self.mac.xgmii_txd),
+                    self.mac.xgmii_rxc.eq(self.mac.xgmii_txc),
+                ]
+
+        dut = Top()
+        received = []
+
+        @passive
+        def rx_mon():
+            cur = bytearray()
+            while True:
+                if (yield dut.mac.source.valid):
+                    d = (yield dut.mac.source.data)
+                    keep = (yield dut.mac.source.keep)
+                    for i in range(16):
+                        if (keep >> i) & 1:
+                            cur.append((d >> (8 * i)) & 0xFF)
+                    if (yield dut.mac.source.last):
+                        received.append((bytes(cur), (yield dut.mac.source.error)))
+                        cur = bytearray()
+                yield
+
+        def tx_gen():
+            k = 0
+            for _ in range(4):
+                yield
+            for fi, f in enumerate(frames):
+                eb = err_beats[fi] if err_beats else None
+                for off in range(0, len(f), 16):
+                    chunk = f[off:off + 16]
+                    if bubble(k):
+                        yield dut.sink.valid.eq(0)
+                        yield
+                    k += 1
+                    yield dut.sink.valid.eq(1)
+                    yield dut.sink.data.eq(int.from_bytes(chunk, "little"))
+                    yield dut.sink.keep.eq((1 << len(chunk)) - 1)
+                    yield dut.sink.last.eq(int(off + 16 >= len(f)))
+                    yield dut.sink.error.eq(int(eb is not None and off // 16 == eb))
+                    yield
+                    while not (yield dut.sink.ready):
+                        yield
+                yield dut.sink.valid.eq(0)
+                yield dut.sink.last.eq(0)
+                yield dut.sink.error.eq(0)
+            for _ in range(200):
+                yield
+
+        run_simulation(_patch_write_only_ports(dut.get_fragment()), [tx_gen(), rx_mon()])
+        return received
+
+    def _rx_into_arbiter(self, mac_frames, cpu_frames, cpu_gap, use_fifo, depth=256, reserve=128, ifg=1, gaps=None, tail=None):
+        """Non-stallable MAC-like RX stream (one beat per cycle, ``ifg`` idle cycles or
+        ``gaps[k]`` after frame k) ->
+        [RX frame FIFO] -> router _FrameArbiter port 0, competing with a CPU-inject
+        source on port 1. Returns (port-0 frames [(beats, error)], drops, truncations)."""
+        from gateware.machines.mega138k_ae350.peripherals.router.router_top import _FrameArbiter
+
+        class Top(Module):
+            def __init__(self):
+                self.submodules.arb = _FrameArbiter(2)
+                self.mac = stream.Endpoint(mac128_layout())
+                self.cpu = stream.Endpoint(mac128_layout())
+                self.from_cpu = Signal()
+                if use_fifo:
+                    self.submodules.rxf = XGMAC128RxFrameFIFO(depth=depth, reserve=reserve)
+                    self.comb += [self.mac.connect(self.rxf.sink), self.rxf.source.connect(self.arb.sinks[0])]
+                else:
+                    self.comb += self.mac.connect(self.arb.sinks[0])
+                self.comb += [
+                    self.cpu.connect(self.arb.sinks[1]),
+                    self.arb.reqs[0].eq(self.arb.sinks[0].valid),
+                    self.arb.reqs[1].eq(self.arb.sinks[1].valid),
+                    self.arb.source.ready.eq(1),
+                    self.from_cpu.eq(self.arb.sinks[1].valid & self.arb.sinks[1].ready),
+                ]
+
+        dut = Top()
+        out, stats = [], {"drop": 0, "trunc": 0}
+
+        @passive
+        def mon():
+            cur = []
+            while True:
+                if (yield dut.arb.source.valid) and not (yield dut.from_cpu):
+                    cur.append((yield dut.arb.source.data))
+                    if (yield dut.arb.source.last):
+                        out.append((cur, (yield dut.arb.source.error)))
+                        cur = []
+                if use_fifo:
+                    stats["drop"] += (yield dut.rxf.dropped)
+                    stats["trunc"] += (yield dut.rxf.truncated)
+                yield
+
+        def mac_gen():
+            # Non-stallable: ready is ignored, exactly like XGMAC128RX.source
+            for _ in range(8):
+                yield
+            for k, beats in enumerate(mac_frames):
+                for i, d in enumerate(beats):
+                    yield dut.mac.valid.eq(1)
+                    yield dut.mac.data.eq(d)
+                    yield dut.mac.keep.eq(0xFFFF)
+                    yield dut.mac.last.eq(int(i == len(beats) - 1))
+                    yield
+                yield dut.mac.valid.eq(0)
+                yield dut.mac.last.eq(0)
+                for _ in range(gaps[k] if gaps else ifg):
+                    yield
+            for _ in range(tail if tail is not None else depth + 64 + sum(cpu_frames) * 2):
+                yield
+
+        @passive
+        def cpu_gen():
+            for _ in range(10):
+                yield
+            for n in cpu_frames:
+                for i in range(n):
+                    yield dut.cpu.valid.eq(1)
+                    yield dut.cpu.data.eq(0xC0DE0000 + i)
+                    yield dut.cpu.keep.eq(0xFFFF)
+                    yield dut.cpu.last.eq(int(i == n - 1))
+                    yield
+                    while not (yield dut.cpu.ready):
+                        yield
+                yield dut.cpu.valid.eq(0)
+                yield dut.cpu.last.eq(0)
+                for _ in range(cpu_gap):
+                    yield
+            while True:
+                yield
+
+        run_simulation(_patch_write_only_ports(dut.get_fragment()), [mac_gen(), cpu_gen(), mon()])
+        return out, stats["drop"], stats["trunc"]
+
+    @staticmethod
+    def _mac_frames(lengths):
+        return [[(k << 16) | i for i in range(n)] for k, n in enumerate(lengths)]
+
+    def test_rx_frame_fifo_absorbs_arbiter_grant_and_cpu_stalls(self):
+        """The router ingress arbiter waits for a registered grant and is frame-locked
+        to CPU inject; without RX elasticity, non-stallable MAC beats are lost."""
+        frames = self._mac_frames([4, 1, 7, 96, 2, 5, 96, 3, 40, 96, 4])
+        broken, _, _ = self._rx_into_arbiter(frames, [], 0, use_fifo=False)
+        self.assertNotEqual([b for b, _ in broken], frames)
+        # Realistic 10G spacing: >= 12B IPG + 8B preamble -> at least 2 idle beats
+        # A max-size CPU inject frame in the middle of near-line-rate SFP traffic
+        got, drops, trunc = self._rx_into_arbiter(frames, [96, 20], 300, use_fifo=True, ifg=2)
+        self.assertEqual((drops, trunc), (0, 0))
+        self.assertEqual([b for b, _ in got], frames)
+        self.assertEqual([e for _, e in got], [0] * len(frames))
+
+    def test_rx_frame_fifo_overload_drops_whole_frames(self):
+        """Under sustained overload, frames are dropped or truncated whole: every frame
+        delivered is either intact, or an error-flagged prefix of exactly one frame."""
+        frames = self._mac_frames([96] * 16 + [6] * 8)
+        got, drops, trunc = self._rx_into_arbiter(frames, [96] * 12, 0, use_fifo=True)
+        self.assertGreater(drops, 0)
+        seen = []
+        for beats, err in got:
+            k = beats[0] >> 16
+            want = frames[k]
+            self.assertEqual([b >> 16 for b in beats], [k] * len(beats))
+            if err:
+                self.assertEqual(beats, want[:len(beats)])
+            else:
+                self.assertEqual(beats, want)
+            seen.append(k)
+        self.assertEqual(seen, sorted(set(seen)))
+        self.assertEqual(len(got) + drops, len(frames))
+
+    def test_rx_frame_fifo_truncates_frame_longer_than_reserve(self):
+        """A frame longer than the free space after admission is cut with last+error,
+        and the following frame is delivered intact."""
+        frames = self._mac_frames([20, 80, 6])
+        got, drops, trunc = self._rx_into_arbiter(frames, [120], 0, use_fifo=True, depth=64, reserve=32,
+                                                  gaps=[1, 300, 1])
+        self.assertEqual(trunc, 1)
+        self.assertEqual(got[-1], (frames[-1], 0))
+        cut = [g for g in got if g[1]]
+        self.assertEqual(len(cut), 1)
+        k = cut[0][0][0] >> 16
+        self.assertEqual(cut[0][0], frames[k][:len(cut[0][0])])
+
+    def test_tx_frame_fifo_hides_source_bubbles(self):
+        """Mid-frame source bubbles must never reach XGMII: without the frame FIFO the
+        MAC emits idle inside the frame (the link partner sees a fragment)."""
+        frames = [_make_frame(n, 0x11 * (i + 1)) for i, n in enumerate((60, 64, 95, 200, 1514, 61, 1000))]
+        bubble = lambda k: k % 3 == 1
+        got = self._tx_loopback(frames, bubble, use_fifo=True)
+        self.assertEqual([g for g, _ in got], frames)
+        self.assertEqual([e for _, e in got], [0] * len(frames))
+        broken = self._tx_loopback(frames, bubble, use_fifo=False)
+        self.assertNotEqual([g for g, e in broken if not e], frames)
+
+    def test_tx_errored_frame_sent_with_bad_fcs(self):
+        """A frame marked error (e.g. truncated by the RX frame FIFO, or an RX CRC
+        error being cross-forwarded) must leave the wire with an invalid FCS, on the
+        first, a middle or the last beat; neighbouring frames stay good."""
+        frames = [_make_frame(n, 0x21 * (i + 1)) for i, n in enumerate((60, 200, 64, 1514, 95, 61, 300))]
+        err_beats = [None, 0, None, 50, 5, None, 18]
+        got = self._tx_loopback(frames, lambda k: False, use_fifo=True, err_beats=err_beats)
+        self.assertEqual([g for g, _ in got], frames)
+        self.assertEqual([e for _, e in got], [int(e is not None) for e in err_beats])
 
     def test_rx_back_to_back_dic_min_ifg(self):
         """Verify RX handles back-to-back 10GBASE-R DIC-compressed IFG (9-12B)

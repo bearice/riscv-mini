@@ -16,11 +16,15 @@ from gateware.machines.mega138k_ae350.sd_cdc import crossing
 
 
 class EthernetDDRPort(LiteXModule):
-    def __init__(self):
+    def __init__(self, name='eth'):
         self.ui=ui=DDR3UI()
         self.pending=Signal()
-        self.requests=q=crossing([('addr',32),('write',1),('data',256),('mask',32)],'sys','ddr')
-        self.responses=r=crossing([('data',256)],'ddr','sys')
+        # Named so synthesis constraints can target the 4-deep CDC queues. GW5AST
+        # has no distributed RAM (SSRAM), so they stay in block RAM: as registers
+        # they cost ~2.3k FFs per port.
+        self.requests=q=crossing([('addr',32),('write',1),('data',256),('mask',32)],'sys','ddr',
+                                 name=f'{name}_ddr_req')
+        self.responses=r=crossing([('data',256)],'ddr','sys',name=f'{name}_ddr_resp')
         f=OneHotFSM(reset_state='IDLE');self.backend=ClockDomainsRenamer('ddr')(f)
         addr,data,mask=Signal(32,reset_less=True),Signal(256,reset_less=True),Signal(32,reset_less=True)
         write=Signal();result=Signal(256,reset_less=True)
@@ -78,6 +82,19 @@ class EthernetDMA(LiteXModule):
         drop,bad,first=Signal(),Signal(),Signal(reset=1)
         f=self.fsm=FSM(reset_state='IDLE')
         busy=Signal();self.comb += busy.eq(~f.ongoing('IDLE'))
+        # RX quiet window: within a frame beats are at most ~160 cycles apart (10M). An
+        # open frame that has seen no beat for RX_QUIET-1 cycles was aborted upstream
+        # (PHY or MAC reset) and will never get its last: it is retired (assembly state
+        # cleared, counted in rx_drops) before rx_quiet is visible, so whenever rx_quiet
+        # is set no partial frame exists and busy/config/reset can safely proceed.
+        RX_QUIET=511
+        rx_quiet_cnt=Signal(max=RX_QUIET+1);rx_quiet=Signal()
+        self.sync += If(rx.valid,rx_quiet_cnt.eq(0)).Elif(~rx_quiet,rx_quiet_cnt.eq(rx_quiet_cnt+1))
+        self.comb += rx_quiet.eq(rx_quiet_cnt==RX_QUIET)
+        # rx_drops has one incrementer fed by independent pulses (a discarded last, a
+        # quiet retirement, a withdrawn pending frame), so coincident drops all count.
+        drop_rx,drop_retire,drop_fsm,rx_retire=Signal(),Signal(),Signal(),Signal()
+        self.sync += self.rx_drops.eq(self.rx_drops+drop_rx+drop_retire+drop_fsm)
         self.busy=Signal();self.comb += self.busy.eq(busy|pending|(~first & ~drop))
         discard=Signal()
         bytes_valid=Signal(3);frame_end=Signal(12);bad_be=Signal()
@@ -146,7 +163,7 @@ class EthernetDMA(LiteXModule):
             ),
             first.eq(0),If(count<2044,count.eq(count+bytes_valid)).Else(count.eq(2047)),
             If(rx.last,first.eq(1),count.eq(0),bad.eq(0),drop.eq(0),
-                If(discard,self.rx_drops.eq(self.rx_drops+1))
+                If(discard)
                 .Elif(frame_is_bad,
                     self.rx_errors.eq(self.rx_errors+1),
                     If(self.rx_frame_fcs_error,self.rx_fcs_errors.eq(self.rx_fcs_errors+1)),
@@ -164,9 +181,17 @@ class EthernetDMA(LiteXModule):
                         )),
                     )
                 ).Else(pending.eq(1),length.eq(frame_end))))]
+        self.comb += [rx_retire.eq(~rx.valid & ~first & (rx_quiet_cnt>=RX_QUIET-1)),
+                      drop_retire.eq(rx_retire),
+                      drop_rx.eq(rx.valid & rx.last & discard)]
+        self.sync += If(rx_retire,first.eq(1),count.eq(0),drop.eq(0),bad.eq(0))
         reset=Signal();clear=Signal(3)
+        ok_q=Signal()  # self.ok sampled the cycle before commit (see the writes below)
         self.comb += [self.irq.eq((irq_pending & irq_enable)!=0),
-            reset.eq(self.selected & self.commit & self.write & (self.off==0x80) & self.wdata[1] & ~self.busy),
+            # Admitted on ok_q like every write (the APB response reports the same
+            # sample). The FSM holds IDLE while a write is presented; a frame that
+            # starts between the sample and the commit is dropped through its last.
+            reset.eq(self.selected & self.commit & ok_q & self.write & (self.off==0x80) & self.wdata[1]),
             clear.eq(Mux(self.selected & self.commit & self.write & (self.off==0xa4),self.wdata[:3],0))]
         self.sync += irq_pending.eq((irq_pending & ~clear)|event)
         ring_end_tx,ring_end_rx=Signal(33),Signal(33)
@@ -224,7 +249,6 @@ class EthernetDMA(LiteXModule):
         # The fabric samples ok for the response one cycle before commit and
         # holds the access stable; committing on that sample keeps the ring
         # arithmetic off every register enable and matches the response.
-        ok_q=Signal()
         self.sync += [
             ok_q.eq(self.ok),
             self.rx_delay_load.eq(0),
@@ -253,8 +277,19 @@ class EthernetDMA(LiteXModule):
                 0x8c:rxbase.eq(self.wdata),0x90:mask.eq(self.wdata),0x94:txprod.eq(self.wdata),
                 0xa0:rxcons.eq(self.wdata),0xa8:irq_enable.eq(self.wdata)}))
         ]
+        # Reset withdraws a pending frame. RX assembly restarts only when no frame can
+        # still be streaming: the 1G stream has no first marker to resync on, so a frame
+        # that is live at the reset is dropped through its last instead. A frame is live
+        # if this cycle's beat is not its last, or it is open (accepted or discarded)
+        # and a beat arrived recently (not rx_quiet). An aborted frame, accepted or
+        # discarded, is retired at the end of the quiet window (above); a reset in a
+        # retirement cycle restarts assembly (same result), so it is counted once.
+        rx_live=Signal()
+        self.comb += rx_live.eq(Mux(rx.valid,~rx.last,~first & ~rx_retire))
         self.sync += If(reset,txprod.eq(0),txcons.eq(0),rxprod.eq(0),rxcons.eq(0),fault.eq(0),
-                        first.eq(1),count.eq(0),drop.eq(0),bad.eq(0))
+                        pending.eq(0),
+                        If(rx_live,first.eq(0),drop.eq(1))
+                        .Else(first.eq(1),count.eq(0),drop.eq(0),bad.eq(0)))
         desc,chunk=Signal(256),Signal(256)
         descaddr,address=Signal(32),Signal(32)
         remaining,position=Signal(11),Signal(6)
@@ -268,8 +303,9 @@ class EthernetDMA(LiteXModule):
             tx.be.eq(Mux(remaining>=4,15,(Constant(1,5)<<remaining[:2])-1)),tx.error.eq(0),
             tx.data.eq(chunk[:32]),tx.last.eq(remaining<=4)]
         f.act('IDLE',
-            If(pending & (~available_rx | (fault!=0)),release.eq(1),
-                NextValue(self.rx_drops,self.rx_drops+1))
+            If(self.selected & self.write)
+            .Elif(pending & (~available_rx | (fault!=0)),release.eq(1),
+                drop_fsm.eq(1))
             .Elif(pending & (last_rx==0),NextValue(is_rx,1),NextValue(last_rx,1),
                 NextValue(descaddr,rxbase+((rxprod & mask)<<5)),NextState('DESC_ADDR'))
             .Elif(enabled & (fault==0) & (txprod!=txcons),NextValue(is_rx,0),NextValue(last_rx,0),

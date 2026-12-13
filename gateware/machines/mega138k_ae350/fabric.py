@@ -232,6 +232,7 @@ class AE350Fabric(LiteXModule):
         error_reg = Signal()
         off = Signal(12)
         commit = Signal()
+        far_wait = Signal(2)
         # Decode a local address copy at each APB endpoint.
         device_offsets = {}
         for device in ('audio', 'board', 'sense', 'flash', 'video', 'sd', 'usb'):
@@ -245,7 +246,7 @@ class AE350Fabric(LiteXModule):
             off.eq(addr_q[:12]),
             # One access stage admits the captured command before its single
             # commit edge. SD/Flash retain ownership until native completion.
-            commit.eq(phase & wait),
+            commit.eq(phase & wait & (far_wait == 0)),
             self.fifo.req_enable.eq(self.req_enable),
             # The pulse catcher must gate REQ as well as the counter. Otherwise
             # two CPU-clock ACK pulses can merge before the next fabric edge.
@@ -296,34 +297,115 @@ class AE350Fabric(LiteXModule):
         video_rdata = video.rdata if video is not None else 0
         legal = Signal()
         self.comb += legal.eq((addr_q[:2] == 0) & (~write_q | (strb_q == 0xf)))
+        # Far endpoints (router, SFP, Ethernet) sit across the die from the AE350
+        # macro, too far for one cycle. Their command is relayed in two register
+        # hops: the APB pins are captured on the addr_q edge (hop 1, next to the
+        # macro) and copied again every cycle (hop 2, placed beside the device).
+        # Each device also gets a local, registered copy of the commit pulse, one
+        # cycle after the fabric commit: hop 2 then has a full cycle in which the
+        # device can register an admit from it before commit (go = commit & admit).
+        # Its read data / ok are registered beside it and sampled on that same
+        # commit edge, before any read side effect lands; far accesses complete
+        # FAR_WAIT cycles after the fabric commit.
+        # wdata stays shared: it is not on the decode/CE paths.
+        FAR_WAIT = 3   # + 1 for the router's registered two-level read mux
+        legal_raw = (cpu.apb_addr[:2] == 0) & (~cpu.apb_write | (cpu.apb_strb == 0xf))
+
+        def private_cmd(name, base):
+            hop1 = {
+                'off': Signal(12, reset_less=True, name=name + '_apb_poff'),
+                'write': Signal(reset_less=True, name=name + '_apb_pwrite'),
+                'sel': Signal(name=name + '_apb_psel'),
+            }
+            cmd = {
+                'off': Signal(12, reset_less=True, name=name + '_apb_roff'),
+                'write': Signal(reset_less=True, name=name + '_apb_rwrite'),
+                'sel': Signal(name=name + '_apb_rsel'),
+                'commit': Signal(name=name + '_apb_rcommit'),
+            }
+            for sig in list(hop1.values()) + list(cmd.values()):
+                sig.attr.update({('syn_keep', 1), ('syn_preserve', 1)})
+            # hop1 sel drops on the fabric commit, so the device sees `selected` for
+            # exactly two cycles: the cycle its ok is sampled (the fabric commit
+            # cycle) and its own commit cycle. A device can therefore tell when a
+            # transaction is in flight, e.g. to hold its DMA FSM off around a reset.
+            self.sync += [
+                If(cpu.apb_select & ~cpu.apb_enable,
+                    hop1['off'].eq(cpu.apb_addr[:12]),
+                    hop1['write'].eq(cpu.apb_write),
+                    hop1['sel'].eq(legal_raw & (cpu.apb_addr[12:] == (base >> 12))),
+                ).Elif(commit,
+                    hop1['sel'].eq(0),
+                ),
+                cmd['off'].eq(hop1['off']),
+                cmd['write'].eq(hop1['write']),
+                cmd['sel'].eq(hop1['sel']),
+                cmd['commit'].eq(commit),
+            ]
+            cmd['wdata'] = wdata_q
+            return cmd
+
+        def far_read(name, ok, rdata, cmd):
+            # ok is frozen on the device's commit edge, so the response reports the
+            # sample from the cycle BEFORE the device commit: the same sample the
+            # devices admit a write on (registered admit / ok_q, see EthernetDMA).
+            # A state-dependent ok (ring indices, busy) that changes on that edge
+            # can then neither commit with PSLVERR nor skip with success.
+            ok_q = Signal(name=name + '_apb_ok_q')
+            ok_hold = Signal(name=name + '_apb_ok_hold')
+            rdata_q = Signal(32, reset_less=True, name=name + '_apb_rdata_q')
+            for sig in (ok_q, rdata_q):
+                sig.attr.update({('syn_keep', 1), ('syn_preserve', 1)})
+            self.sync += [
+                If(~cmd['commit'] & ~ok_hold, ok_q.eq(ok)),
+                If(cpu.apb_select & ~cpu.apb_enable, ok_hold.eq(0))
+                .Elif(cmd['commit'], ok_hold.eq(1)),
+                rdata_q.eq(rdata),
+            ]
+            return ok_q, rdata_q
         eth_page = Signal()
         eth = self.ethernet_management
+        eth_cmd = private_cmd('eth_mgmt', amap.ETH_BASE)
         self.comb += [eth_page.eq(addr_q[12:] == (amap.ETH_BASE >> 12)),
-            eth.off.eq(off),eth.wdata.eq(wdata_q),eth.write.eq(write_q),
-            eth.selected.eq(legal & eth_page & (off<0x10)),eth.commit.eq(commit)]
+            eth.off.eq(eth_cmd['off']),eth.wdata.eq(eth_cmd['wdata']),eth.write.eq(eth_cmd['write']),
+            eth.selected.eq(eth_cmd['sel'] & (eth_cmd['off']<0x10)),eth.commit.eq(eth_cmd['commit'])]
+        eth_ok, eth_data = far_read('eth_mgmt', eth.ok, Mux(eth_cmd['off'] < 0x10, eth.rdata, 0), eth_cmd)
         if ethernet is not None:
-            self.comb += [ethernet.off.eq(off),ethernet.wdata.eq(wdata_q),ethernet.write.eq(write_q),
-                ethernet.selected.eq(legal & eth_page & (off>=0x10)),ethernet.commit.eq(commit)]
-        eth_ok=eth.ok | (ethernet.ok if ethernet is not None else 0)
-        eth_data=Mux(off<0x10,eth.rdata,ethernet.rdata if ethernet is not None else 0)
+            ethdma_cmd = private_cmd('eth_dma', amap.ETH_BASE)
+            self.comb += [ethernet.off.eq(ethdma_cmd['off']),ethernet.wdata.eq(ethdma_cmd['wdata']),
+                ethernet.write.eq(ethdma_cmd['write']),
+                ethernet.selected.eq(ethdma_cmd['sel'] & (ethdma_cmd['off']>=0x10)),
+                ethernet.commit.eq(ethdma_cmd['commit'])]
+            ethdma_ok, ethdma_data = far_read('eth_dma', ethernet.ok,
+                                              Mux(ethdma_cmd['off'] >= 0x10, ethernet.rdata, 0), ethdma_cmd)
+            eth_ok = eth_ok | ethdma_ok
+            eth_data = eth_data | ethdma_data
         sfp_page = Signal()
         self.comb += sfp_page.eq(addr_q[12:] == (amap.SFP_BASE >> 12))
         if sfp is not None:
+            sfp_cmd = private_cmd('sfp', amap.SFP_BASE)
             self.comb += [
-                sfp.off.eq(off), sfp.wdata.eq(wdata_q), sfp.write.eq(write_q),
-                sfp.selected.eq(legal & sfp_page), sfp.commit.eq(commit),
+                sfp.off.eq(sfp_cmd['off']), sfp.wdata.eq(sfp_cmd['wdata']), sfp.write.eq(sfp_cmd['write']),
+                sfp.selected.eq(sfp_cmd['sel']), sfp.commit.eq(sfp_cmd['commit']),
             ]
-        sfp_ok = sfp.ok if sfp is not None else 0
-        sfp_data = sfp.rdata if sfp is not None else 0
+            sfp_ok, sfp_data = far_read('sfp', sfp.ok, sfp.rdata, sfp_cmd)
+        else:
+            sfp_ok, sfp_data = 0, 0
         router_page = Signal()
         self.comb += router_page.eq(addr_q[12:] == (amap.ROUTER_BASE >> 12))
         if router is not None:
+            router_cmd = private_cmd('router', amap.ROUTER_BASE)
             self.comb += [
-                router.off.eq(off), router.wdata.eq(wdata_q), router.write.eq(write_q),
-                router.selected.eq(legal & router_page), router.commit.eq(commit),
+                router.off.eq(router_cmd['off']), router.wdata.eq(router_cmd['wdata']),
+                router.write.eq(router_cmd['write']),
+                router.selected.eq(router_cmd['sel']), router.commit.eq(router_cmd['commit']),
             ]
-        router_ok = router.ok if router is not None else 0
-        router_data = router.rdata if router is not None else 0
+            router_ok, router_data = far_read('router', router.ok, router.rdata, router_cmd)
+        else:
+            router_ok, router_data = 0, 0
+        far_page = Signal()
+        self.comb += far_page.eq(eth_page | (sfp_page if sfp is not None else 0)
+                                 | (router_page if router is not None else 0))
         usb_page = Signal()
         self.comb += usb_page.eq(addr_q[12:] == (amap.USB_BASE >> 12))
         if usb is not None:
@@ -492,6 +574,22 @@ class AE350Fabric(LiteXModule):
         if gfx2d is not None:
             self.comb += [gfx2d.off.eq(gfx2d_off), gfx2d.write.eq(write_q), gfx2d.wdata.eq(wdata_q),
                           gfx2d.commit.eq(commit), gfx2d.selected.eq(legal & gfx2d_page)]
+        # The APB response loads every cycle (no clock enable): the master samples
+        # PRDATA/PSLVERR only in the cycle PREADY is high, which is the cycle after
+        # the completion edge, so the value loaded on that edge is what it sees.
+        # Without the completion decode as CE (it pulls in sd/flash/usb completion
+        # from across the die), the response flops can stay beside the AE350 pins.
+        self.sync += [
+            cpu.apb_data.eq(Mux(sd_page & legal, sd.rdata if sd is not None else 0,
+                Mux(flash_page & legal, flash_data,
+                    Mux(usb_page & legal, usb.rdata if usb is not None else 0,
+                        read_data_reg)))),
+            cpu.apb_slverr.eq(Mux(sd_page & legal,
+                                  sd.error if sd is not None else 1,
+                Mux(flash_page & legal, flash_error,
+                    Mux(usb_page & legal,
+                        usb.error if usb is not None else 1, error_reg)))),
+        ]
         self.sync += [
             If(~cpu.apb_select,
                 wait.eq(0),
@@ -503,23 +601,17 @@ class AE350Fabric(LiteXModule):
                 strb_q.eq(cpu.apb_strb),
                 wait.eq(1),
                 phase.eq(0),
+                far_wait.eq(0),
             ).Elif(wait & ~phase,
                 phase.eq(1),
+            ).Elif(wait & legal & far_page & (far_wait != FAR_WAIT),
+                far_wait.eq(far_wait + 1),
             ).Elif(wait & (~sd_page | ~legal |
                            (sd.complete if sd is not None else 1)) &
                     (~flash_page | ~legal | flash_done) &
                     (~usb_page | ~legal | usb_done),
                 wait.eq(0),
                 phase.eq(0),
-                cpu.apb_data.eq(Mux(sd_page & legal, sd.rdata if sd is not None else 0,
-                    Mux(flash_page & legal, flash_data,
-                        Mux(usb_page & legal, usb.rdata if usb is not None else 0,
-                            read_data_reg)))),
-                cpu.apb_slverr.eq(Mux(sd_page & legal,
-                                      sd.error if sd is not None else 1,
-                    Mux(flash_page & legal, flash_error,
-                        Mux(usb_page & legal,
-                            usb.error if usb is not None else 1, error_reg)))),
                 If(control, self.req_enable.eq(wdata_q[1])),
                 If(commit & irq_enable_q,
                    self.irq_enable.eq(wdata_q[0])),

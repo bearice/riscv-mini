@@ -153,7 +153,12 @@ class MemInterconnect(LiteXModule):
             ),
         ]
         if registered:
-            self.sync += If(accept_now, dispatched.eq(0)).Elif(dispatch, dispatched.eq(1))
+            # next = accept_now ? 0 : (dispatch ? 1 : dispatched), written as a toggle so
+            # synthesis keeps accept_now (late: straight from the CPU macro's HTRANS) on
+            # the D input instead of the flop's slower synchronous-reset pin.
+            flip = Signal()
+            self.comb += flip.eq(Mux(dispatched, accept_now, dispatch & ~accept_now))
+            self.sync += dispatched.eq(dispatched ^ flip)
         slave_accepted = Signal(nslaves)
         self.sync += slave_accepted.eq(sel_hit & Replicate(accept_now,nslaves))
         for i in range(nslaves):

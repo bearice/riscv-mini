@@ -80,9 +80,9 @@ class _FrameArbiter(LiteXModule):
 
         self.source = stream.Endpoint(mac128_layout())
         self.source_meta = Record(packet_meta_layout())
-        # Lookahead nexthop_id valid on the grant-lock cycle (1 cycle before Beat 0)
-        # so synchronous NexthopTable BSRAM MAC read is ready on Beat 0.
-        self.next_nexthop_id = Signal(6)
+        # Lookahead source select, valid on the grant-lock cycle (1 cycle before Beat 0),
+        # so the synchronous NexthopTable BSRAM MAC read is ready on Beat 0.
+        self.nh_sel = Signal(max=max(2, n_sources))
 
         locked = Signal()
         grant = Signal(max=max(2, n_sources))
@@ -102,11 +102,7 @@ class _FrameArbiter(LiteXModule):
             cases[prev] = [rr_grant.eq(expr_g), rr_valid.eq(expr_v)]
         self.comb += Case(last_grant, cases)
 
-        nh_sel = Signal(max=max(2, n_sources))
-        self.comb += [
-            nh_sel.eq(Mux(locked, grant, rr_grant)),
-            Case(nh_sel, {i: self.next_nexthop_id.eq(self.metas[i].nexthop_id[:6]) for i in range(n_sources)}),
-        ]
+        self.comb += self.nh_sel.eq(Mux(locked, grant, rr_grant))
 
         # Registered grant: eliminates combinational cross-port req -> ready path.
         # Adds 1 cycle of inter-frame arbitration latency (absorbed by 10G IFG).
@@ -225,7 +221,7 @@ class RouterTop(LiteXModule):
         tbl_req_cdc = ResetInserter(['sys'])(
             crossing(
                 [('op', 8), ('addr', 32), ('data0', 32), ('data1', 32), ('data2', 32), ('data3', 32)],
-                'sys', 'eth_xgmac',
+                'sys', 'eth_xgmac', name='rtr_tbl_req',
             )
         )
         tbl_resp_cdc = ResetInserter(['sys'])(
@@ -256,7 +252,8 @@ class RouterTop(LiteXModule):
         # response (DONE) is held back TBL_RESP_DELAY cycles. Every frame whose lookup could
         # still see the pre-write table state has then committed to its PacketBuffer and is
         # counted in FENCEn.enqueued before software can observe DONE and sample the fence.
-        TBL_RESP_DELAY = self.POLICY_STAGES + 4
+        # (+ the L3 table's own registered write stage, the slowest table to apply a write)
+        TBL_RESP_DELAY = self.POLICY_STAGES + 4 + max(l3_route.WR_LATENCY, vif_table.WR_LATENCY)
         tbl_wait = Signal(max=TBL_RESP_DELAY + 1)
         tbl_resp_now = Signal()
         self.comb += [
@@ -414,6 +411,8 @@ class RouterTop(LiteXModule):
                 vif_lk.has_vlan.eq(parser.meta.has_vlan),
                 vif_lk.vlan_id.eq(parser.meta.vlan_id),
             ]
+            short_frame = Signal(name=f'rtr_p{idx}_short_frame')
+            self.comb += short_frame.eq(parser.meta.pkt_len <= 16)
             s1_fields = [
                 ('bcast_arp', (parser.meta.l3_type == L3_ARP) | parser.dst_is_bcast),
                 # Group bit of the first DMAC byte (wire byte 0, bit 0): multicast incl. IPv6 ND 33:33:..
@@ -424,17 +423,20 @@ class RouterTop(LiteXModule):
                 # defeats the length checks) are router-processed: slow path
                 ('slow', parser.ipv4_opts | ((parser.meta.l3_type == L3_IPV6) & (parser.meta.l4_proto == 0))),
                 ('ip_len', parser.ip_len),
-                ('vif_hit', vif_lk.hit),
-                ('vif_l3', vif_lk.l3_en),
-                ('vif', vif_lk.vif_id),
-                ('vrf', vif_lk.vrf_id),
+                # The VIF match vector is registered from the previous cycle's parser
+                # fields (see VIFTable), valid only for frames of >= 2 beats. A <= 16-byte
+                # frame is punted LOCAL_CPU anyway; it reports a VIF miss.
+                ('vif_hit', vif_lk.hit & ~short_frame),
+                ('vif_l3', vif_lk.l3_en & ~short_frame),
+                ('vif', Mux(short_frame, 0, vif_lk.vif_id)),
+                ('vrf', Mux(short_frame, 0, vif_lk.vrf_id)),
                 # Parser fields the decision needs, carried in flops so no BSRAM output
                 # (metadata ring) sits on the decision path
                 ('l3_type', parser.meta.l3_type),
                 ('ttl', parser.meta.ttl),
                 ('has_vlan', parser.meta.has_vlan),
                 ('in_port', parser.meta.in_port),
-                ('short', parser.meta.pkt_len <= 16),
+                ('short', short_frame),
             ]
             if idx == 0:
                 s1_fields.append(('cpu_port', p0_cpu_out_port_reg))
@@ -706,7 +708,9 @@ class RouterTop(LiteXModule):
             self.rewriters.append(rw)
             nh_eg = nexthop.egress[idx]
             self.comb += [
-                nh_eg.idx.eq(arb.next_nexthop_id),
+                nh_eg.idx0.eq(arb.metas[0].nexthop_id[:6]),
+                nh_eg.idx1.eq(arb.metas[1].nexthop_id[:6]),
+                nh_eg.sel.eq(arb.nh_sel),
                 arb.source.connect(rw.sink),
                 rw.meta.raw_bits().eq(arb.source_meta.raw_bits()),
                 rw.new_dmac.eq(nh_eg.dmac),
@@ -862,12 +866,28 @@ class RouterTop(LiteXModule):
             core_read_hit.eq(Cat(*[self.off == o for o in read_map]) != 0),
             core_write_hit.eq(Cat(*[self.off == o for o in writable_offs]) != 0),
             core_ok.eq(self.selected & (self.off < 0x80) & Mux(self.write, core_write_hit, core_read_hit)),
-            Case(self.off, {
-                **{o: core_rdata.eq(v) for o, v in read_map.items()},
-                'default': core_rdata.eq(0),
-            }),
             self.ok.eq(Mux(self.off >= 0x80, self.dma.ok, core_ok)),
-            self.rdata.eq(Mux(self.off >= 0x80, self.dma.rdata, core_rdata)),
+        ]
+        # Read data is a two-level registered mux: the counters and command registers
+        # it gathers are spread over the whole router, too far apart for one cycle.
+        # Level 1 picks a word inside each 16-byte group (registered, one flop group
+        # per source cluster); level 2 picks the group with the registered offset.
+        # The fabric holds far reads for READ_LATENCY cycles after the offset settles.
+        self.READ_LATENCY = 1
+        groups = {}
+        for o, v in read_map.items():
+            groups.setdefault(o >> 4, {})[(o >> 2) & 3] = v
+        grp_q = {}
+        for g, words in groups.items():
+            q = Signal(32, reset_less=True, name=f'rtr_csr_rd_g{g}')
+            self.sync += Case(self.off[2:4], {**{w: q.eq(v) for w, v in words.items()}, 'default': q.eq(0)})
+            grp_q[g] = q
+        dma_q = Signal(32, reset_less=True, name='rtr_csr_rd_dma')
+        off_q = Signal(12, reset_less=True, name='rtr_csr_rd_off')
+        self.sync += [dma_q.eq(self.dma.rdata), off_q.eq(self.off)]
+        self.comb += [
+            Case(off_q[4:12], {**{g: core_rdata.eq(q) for g, q in grp_q.items()}, 'default': core_rdata.eq(0)}),
+            self.rdata.eq(Mux(off_q >= 0x80, dma_q, core_rdata)),
         ]
 
         admit = Signal()

@@ -301,14 +301,23 @@ class DDRSoC(LiteXModule):
         # Transfer one coherent, held diagnostic snapshot through a request /
         # acknowledge handshake. MultiReg on each live counter bit is unsafe.
         # Only the exported words cross; the full recorder stays in DDR.
-        recorder = [self.ddr_port.rec_w, self.ddr_port.rec_w_mask,
-                    self.ddr_port.rec_w_data[:32], self.ddr_port.rec_r,
-                    self.ddr_port.rec_r_sel[:32], self.ddr_port.rec_r_blk[:32],
-                    self.ddr_port.rec_r_blk[32:64],
-                    Cat(self.ddr_port.rec_w_n, self.ddr_port.rec_r_n)]
-        self.recorder_cdc = BusSynchronizer(256, 'ddr', 'sys')
-        self.comb += self.recorder_cdc.i.eq(Cat(*recorder))
-        snapshot = [self.recorder_cdc.o[i*32:(i+1)*32] for i in range(8)]
+        # The packed handshake counters (word 7: DDR_CSR+0x3c, and the halves the
+        # image ABI exports at +0x14/+0x18) always cross. The trace words 0..6
+        # (DDR_CSR+0x20..+0x38) exist only with DDR3AHB(trace_recorder=True);
+        # otherwise they read 0.
+        counters = Cat(self.ddr_port.rec_w_n, self.ddr_port.rec_r_n)
+        if self.ddr_port.trace_recorder:
+            recorder = [self.ddr_port.rec_w, self.ddr_port.rec_w_mask,
+                        self.ddr_port.rec_w_data[:32], self.ddr_port.rec_r,
+                        self.ddr_port.rec_r_sel[:32], self.ddr_port.rec_r_blk[:32],
+                        self.ddr_port.rec_r_blk[32:64], counters]
+            self.recorder_cdc = BusSynchronizer(256, 'ddr', 'sys')
+            self.comb += self.recorder_cdc.i.eq(Cat(*recorder))
+            snapshot = [self.recorder_cdc.o[i*32:(i+1)*32] for i in range(8)]
+        else:
+            self.recorder_cdc = BusSynchronizer(32, 'ddr', 'sys')
+            self.comb += self.recorder_cdc.i.eq(counters)
+            snapshot = [Constant(0, 32)] * 7 + [self.recorder_cdc.o]
         # 112 bits are the existing diagnostic words. The next two 32-bit
         # words are mem-domain counters at 0x44 and 0x48, outside the image ABI.
         self.data_cdc = BusSynchronizer(176, 'mem', 'sys')
