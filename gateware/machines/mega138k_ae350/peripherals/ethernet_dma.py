@@ -26,32 +26,27 @@ class EthernetDDRPort(LiteXModule):
                                  name=f'{name}_ddr_req')
         self.responses=r=crossing([('data',256)],'ddr','sys',name=f'{name}_ddr_resp')
         f=OneHotFSM(reset_state='IDLE');self.backend=ClockDomainsRenamer('ddr')(f)
-        addr,data,mask=Signal(32,reset_less=True),Signal(256,reset_less=True),Signal(32,reset_less=True)
-        write=Signal();result=Signal(256,reset_less=True)
-        idle_ce=[Signal(reset=1,name=f'eth_ddr_idle_ce{k}') for k in range(10)]
-        for _s in idle_ce:_s.attr.add(('syn_preserve',1))
-        idle_ce_next=(f.ongoing('IDLE') & ~q.source.valid) | (f.ongoing('RESP') & r.sink.ready)
-        self.sync.ddr += [
-            *[s.eq(idle_ce_next) for s in idle_ce],
-            If(idle_ce[0],addr.eq(q.source.addr),write.eq(q.source.write)),
-            If(idle_ce[1],mask.eq(q.source.mask)),
-            *[If(idle_ce[2+k],data[32*k:32*(k+1)].eq(q.source.data[32*k:32*(k+1)])) for k in range(8)],
-        ]
-        self.comb += [ui.addr.eq(addr[2:31]),ui.cmd.eq(Mux(write,0,1)),ui.burst.eq(0),
-            ui.wr_data.eq(data),ui.wr_data_mask.eq(mask),ui.wr_data_end.eq(ui.wr_data_en),
-            r.sink.data.eq(result)]
-        # IDLE samples the request head every cycle, so neither the CDC valid
-        # nor the arbiter's ready enables the 256-bit registers. Write
-        # acknowledgements carry stale data that no client reads.
-        f.act('IDLE',q.source.ready.eq(1),If(q.source.valid,NextState('SEND')))
-        f.act('SEND',self.pending.eq(1),ui.cmd_en.eq(~write|ui.wr_data_rdy),
-            ui.wr_data_en.eq(write & ui.cmd_ready & ui.wr_data_rdy),
-            If(ui.cmd_ready & (~write|ui.wr_data_rdy),
-                If(write,NextState('RESP')).Else(NextState('READ'))))
+        # The request stays at the CDC head (the block-RAM output register) until
+        # the controller accepts it, and a registered one-shot pops it on the next
+        # cycle: no copy of the 320-bit head, and neither the arbiter's ready nor
+        # the FSM decode reaches the FIFO read address.
+        pop,accept=Signal(),Signal()
+        self.comb += [ui.addr.eq(q.source.addr[2:31]),ui.cmd.eq(Mux(q.source.write,0,1)),ui.burst.eq(0),
+            ui.wr_data.eq(q.source.data),ui.wr_data_mask.eq(q.source.mask),ui.wr_data_end.eq(ui.wr_data_en),
+            q.source.ready.eq(pop),accept.eq(ui.cmd_ready & (~q.source.write|ui.wr_data_rdy)),
+            r.sink.data.eq(ui.rd_data)]
+        self.sync.ddr += pop.eq(f.ongoing('SEND') & accept)
+        # A read starts only while the response queue has room. Only this port
+        # writes that queue, so the room remains when the data returns, and the
+        # arbiter's registered response goes straight in. Write acknowledgements
+        # carry stale data that no client reads.
+        f.act('IDLE',If(q.source.valid & ~pop & (q.source.write|r.sink.ready),NextState('SEND')))
+        f.act('SEND',self.pending.eq(1),ui.cmd_en.eq(~q.source.write|ui.wr_data_rdy),
+            ui.wr_data_en.eq(q.source.write & ui.cmd_ready & ui.wr_data_rdy),
+            If(accept,If(q.source.write,NextState('RESP')).Else(NextState('READ'))))
         # The arbiter raises rd_data_valid only for this port's own read,
-        # which is outstanding only in READ; the capture needs no state.
-        self.sync.ddr += If(ui.rd_data_valid,result.eq(ui.rd_data))
-        f.act('READ',If(ui.rd_data_valid,NextState('RESP')))
+        # which is outstanding only in READ.
+        f.act('READ',r.sink.valid.eq(ui.rd_data_valid),If(ui.rd_data_valid,NextState('IDLE')))
         f.act('RESP',r.sink.valid.eq(1),If(r.sink.ready,NextState('IDLE')))
 
 

@@ -14,6 +14,7 @@ zero new global clock domains):
 """
 from migen import *
 from migen.genlib.cdc import BusSynchronizer, MultiReg
+from gateware.machines.mega138k_ae350.cdc_lean import CounterMirror
 from litex.gen import LiteXModule
 from litex.soc.interconnect import stream
 
@@ -221,11 +222,11 @@ class RouterTop(LiteXModule):
         tbl_req_cdc = ResetInserter(['sys'])(
             crossing(
                 [('op', 8), ('addr', 32), ('data0', 32), ('data1', 32), ('data2', 32), ('data3', 32)],
-                'sys', 'eth_xgmac', name='rtr_tbl_req',
+                'sys', 'eth_xgmac', name='rtr_tbl_req', depth=2,
             )
         )
         tbl_resp_cdc = ResetInserter(['sys'])(
-            crossing([('status', 8), ('rdata0', 32)], 'eth_xgmac', 'sys')
+            crossing([('status', 8), ('rdata0', 32)], 'eth_xgmac', 'sys', depth=2)
         )
         self.submodules.tbl_req_cdc = tbl_req_cdc
         self.submodules.tbl_resp_cdc = tbl_resp_cdc
@@ -732,14 +733,15 @@ class RouterTop(LiteXModule):
         rx_buf_drops_sys = [Signal(32) for _ in range(2)]
         rx_err_drops_sys = [Signal(32) for _ in range(2)]
         pol_drops_sys = [Signal(32) for _ in range(2)]
-        for idx in range(2):
-            self.specials += [
-                MultiReg(self.pkt_bufs[idx].used_beats, buf_used_sys[idx], 'sys'),
-                MultiReg(self.pkt_bufs[idx].rx_ok_frames, rx_ok_sys[idx], 'sys'),
-                MultiReg(self.pkt_bufs[idx].rx_buf_drops, rx_buf_drops_sys[idx], 'sys'),
-                MultiReg(self.pkt_bufs[idx].rx_err_drops, rx_err_drops_sys[idx], 'sys'),
-                MultiReg(self.pkt_bufs[idx].policy_drops, pol_drops_sys[idx], 'sys'),
-            ]
+        # One shared snapshot instead of a 2-stage MultiReg per counter; each value
+        # read is a value the counter really held.
+        mirrored = [pair for i, b in enumerate(self.pkt_bufs)
+                    for pair in ((b.used_beats, buf_used_sys[i]), (b.rx_ok_frames, rx_ok_sys[i]),
+                                 (b.rx_buf_drops, rx_buf_drops_sys[i]),
+                                 (b.rx_err_drops, rx_err_drops_sys[i]),
+                                 (b.policy_drops, pol_drops_sys[i]))]
+        self.submodules.stat_mirror = stat_mirror = CounterMirror([v for v, _ in mirrored], 'eth_xgmac')
+        self.comb += [dst.eq(o) for (_, dst), o in zip(mirrored, stat_mirror.o)]
 
         # Drain fence counters (FENCE0 0x30 / FENCE1 0x34: [15:0] enqueued, [31:16] retired).
         # Each crosses as a Gray code that steps by at most one per eth_xgmac cycle, so a

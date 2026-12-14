@@ -17,6 +17,7 @@ from pathlib import Path
 
 from migen import *
 from migen.genlib.cdc import MultiReg
+from gateware.machines.mega138k_ae350.cdc_lean import CounterMirror
 from migen.genlib.resetsync import AsyncResetSynchronizer
 from litex.gen import LiteXModule
 from litex.soc.interconnect import stream
@@ -355,12 +356,18 @@ class EthernetSFP10G(LiteXModule):
                 MultiReg(ber_count[idx], ber_sys[idx], 'sys'),
                 MultiReg(errored_block_count[idx], err_blk_sys[idx], 'sys'),
                 MultiReg(debug_vector[idx], dbg_sys[idx], 'sys'),
-                MultiReg(self.macs[idx].rx.rx_frames, rx_frames_sys[idx], 'sys'),
-                MultiReg(self.macs[idx].rx.rx_bytes, rx_bytes_sys[idx], 'sys'),
-                MultiReg(self.macs[idx].rx.rx_crc_errors, rx_crc_err_sys[idx], 'sys'),
-                MultiReg(self.macs[idx].tx.tx_frames, tx_frames_sys[idx], 'sys'),
-                MultiReg(self.macs[idx].tx.tx_bytes, tx_bytes_sys[idx], 'sys'),
             ]
+
+        # MAC statistics: one shared snapshot instead of a 2-stage MultiReg per
+        # counter; each value read is a value the counter really held.
+        stat_sys = [rx_frames_sys, rx_bytes_sys, rx_crc_err_sys, tx_frames_sys, tx_bytes_sys]
+        stat_src = [[m.rx.rx_frames, m.rx.rx_bytes, m.rx.rx_crc_errors, m.tx.tx_frames, m.tx.tx_bytes]
+                    for m in self.macs]
+        self.submodules.stat_mirror = stat_mirror = CounterMirror(
+            [stat_src[idx][k] for idx in range(2) for k in range(5)], 'eth_xgmac')
+        for idx in range(2):
+            for k in range(5):
+                self.comb += stat_sys[k][idx].eq(stat_mirror.o[idx * 5 + k])
 
         # ---------------------------------------------------------------------
         # APB Register Map (0xF80B0000)

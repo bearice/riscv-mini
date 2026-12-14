@@ -459,8 +459,11 @@ class XGMAC128RX(LiteXModule):
         hold_data = Signal(128)
         frame_err = Signal()
 
+        # The tail beat of a frame that ends past byte 4 leaves one cycle after
+        # its predecessor; it parks in hold_data (empty once its predecessor has
+        # been sent). The next frame's first beat can load hold_data no earlier
+        # than that flush cycle, while the flush still reads the old value.
         flush_valid = Signal()
-        flush_data = Signal(128)
         flush_keep = Signal(16)
         flush_err = Signal()
 
@@ -485,7 +488,7 @@ class XGMAC128RX(LiteXModule):
 
             If(flush_valid,
                 self.source.valid.eq(1),
-                self.source.data.eq(flush_data),
+                self.source.data.eq(hold_data),
                 self.source.keep.eq(flush_keep),
                 self.source.last.eq(1),
                 self.source.error.eq(flush_err),
@@ -533,7 +536,7 @@ class XGMAC128RX(LiteXModule):
                             self.source.error.eq(0),
                         ),
                         flush_valid.eq(1),
-                        flush_data.eq(s3_data),
+                        hold_data.eq(s3_data),
                         flush_keep.eq(tpos_minus4_keep),
                         flush_err.eq(total_err),
                     ),

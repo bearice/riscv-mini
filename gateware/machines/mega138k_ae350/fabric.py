@@ -307,7 +307,7 @@ class AE350Fabric(LiteXModule):
         # Its read data / ok are registered beside it and sampled on that same
         # commit edge, before any read side effect lands; far accesses complete
         # FAR_WAIT cycles after the fabric commit.
-        # wdata stays shared: it is not on the decode/CE paths.
+        # Each far device also gets its own wdata copy at hop 2 (see private_cmd).
         FAR_WAIT = 3   # + 1 for the router's registered two-level read mux
         legal_raw = (cpu.apb_addr[:2] == 0) & (~cpu.apb_write | (cpu.apb_strb == 0xf))
 
@@ -342,7 +342,13 @@ class AE350Fabric(LiteXModule):
                 cmd['sel'].eq(hop1['sel']),
                 cmd['commit'].eq(commit),
             ]
-            cmd['wdata'] = wdata_q
+            # wdata_q is captured on the same edge as hop 1, so a per-device copy
+            # made every cycle stays aligned with cmd['off']. Some devices check
+            # write data in their registered ok, so the shared wdata_q must not
+            # reach across the die to them.
+            cmd['wdata'] = Signal(32, reset_less=True, name=name + '_apb_rwdata')
+            cmd['wdata'].attr.update({('syn_keep', 1), ('syn_preserve', 1)})
+            self.sync += cmd['wdata'].eq(wdata_q)
             return cmd
 
         def far_read(name, ok, rdata, cmd):

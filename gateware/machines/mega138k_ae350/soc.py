@@ -19,6 +19,7 @@ from migen import *
 from migen.fhdl.specials import Tristate
 from migen.genlib.resetsync import AsyncResetSynchronizer
 from migen.genlib.cdc import MultiReg, BusSynchronizer
+from gateware.machines.mega138k_ae350.cdc_lean import LeanBusSynchronizer
 from litex.gen import LiteXModule, Open
 from litex.build.generic_platform import Pins, IOStandard, Subsignal, Misc
 from litex.build.gowin.common import gowin_special_overrides
@@ -311,16 +312,16 @@ class DDRSoC(LiteXModule):
                         self.ddr_port.rec_w_data[:32], self.ddr_port.rec_r,
                         self.ddr_port.rec_r_sel[:32], self.ddr_port.rec_r_blk[:32],
                         self.ddr_port.rec_r_blk[32:64], counters]
-            self.recorder_cdc = BusSynchronizer(256, 'ddr', 'sys')
+            self.recorder_cdc = LeanBusSynchronizer(256, 'ddr', 'sys')
             self.comb += self.recorder_cdc.i.eq(Cat(*recorder))
             snapshot = [self.recorder_cdc.o[i*32:(i+1)*32] for i in range(8)]
         else:
-            self.recorder_cdc = BusSynchronizer(32, 'ddr', 'sys')
+            self.recorder_cdc = LeanBusSynchronizer(32, 'ddr', 'sys')
             self.comb += self.recorder_cdc.i.eq(counters)
             snapshot = [Constant(0, 32)] * 7 + [self.recorder_cdc.o]
         # 112 bits are the existing diagnostic words. The next two 32-bit
         # words are mem-domain counters at 0x44 and 0x48, outside the image ABI.
-        self.data_cdc = BusSynchronizer(176, 'mem', 'sys')
+        self.data_cdc = LeanBusSynchronizer(176, 'mem', 'sys')
         self.comb += self.data_cdc.i.eq(Cat(self.ddr_port.debug, self.ddr_port.debug_hi,
                                           self.ddr_port.last_control,
                                           self.ddr_port.write_control, self.ddr_port.read_control,
@@ -528,6 +529,9 @@ class DDRSoC(LiteXModule):
                 for j in range(2)
                 for name in ('rtr_p%d_meta_dl' % j, 'rtr_nh_meta%d' % j)
             ] if self.router is not None else []),
+            # The 64-entry SD read FIFO: one block RAM instead of ~900 flip-flops
+            # plus a 64:1 read multiplexer (GW5AST has no distributed RAM).
+            'puts $syn_constraints {INS "ae350_sd_rd_fifo" syn_ramstyle=block_ram}',
             'close $syn_constraints',
         ]
         # Onboard RGMII management PHY is always dedicated to EthernetDMA as the OS management port.

@@ -90,8 +90,10 @@ def name_memory(module, name):
     return module
 
 
-def crossing(layout, source, target, fifo=RegisteredFlagAsyncFIFO, name=None):
-    wrapper = stream._FIFOWrapper(fifo, layout, 4)
+def crossing(layout, source, target, fifo=RegisteredFlagAsyncFIFO, name=None, depth=4):
+    """Async stream FIFO. ``depth=2`` suits request/response channels with one
+    transaction outstanding: the entries are flip-flops plus a read mux."""
+    wrapper = stream._FIFOWrapper(fifo, layout, depth)
     if name is not None:
         name_memory(wrapper, name)
     return ClockDomainsRenamer({'write':source,'read':target})(wrapper)
@@ -100,8 +102,9 @@ def crossing(layout, source, target, fifo=RegisteredFlagAsyncFIFO, name=None):
 class AHBClockCrossing(LiteXModule):
     """One owned beat; cancellation cannot discard an accepted transaction."""
     def __init__(self, slave, master):
-        self.requests=crossing([('addr',32),('data',32),('write',1),('size',3)],'sys','mem')
-        self.responses=crossing([('data',32),('error',1)],'mem','sys')
+        # One beat is owned at a time, so two entries never fill.
+        self.requests=crossing([('addr',32),('data',32),('write',1),('size',3)],'sys','mem',depth=2)
+        self.responses=crossing([('data',32),('error',1)],'mem','sys',depth=2)
         req,resp=self.requests,self.responses
         addr,data=Signal(32),Signal(32)
         write,size=Signal(),Signal(3)
@@ -156,9 +159,10 @@ class SDClockCrossing(LiteXModule):
             self.specials += MultiReg(held,nack,'mem')
             self.sync += If(ack,held.eq(1)).Elif(~synchronized,held.eq(0))
             self.comb += request.eq(synchronized & ~held & ~ack)
-        self.requests=crossing([('off',12),('data',32),('write',1)],'sys','mem')
+        # One APB operation is in flight at a time, so two entries never fill.
+        self.requests=crossing([('off',12),('data',32),('write',1)],'sys','mem',depth=2)
         # The APB select/commit decode pops the response.
-        self.responses=crossing([('data',32),('error',1)],'mem','sys',PrefetchHeadFIFO)
+        self.responses=crossing([('data',32),('error',1)],'mem','sys',PrefetchHeadFIFO,depth=2)
         req,resp=self.requests,self.responses
         # The fabric holds select, commit and the operands until completion,
         # so the request FIFO's write enable can be a register of its own
