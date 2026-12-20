@@ -56,8 +56,6 @@ def add_sfp_sources(platform):
         if hasattr(platform.toolchain, 'additional_cst_commands'):
             platform.toolchain.additional_cst_commands.extend([
                 'INS_LOC "Xge_pll/PLL_inst" PLL_L[1];',
-                'CLOCK_LOC "ethernetsfp10g_xge_clk" BUFG = CLK;',
-                'CLOCK_LOC "ethernetsfp10g_xgmac_clk" BUFG = CLK;',
             ])
 
 
@@ -106,6 +104,9 @@ class EthernetSFP10G(LiteXModule):
             o_clkout1=xgmac_clk,
             o_lock=xge_clk_lock,
         )
+        # Global clock buffers; the net names resolve at Verilog emission.
+        for clock in (xge_clk, xgmac_clk):
+            platform.add_platform_command('CLOCK_LOC "{clock}" BUFG = CLK;', clock=clock)
 
         self.clock_domains.cd_eth_xgmii = ClockDomain('eth_xgmii')
         self.clock_domains.cd_eth_xgmac = ClockDomain('eth_xgmac')
@@ -239,10 +240,12 @@ class EthernetSFP10G(LiteXModule):
             mac = ClockDomainsRenamer('eth_xgmac')(XGMAC128())
             # The MAC RX cannot be stalled, but its consumers can (the router's
             # frame-locked ingress arbiter, CPU inject, a full peer TX FIFO).
-            # 256-beat x 128-bit = 4 KiB per-port elastic buffer with per-frame
+            # 512-beat x 128-bit = 8 KiB per-port elastic buffer with per-frame
             # admission, then a strictly registered PipeValid stage (no
-            # combinational bypass) to cut the BSRAM DO path cleanly.
-            rx_fifo = ClockDomainsRenamer('eth_xgmac')(XGMAC128RxFrameFIFO(depth=256, reserve=128))
+            # combinational bypass) to cut the BSRAM DO path cleanly. 512 beats
+            # (same 5 x 36-bit BSRAM columns as 256 at this width) absorb the
+            # backlog a port builds while its pipe carries recirculated frames.
+            rx_fifo = ClockDomainsRenamer('eth_xgmac')(XGMAC128RxFrameFIFO(depth=512, reserve=128))
             rx_buf = ClockDomainsRenamer('eth_xgmac')(
                 stream.PipeValid(mac128_layout())
             )

@@ -479,6 +479,13 @@ class XGMAC128RX(LiteXModule):
 
         total_err = Signal()
         self.comb += total_err.eq(Mux(s3_first, s3_err, frame_err | s3_err) | ~fcs_ok)
+        # The error counter counts one cycle late: the CRC tail + residue compare stays
+        # off its 32-bit carry chain (it ends in one flop instead).
+        crc_err_pulse = Signal()
+        self.sync += [
+            crc_err_pulse.eq(s3_valid & s3_term & total_err),
+            If(crc_err_pulse, self.rx_crc_errors.eq(self.rx_crc_errors + 1)),
+        ]
 
         self.sync += [
             self.source.valid.eq(0),
@@ -516,9 +523,6 @@ class XGMAC128RX(LiteXModule):
                     hold_valid.eq(0),
                     self.rx_frames.eq(self.rx_frames + 1),
                     self.rx_bytes.eq(self.rx_bytes + s3_tpos),
-                    If(total_err,
-                        self.rx_crc_errors.eq(self.rx_crc_errors + 1),
-                    ),
                     If(s3_tpos <= 4,
                         If(hold_valid,
                             self.source.valid.eq(1),
@@ -939,8 +943,15 @@ class XGMAC128TxFrameFIFO(LiteXModule):
         gate = Signal()
         frames_nz = Signal()
         near_full = Signal()
+        # Registered write-ready: the FIFO occupancy never reaches the upstream egress
+        # arbiter / PacketBuffer read logic combinationally. level <= depth-3 last cycle
+        # leaves room for the one write that ready_r may still admit this cycle.
+        ready_r = Signal()
+        self.sync += ready_r.eq(fifo.level < depth - 2)
         self.comb += [
-            self.sink.connect(fifo.sink),
+            self.sink.connect(fifo.sink, omit={'valid', 'ready'}),
+            fifo.sink.valid.eq(self.sink.valid & ready_r),
+            self.sink.ready.eq(ready_r),
             in_last.eq(self.sink.valid & self.sink.ready & self.sink.last),
             gate.eq(in_frame | frames_nz | near_full),
             self.source.valid.eq(fifo.source.valid & gate),
@@ -958,7 +969,10 @@ class XGMAC128TxFrameFIFO(LiteXModule):
         self.comb += frames_next.eq(frames + in_last - (out_fire & self.source.last))
         self.sync += [
             frames.eq(frames_next),
-            frames_nz.eq(frames_next != 0),
+            # == (frames_next != 0), flattened so the late BSRAM-output `last` only
+            # passes one AND/OR level instead of the subtract + 9-bit compare.
+            frames_nz.eq(in_last | (frames >= 2) |
+                         ((frames == 1) & ~(out_fire & self.source.last))),
             near_full.eq(fifo.level >= depth - 8),
             If(out_fire,
                 in_frame.eq(~self.source.last),

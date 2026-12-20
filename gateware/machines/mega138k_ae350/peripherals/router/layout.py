@@ -4,7 +4,7 @@ All router data-plane modules operate in the 78.125 MHz ``eth_xgmac`` domain
 (128-bit = 16 bytes/cycle = 10 Gbps per pipe). No new global clock domains
 are introduced.
 
-PacketMeta total width: 257 bits (kept compact to preserve GW5AST-138B CLS).
+PacketMeta total width: 261 bits (kept compact to preserve GW5AST-138B CLS).
 RouterDMA header: 128 bits (16 bytes = exactly 1 data-plane beat = 1/2 DDR beat).
 """
 from migen import *
@@ -65,6 +65,7 @@ TABLE_L3_V4 = 2
 TABLE_L3_V6 = 3
 TABLE_NEXTHOP = 4
 TABLE_MY_MAC = 5
+TABLE_VNI = 6
 
 # RouterDMA header flags (word 0 bits [7:4])
 DMA_FLAG_DIRECT_TX = 1 << 0
@@ -72,13 +73,17 @@ DMA_FLAG_CSUM_VALID = 1 << 1
 
 
 def packet_meta_layout():
-    """Compact 257-bit metadata carried alongside each packet through the pipeline."""
+    """Compact 261-bit metadata carried alongside each packet through the pipeline."""
     return [
-        # Ingress & virtual interface identity (16b)
+        # Ingress & virtual interface identity (20b)
         ('in_port', 2),
         ('recirc_cnt', 2),
         ('vif', 8),
         ('vrf', 4),
+        # Tunnel local id: for ACT_RECIRC frames the tunnel the outer frame terminates on
+        # (VNI CAM result); for recirculated inner frames (in_port PORT_RECIRC) the tunnel
+        # they came out of, used as the VIF key instead of the inner VLAN.
+        ('tun_id', 4),
         # Parsed frame fields (219b)
         ('pkt_len', 12),
         ('ethertype', 16),
@@ -120,7 +125,7 @@ def pack_dma_header(meta, out_port=0, flags=0):
 
     Word 0 [31:0]:  in_port[1:0] | out_port[3:2] | flags[7:4] | punt_reason[11:8]
                     | l3_type[14:12] | has_vlan[15] | pkt_len[27:16] | tunnel_type[29:28]
-    Word 1 [63:32]: vif[7:0] | vrf[11:8] | l3_offset[21:16] | l4_offset[28:22]
+    Word 1 [63:32]: vif[7:0] | vrf[11:8] | tun_id[15:12] | l3_offset[21:16] | l4_offset[28:22]
     Word 2 [95:64]: vlan_id[11:0] | l4_proto[23:16] | recirc_cnt[25:24] | tcp_flags[31:26]
     Word 3 [127:96]: flow_hash[31:0]
     """
@@ -138,7 +143,7 @@ def pack_dma_header(meta, out_port=0, flags=0):
     w1 = Cat(
         meta.vif,
         meta.vrf,
-        Constant(0, 4),
+        meta.tun_id,
         meta.l3_offset,
         meta.l4_offset,
         Constant(0, 3),
@@ -172,6 +177,7 @@ def unpack_dma_header(word128):
         'tunnel_type': w0[28:30],
         'vif': w1[0:8],
         'vrf': w1[8:12],
+        'tun_id': w1[12:16],
         'l3_offset': w1[16:22],
         'l4_offset': w1[22:29],
         'vlan_id': w2[0:12],

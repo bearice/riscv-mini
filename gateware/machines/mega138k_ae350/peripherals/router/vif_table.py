@@ -6,8 +6,11 @@ Pipe 0 and Pipe 1 look up concurrently in 1 cycle with zero BSRAM cost.
 
 Table Command Format (table_id = 0x1, addr = entry index 0..15):
   data0[0]     : valid
-  data0[1]     : port (0=SFP0, 1=SFP1)
+  data0[1]     : port[0]  (port 0=SFP0, 1=SFP1, 3=PORT_RECIRC tunnel)
   data0[2]     : match_vlan (1=tagged frame matching vid, 0=untagged frame)
+  data0[3]     : port[1]
+  For port 3 (recirculated tunnel inner frames) the lookup key is the frame's
+  tun_id instead of its VLAN: program match_vlan=1 and vlan_id=tun_id.
   data0[15:4]  : vlan_id (12-bit)
   data0[23:16] : vif_id (8-bit)
   data0[27:24] : vrf_id (4-bit)
@@ -51,7 +54,7 @@ class VIFTable(LiteXModule):
 
         # Storage arrays (compact FF CAM: 16 x ~42 bits = ~672 FFs, 0 BSRAM)
         e_valid = [Signal() for _ in range(n_entries)]
-        e_port = [Signal() for _ in range(n_entries)]
+        e_port = [Signal(2) for _ in range(n_entries)]
         e_m_vlan = [Signal() for _ in range(n_entries)]
         e_vid = [Signal(12) for _ in range(n_entries)]
         e_vif = [Signal(8) for _ in range(n_entries)]
@@ -77,7 +80,7 @@ class VIFTable(LiteXModule):
             self.sync += [
                 If(we[i],
                     e_valid[i].eq(wq_d0[0]),
-                    e_port[i].eq(wq_d0[1]),
+                    e_port[i].eq(Cat(wq_d0[1], wq_d0[3])),
                     e_m_vlan[i].eq(wq_d0[2]),
                     e_vid[i].eq(wq_d0[4:16]),
                     e_vif[i].eq(wq_d0[16:24]),
@@ -102,7 +105,7 @@ class VIFTable(LiteXModule):
         self.lookups = []
         for _ in range(n_pipes):
             lk = Record([
-                ('port', 1),
+                ('port', 2),
                 ('has_vlan', 1),
                 ('vlan_id', 12),
                 ('hit', 1),

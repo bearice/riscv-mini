@@ -29,6 +29,9 @@ a free index, repoint the routes, then use the RouterTop drain fence
 completes and wait until `retired` has reached it on both pipes before reusing
 the old index. A stalled egress keeps the fence open, which is the safe outcome.
 """
+from functools import reduce
+from operator import or_
+
 from migen import *
 from litex.gen import LiteXModule
 
@@ -59,6 +62,27 @@ class NexthopTable(LiteXModule):
         self.wr_data2 = Signal(32)
         self.wr_data3 = Signal(32)
 
+        # Writes are registered once more here (WR_LATENCY) into copies that synthesis
+        # may not merge with the other tables' identical write registers: merged, the
+        # shared copy sat far from this table and its index compare (which gates the
+        # BSRAM read enable) became a cross-chip path.
+        self.WR_LATENCY = 1
+        wr_en = Signal()
+        wr_idx = Signal(addr_bits)
+        wr_data0, wr_data1, wr_data2, wr_data3 = (Signal(32) for _ in range(4))
+        for r in (wr_en, wr_idx):
+            r.attr.add(('syn_preserve', 1))
+        self.sync += [
+            wr_en.eq(self.wr_en), wr_idx.eq(self.wr_idx),
+            wr_data0.eq(self.wr_data0), wr_data1.eq(self.wr_data1),
+            wr_data2.eq(self.wr_data2), wr_data3.eq(self.wr_data3),
+        ]
+
+        def _eq(a, b):
+            # equality as a LUT tree (XOR + OR-reduce), not an ALU carry chain
+            x = a ^ b
+            return ~reduce(or_, [x[k] for k in range(len(x))])
+
         # Gowin BSRAM does not define the read data when the same address is written on
         # the same edge from the other port, and UG300 prohibits that access outright.
         # Every read below therefore skips the physical read on a collision (re = 0) and
@@ -66,14 +90,14 @@ class NexthopTable(LiteXModule):
         # whole old entry (write on a later edge) or the whole new one. The read index
         # comes from registered packet-buffer metadata, so this compare is short. BSRAM contents also survive an eth_xgmac reset, so validity lives in a
         # reset-cleared bitmap that is sampled together with the RAM word.
-        wr_dmac = Cat(self.wr_data0, self.wr_data1[0:16])
-        wr_smac = Cat(self.wr_data1[16:32], self.wr_data2)
+        wr_dmac = Cat(wr_data0, wr_data1[0:16])
+        wr_smac = Cat(wr_data1[16:32], wr_data2)
         wr_mac_word = Cat(wr_dmac, wr_smac)
-        wr_meta_word = self.wr_data3[0:28]
+        wr_meta_word = wr_data3[0:28]
 
         valid_bits = Signal(n_entries)
-        self.sync += If(self.wr_en,
-            valid_bits.eq((valid_bits & ~(1 << self.wr_idx)) | (self.wr_data3[0] << self.wr_idx)))
+        self.sync += If(wr_en,
+            valid_bits.eq((valid_bits & ~(1 << wr_idx)) | (wr_data3[0] << wr_idx)))
 
         def bsram_read(name, width, wr_word, idx):
             mem = Memory(width, n_entries, name=name)
@@ -85,10 +109,10 @@ class NexthopTable(LiteXModule):
             wr_word_q = Signal(width)
             out = Signal(width)
             self.comb += [
-                wr.adr.eq(self.wr_idx),
+                wr.adr.eq(wr_idx),
                 wr.dat_w.eq(wr_word),
-                wr.we.eq(self.wr_en),
-                collide.eq(self.wr_en & (self.wr_idx == idx)),
+                wr.we.eq(wr_en),
+                collide.eq(wr_en & _eq(wr_idx, idx)),
                 rd.adr.eq(idx),
                 rd.re.eq(~collide),
                 out.eq(Mux(bypass, wr_word_q, rd.dat_r)),
@@ -112,8 +136,8 @@ class NexthopTable(LiteXModule):
             self.ingress.append(lk)
             meta = bsram_read(f'rtr_nh_meta{i}', 28, wr_meta_word, lk.idx)
             valid_q = Signal()
-            self.sync += valid_q.eq(Mux(self.wr_en & (self.wr_idx == lk.idx),
-                                        self.wr_data3[0], (valid_bits >> lk.idx)[0]))
+            self.sync += valid_q.eq(Mux(wr_en & _eq(wr_idx, lk.idx),
+                                        wr_data3[0], (valid_bits >> lk.idx)[0]))
             self.comb += [
                 Cat(lk.out_port, lk.vlan_op, lk.out_vlan, lk.mtu).eq(meta[1:28]),
                 lk.valid.eq(valid_q),

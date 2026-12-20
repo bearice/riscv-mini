@@ -85,7 +85,7 @@ class PacketBuffer(LiteXModule):
         sop = Signal(reset=1)
         dropping = Signal()
 
-        # 1-cycle registered commit pulse aligned with PacketParser's meta
+        # 1-cycle registered commit pulse (the cycle after sink.last)
         commit_valid = Signal()
         commit_start = Signal(addr_bits)
         commit_beats = Signal(beat_bits)
@@ -102,6 +102,11 @@ class PacketBuffer(LiteXModule):
             self.sync += [v.eq(dl_valid[-1]), st.eq(dl_start[-1]), bt.eq(dl_beats[-1]), kp.eq(dl_keep[-1])]
             dl_valid.append(v); dl_start.append(st); dl_beats.append(bt); dl_keep.append(kp)
         out_valid, out_start, out_beats, out_keep = dl_valid[-1], dl_start[-1], dl_beats[-1], dl_keep[-1]
+        # A descriptor is pushed next cycle (sampling meta_in, which the caller registers
+        # this cycle): only committed frames, never ones dropped for room or a bad FCS.
+        self.commit_next = Signal()
+        if commit_delay >= 1:
+            self.comb += self.commit_next.eq(dl_valid[-2])
 
         # Must-Fix 1: a commit's beats count as used from the cycle after commit_valid
         # (used_beats reserves them before the delayed push), and descriptors still in the

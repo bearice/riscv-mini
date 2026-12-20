@@ -169,6 +169,8 @@ class TestRouterPhase1(unittest.TestCase):
                         ))
                 yield dut.snoop_valid.eq(0)
                 yield dut.snoop_last.eq(0)
+            # frames are back-to-back; drain the last meta (PacketParser.LATENCY cycles late)
+            for _ in range(PacketParser.LATENCY + 1):
                 yield
                 if (yield dut.meta_valid):
                     results.append((
@@ -288,8 +290,8 @@ class TestRouterPhase1(unittest.TestCase):
 
     def test_pkt_buffer_back_to_back_full_no_overwrite(self):
         """Must-Fix 1 regression: 0-gap back-to-back SOP when buffer is full must drop, not overwrite."""
-        # Also with RouterTop.POLICY_STAGES (beats charged at commit, push delayed).
-        for delay in (0, RouterTop.POLICY_STAGES):
+        # Also with RouterTop.COMMIT_DELAY (beats charged at commit, push delayed).
+        for delay in (0, RouterTop.COMMIT_DELAY):
             with self.subTest(commit_delay=delay):
                 self._back_to_back_full_no_overwrite(delay)
 
