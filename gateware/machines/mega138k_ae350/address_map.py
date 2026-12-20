@@ -680,6 +680,10 @@ class AddressMap:
         self.AUDIO_PRESENT = int(bool(getattr(machine.devices, 'audio', None) and getattr(machine.devices, 'microphones', ())))
         self.WS2812_PRESENT = int(bool(getattr(machine.devices, 'ws2812', None)))
         self.USB_PRESENT = int(machine.clocks.usb is not None)
+        # Onboard RGMII management port (RTL8211). Off frees ~2.7k FFs and
+        # ~28 block RAMs; the CSR page then reads as zero so firmware probes
+        # see no PHY instead of a bus error.
+        self.ETH_PRESENT = int(bool(getattr(machine.devices, 'ethernet', None)))
         self.GFX2D_PRESENT = int(bool(getattr(machine.rtl, 'gfx2d', True)))
         # The SFP+ controller is built only when the machine binds both cages.
         self.SFP_PRESENT = int(
@@ -720,8 +724,8 @@ class AddressMap:
             ('dlm', self.DLM_BASE, self.DLM_SIZE, 'hard-local-memory'),
             ('platform-csr', self.CSR_BASE, self.CSR_SIZE, 'implemented'),
             ('periph-csr', 4160815104, 524288, 'audio-mic-video-ws2812-board-io'),
-            ('ethernet-csr', self.ETH_BASE, 4096, 'PHY-management-and-DDR-DMA-ring'),
-        ) + sfp_window + (
+        ) + ((('ethernet-csr', self.ETH_BASE, 4096, 'PHY-management-and-DDR-DMA-ring'),)
+             if self.ETH_PRESENT else ()) + sfp_window + (
             (
                 'ext-ahb',
                 self.EXT_AHB_BASE,
@@ -747,27 +751,6 @@ class AddressMap:
         sd_res = self.machine.board.resources[self.machine.devices.sd]
 
         info = dict(
-            ethernet_management=dict(
-                csr=self.ETH_BASE,
-                clock_hz=25000000,
-                backend='clause22-mdio+liteeth-dma-ring',
-                packets=dict(
-                    clock_hz=self.machine.clocks.ethernet_tx,
-                    mtu=1530,
-                    id_offset=0x10,
-                    version=2,
-                    data_width=32,
-                    tx_storage_clock_hz=self.FABRIC_HZ,
-                    descriptor_bytes=32,
-                    ring_max=256,
-                    irq=self.EXT_INT_ETHERNET,
-                    io_delays='PHY-TX-RX-2ns',
-                    rx_data_delay_ps=self.machine.rtl.ethernet_rx_delay_ps,
-                    rx_timing='routed-ddr-input-v1',
-                    tx_timing='routed-ddr-skew-v1',
-                    transport='DDR-descriptor-rings',
-                ),
-            ),
             cpu='ae350-rv32imac',
             image_version=1,
             load=self.DDR_CODE,
@@ -855,6 +838,28 @@ class AddressMap:
                 temperature='die-quarter-degree',
             ),
         )
+        if self.ETH_PRESENT:
+            info['ethernet_management'] = dict(
+                csr=self.ETH_BASE,
+                clock_hz=25000000,
+                backend='clause22-mdio+liteeth-dma-ring',
+                packets=dict(
+                    clock_hz=self.machine.clocks.ethernet_tx,
+                    mtu=1530,
+                    id_offset=0x10,
+                    version=2,
+                    data_width=32,
+                    tx_storage_clock_hz=self.FABRIC_HZ,
+                    descriptor_bytes=32,
+                    ring_max=256,
+                    irq=self.EXT_INT_ETHERNET,
+                    io_delays='PHY-TX-RX-2ns',
+                    rx_data_delay_ps=self.machine.rtl.ethernet_rx_delay_ps,
+                    rx_timing='routed-ddr-input-v1',
+                    tx_timing='routed-ddr-skew-v1',
+                    transport='DDR-descriptor-rings',
+                ),
+            )
         if self.USB_PRESENT:
             info['usb'] = dict(
                 csr=self.USB_BASE,

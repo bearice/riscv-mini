@@ -72,9 +72,10 @@ class DDRMemoryArbiter(LiteXModule):
             ports.append(video)
             pending.append(self.video_pending)
             counts.append(self.video_commands)
-        ports.append(network)
-        pending.append(self.network_pending)
-        counts.append(self.network_commands)
+        if network is not None:
+            ports.append(network)
+            pending.append(self.network_pending)
+            counts.append(self.network_commands)
         self.usb_pending = Signal()
         self.usb_commands = Signal(32)
         if usb is not None:

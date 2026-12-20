@@ -48,7 +48,8 @@ def bind_ports(machine):
         io.differential_port('hdmi_data_p', 'hdmi_data_n', tuple(video['data_' + str(i)] for i in range(3)))
     if machine.clocks.usb is not None:
         io.resource('soft_usb', 'soft_usb')
-    io.resource('ethernet_management', 'ethernet_management')
+    if getattr(d, 'ethernet', None):
+        io.resource('ethernet_management', d.ethernet)
     if getattr(d, 'sfp0', None):
         io.resource('sfp0', d.sfp0)
     if getattr(d, 'sfp1', None):

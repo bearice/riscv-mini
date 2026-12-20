@@ -170,7 +170,7 @@ class AE350Fabric(LiteXModule):
     def __init__(self, cpu, diagnostics, io, layout, video=None, sd=None, flash=None, usb=None, ethernet=None, sfp=None, gfx2d=None,
                  router=None, with_audio=True, with_ws2812=True):
         amap = layout
-        self.ethernet_management = EthernetManagement(amap.FABRIC_HZ)
+        self.ethernet_management = EthernetManagement(amap.FABRIC_HZ) if ethernet is not None else None
         self.qspi = UserQSPI(amap.FABRIC_HZ, amap.USER_FLASH_BYTES)
         self.video = video
         self.gfx2d = gfx2d
@@ -370,13 +370,17 @@ class AE350Fabric(LiteXModule):
             ]
             return ok_q, rdata_q
         eth_page = Signal()
-        eth = self.ethernet_management
-        eth_cmd = private_cmd('eth_mgmt', amap.ETH_BASE)
-        self.comb += [eth_page.eq(addr_q[12:] == (amap.ETH_BASE >> 12)),
-            eth.off.eq(eth_cmd['off']),eth.wdata.eq(eth_cmd['wdata']),eth.write.eq(eth_cmd['write']),
-            eth.selected.eq(eth_cmd['sel'] & (eth_cmd['off']<0x10)),eth.commit.eq(eth_cmd['commit'])]
-        eth_ok, eth_data = far_read('eth_mgmt', eth.ok, Mux(eth_cmd['off'] < 0x10, eth.rdata, 0), eth_cmd)
+        self.comb += eth_page.eq(addr_q[12:] == (amap.ETH_BASE >> 12))
+        # Without the management port the page stays decoded and reads as zero,
+        # so firmware's identity probe fails cleanly instead of faulting.
+        eth_ok, eth_data = 1, 0
         if ethernet is not None:
+            eth = self.ethernet_management
+            eth_cmd = private_cmd('eth_mgmt', amap.ETH_BASE)
+            self.comb += [
+                eth.off.eq(eth_cmd['off']),eth.wdata.eq(eth_cmd['wdata']),eth.write.eq(eth_cmd['write']),
+                eth.selected.eq(eth_cmd['sel'] & (eth_cmd['off']<0x10)),eth.commit.eq(eth_cmd['commit'])]
+            eth_ok, eth_data = far_read('eth_mgmt', eth.ok, Mux(eth_cmd['off'] < 0x10, eth.rdata, 0), eth_cmd)
             ethdma_cmd = private_cmd('eth_dma', amap.ETH_BASE)
             self.comb += [ethernet.off.eq(ethdma_cmd['off']),ethernet.wdata.eq(ethdma_cmd['wdata']),
                 ethernet.write.eq(ethdma_cmd['write']),
@@ -410,7 +414,7 @@ class AE350Fabric(LiteXModule):
         else:
             router_ok, router_data = 0, 0
         far_page = Signal()
-        self.comb += far_page.eq(eth_page | (sfp_page if sfp is not None else 0)
+        self.comb += far_page.eq((eth_page if ethernet is not None else 0) | (sfp_page if sfp is not None else 0)
                                  | (router_page if router is not None else 0))
         usb_page = Signal()
         self.comb += usb_page.eq(addr_q[12:] == (amap.USB_BASE >> 12))

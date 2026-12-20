@@ -93,7 +93,7 @@ def validate_pair(board, config):
                 config['memory']['resource']: 'ddr3'}
     kinds = dict(video=('hdmi', 'rgb_lcd'), audio=('audio',), ws2812=('ws2812',),
                  i2c=('i2c',), twi_mux=('twi_mux',), sd=('sd',), fan=('fan',), cpu_jtag=('jtag',), flash=('spi',), boot_flash=('spi',),
-                 ethernet=('rmii',), ethernet_clock=('clock',), usb=('ulpi',),
+                 ethernet=('rmii', 'rgmii'), ethernet_clock=('clock',), usb=('ulpi',),
                  spi_lcd=('spi_lcd',), phy_reset=('reset',),
                  sfp0=('sfp',), sfp1=('sfp',), uart_activity_led=('led',), sd_activity_led=('led',))
     for name, ref in config['devices'].items():

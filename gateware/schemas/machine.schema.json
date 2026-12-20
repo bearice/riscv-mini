@@ -682,6 +682,10 @@
                 "type": "string",
                 "minLength": 1
               },
+              "ethernet": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_]*$"
+              },
               "sfp0": {
                 "type": "string",
                 "pattern": "^[a-z][a-z0-9_]*$"
