@@ -18,6 +18,7 @@ from pathlib import Path
 from migen import *
 from migen.fhdl.specials import Tristate
 from migen.genlib.resetsync import AsyncResetSynchronizer
+from gateware import stable_names
 from migen.genlib.cdc import MultiReg, BusSynchronizer
 from gateware.machines.mega138k_ae350.cdc_lean import LeanBusSynchronizer
 from litex.gen import LiteXModule, Open
@@ -133,6 +134,9 @@ class DDRSoC(LiteXModule):
         config = machine
         if config is None:
             raise ValueError('DDRSoC requires an explicitly resolved machine')
+        # Deterministic Verilog names (see gateware/stable_names.py): explicit names are
+        # tracked from here on; the rest are derived from the module tree at emission.
+        stable_names.track_explicit_names()
         missing = {'cpu', 'ddr3', 'ddr_pll'} - config.artifacts.keys()
         if missing:
             raise ValueError('DDRSoC requires generated IP artifacts: ' + ', '.join(sorted(missing)))
@@ -170,6 +174,7 @@ class DDRSoC(LiteXModule):
         platform.default_clk_name = 'clk50'
         platform.default_clk_period = 1e9 / board.input_clock_hz
         self.platform = platform
+        stable_names.install(self, platform)
 
         pads = {
             'addr':    [platform.request('ddr3_addr', i) for i in range(15)],
