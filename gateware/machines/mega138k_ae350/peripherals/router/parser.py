@@ -7,7 +7,9 @@ synchronized 1:1 with PacketBuffer frame commit.
 Supports:
 - Ethernet II & 802.1Q / 802.1ad single VLAN tag
 - ARP (0x0806), IPv4 (0x0800), IPv6 (0x86DD)
-- TCP (6), UDP (17), ICMP (1), ICMPv6 (58), GRE (47), IPIP (4), VXLAN (UDP 4789)
+- TCP (6), UDP (17), ICMP (1), ICMPv6 (58), VXLAN (UDP 4789)
+- IPIP (IPv4 protocol / IPv6 next header 4 and 41) and GRE (47) over IPv4 or IPv6:
+  GRE version 0 without checksum/routing/sequence, optional key, protocol 0x0800/0x86DD
 - 32-bit folded 5-tuple hash covering both IPv4 and IPv6
 - Broadcast/multicast destination MAC detection (for L2/ARP punt policy)
 """
@@ -92,6 +94,15 @@ class PacketParser(LiteXModule):
         #   IPv4 (IHL 5) or IPv6 (no extension header) packet; vni is its 24-bit VNI.
         self.vni = Signal(24)
         self.vxlan_ok = Signal()
+        # - l3tun_ok: IPIP or GRE (meta.tunnel_type) that the tunnel engine can decapsulate:
+        #   non-fragmented outer IPv4 (IHL 5) or IPv6 (no extension header), a supported GRE
+        #   header, and no bytes after the outer datagram except minimum-frame padding.
+        # - tun_src: outer source address, IPv6 folded to 32 bits (XOR of its four words),
+        #   tun_v6: outer is IPv6, gre_key_val: the GRE key when meta.gre_key is set.
+        self.l3tun_ok = Signal()
+        self.tun_src = Signal(32)
+        self.tun_v6 = Signal()
+        self.gre_key_val = Signal(32)
 
         # ------------------------------------------------------------------
         # Stage A: input register + every data-dependent decode.
@@ -276,9 +287,19 @@ class PacketParser(LiteXModule):
         q_proto = {}
         for off in (11, 7, 8, 4):
             p = d[8 * off:8 * off + 8]
-            q_proto[off] = {n: _q(p == v) for n, v in (('tcp', 6), ('udp', 17), ('ipip', 4), ('gre', 47))}
+            q_proto[off] = {n: _q(p == v) for n, v in (('tcp', 6), ('udp', 17), ('ipip', 4),
+                                                         ('ip6ip', 41), ('gre', 47))}
         # UDP destination port 4789 at the three positions that can hold it
         q_vx = {off: _q(_be16(d, off) == 4789) for off in (4, 8, 12)}
+        # GRE header at the three positions that can hold it (beat 2 off 2/6, beat 3 off 6/10):
+        # C, R, S, strict source route, recursion, flags and version all 0 (K free), protocol
+        # IPv4 or IPv6.
+        q_gre_ok = {}
+        q_gre_v6 = {}
+        for off in (2, 6, 10):
+            pt = _be16(d, off + 2)
+            q_gre_ok[off] = _q(((_be16(d, off) & 0xDFFF) == 0) & ((pt == 0x0800) | (pt == 0x86DD)))
+            q_gre_v6[off] = _q(pt == 0x86DD)
 
         # ------------------------------------------------------------------
         # Stage B: per-frame field extraction from stage-A flops
@@ -323,6 +344,11 @@ class PacketParser(LiteXModule):
         r_ip_sum = Signal(20)  # IPv4 header one's-complement sum (10 x 16-bit words)
         r_ip_len = Signal(17)
         r_pkt_len = Signal(12)
+        r_inner_v6 = Signal()    # IPIP protocol 41 / GRE protocol 0x86DD
+        r_gre_ok = Signal()      # supported GRE header at the L4 position
+        r_gre_k = Signal()       # GRE key present
+        r_gre_key = Signal(32)
+        r_src_fold = Signal(32)  # XOR of IPv6 source words 0..2 (word 3 is r_src_ip)
 
         ip_fold1 = Signal(17)
         ip_fold2 = Signal(16)
@@ -372,6 +398,16 @@ class PacketParser(LiteXModule):
             # ... and no bytes after the outer IP datagram (they would become inner bytes)
             self.vxlan_ok.eq((r_tunnel_type == TUN_VXLAN) & r_vx_i & ~r_frag
                              & ((r_ip_len + r_l3_offset) == r_pkt_len)),
+            # IPIP/GRE inner frames are IP datagrams: padding of a minimum-size outer frame
+            # only trails the inner datagram (l3_hdr_ok already rejects truncation)
+            self.l3tun_ok.eq(((r_tunnel_type == TUN_IPIP) | ((r_tunnel_type == TUN_GRE) & r_gre_ok))
+                             & ~r_frag & (r_ihl5 | (r_l3_type == L3_IPV6))
+                             & (((r_ip_len + r_l3_offset) == r_pkt_len) | (r_pkt_len <= 60))),
+            self.tun_src.eq(r_src_ip ^ r_src_fold),
+            self.tun_v6.eq(r_l3_type == L3_IPV6),
+            self.gre_key_val.eq(r_gre_key),
+            self.meta.tun_inner_v6.eq(r_inner_v6),
+            self.meta.gre_key.eq(r_gre_k & (r_tunnel_type == TUN_GRE)),
             self.meta.in_port.eq(r_in_port),
             self.meta.tun_id.eq(r_tun_id),
             self.meta.recirc_cnt.eq(r_recirc),
@@ -408,8 +444,17 @@ class PacketParser(LiteXModule):
 
         def _tun_flags(off):
             p = q_proto[off]
-            return [If(p['ipip'], r_tunnel_type.eq(TUN_IPIP)),
-                    If(p['gre'], r_tunnel_type.eq(TUN_GRE))]
+            return [If(p['ipip'] | p['ip6ip'], r_tunnel_type.eq(TUN_IPIP)),
+                    If(p['gre'], r_tunnel_type.eq(TUN_GRE)),
+                    r_inner_v6.eq(p['ip6ip'])]
+
+        def _gre(off, key):
+            # GRE header at beat offset ``off``; key: expression of the 32-bit key field
+            # (or None when it continues into the next beat)
+            return [r_gre_ok.eq(q_gre_ok[off]),
+                    r_gre_k.eq(a[8 * off + 5]),
+                    If(r_tunnel_type == TUN_GRE, r_inner_v6.eq(q_gre_v6[off]))] + \
+                   ([r_gre_key.eq(key)] if key is not None else [])
 
         # Sequential per-beat extraction
         self.sync += [
@@ -435,6 +480,11 @@ class PacketParser(LiteXModule):
                     r_vni.eq(0),
                     r_vx_i.eq(0),
                     r_frag.eq(0),
+                    r_inner_v6.eq(0),
+                    r_gre_ok.eq(0),
+                    r_gre_k.eq(0),
+                    r_gre_key.eq(0),
+                    r_src_fold.eq(0),
                     r_bcast.eq(q_b0_bcast),
                     r_dmac.eq(a[0:48]),
                     r_v6_dst_hi64.eq(0),
@@ -494,6 +544,9 @@ class PacketParser(LiteXModule):
                             r_l4_proto.eq(a[8 * 8:8 * 9]),
                             *_l4_flags(8),
                             r_ttl.eq(a[8 * 9:8 * 10]),
+                            *_tun_flags(8),
+                            # SrcIP word 0 @ 26..29 (off 10..13), word 1 [31:16] @ 30..31
+                            r_src_fold.eq(_be32(a, 10) ^ Cat(Constant(0, 16), _be16(a, 14))),
                         ),
                     ).Else(
                         # Untagged: IPv4 Total Length @ 16..17 (off 0..1); IPv6 Payload Length @ 18..19
@@ -515,6 +568,9 @@ class PacketParser(LiteXModule):
                             r_l4_proto.eq(a[8 * 4:8 * 5]),
                             *_l4_flags(4),
                             r_ttl.eq(a[8 * 5:8 * 6]),
+                            *_tun_flags(4),
+                            # SrcIP words 0, 1 @ 22..29 (off 6..13), word 2 [31:16] @ 30..31
+                            r_src_fold.eq(_be32(a, 6) ^ _be32(a, 10) ^ Cat(Constant(0, 16), _be16(a, 14))),
                         ),
                     ),
                 ),
@@ -539,6 +595,8 @@ class PacketParser(LiteXModule):
                             If(r_tcp,
                                 r_tcp_flags.eq(a[8 * 15:8 * 15 + 6]),
                             ),
+                            # GRE @ 34 (off 2), key @ 38..41 (off 6..9)
+                            *_gre(2, _be32(a, 6)),
                         ),
                     ).Elif(r_v4_tag,
                         # SrcIP[15:0] @ 32..33 (off 0..1), DstIP @ 34..37 (off 2..5)
@@ -555,6 +613,8 @@ class PacketParser(LiteXModule):
                                 # VXLAN header @ 46: flags @ 46 (off 14)
                                 r_vx_i.eq(a[8 * 14 + 3]),
                             ),
+                            # GRE @ 38 (off 6), key @ 42..45 (off 10..13)
+                            *_gre(6, _be32(a, 10)),
                         ),
                     ),
                     # IPv6 is exclusive with the IPv4 cases above (one-hot class);
@@ -562,11 +622,15 @@ class PacketParser(LiteXModule):
                     If(r_v6_untag,
                         # Untagged IPv6: SrcIP[47:0] @ 32..37 (off 0..5), DstIP[127:64] @ 38..45 (off 6..13)
                         r_src_ip.eq(_be32(a, 2)),
+                        # word 2 [15:0] @ 32..33
+                        r_src_fold.eq(r_src_fold ^ Cat(_be16(a, 0), Constant(0, 16))),
                         r_v6_dst_hi64.eq(Cat(_be32(a, 10), _be32(a, 6))),
                     ),
                     If(r_v6_tag,
                         # Tagged IPv6: SrcIP[79:0] @ 32..41 (off 0..9), DstIP[127:80] @ 42..47 (off 10..15)
                         r_src_ip.eq(_be32(a, 6)),
+                        # word 1 [15:0] @ 32..33, word 2 @ 34..37
+                        r_src_fold.eq(r_src_fold ^ Cat(_be16(a, 0), Constant(0, 16)) ^ _be32(a, 2)),
                         r_v6_tmp48.eq(Cat(_be16(a, 14), _be32(a, 10))),
                     ),
                 ),
@@ -596,6 +660,8 @@ class PacketParser(LiteXModule):
                         ),
                         # VXLAN header @ 62: flags @ 62 (off 14)
                         r_vx_i.eq(a[8 * 14 + 3]),
+                        # GRE @ 54 (off 6), key @ 58..61 (off 10..13)
+                        *_gre(6, _be32(a, 10)),
                     ),
                     If(r_v6_tag,
                         # Tagged IPv6: DstIP[79:64] @ 48..49 (off 0..1), DstIP[63:0] @ 50..57, L4 @ 58..61
@@ -608,6 +674,9 @@ class PacketParser(LiteXModule):
                                 r_tunnel_type.eq(TUN_VXLAN),
                             ),
                         ),
+                        # GRE @ 58 (off 10), key @ 62..65 (off 14..15 + next beat)
+                        *_gre(10, None),
+                        r_gre_key[16:32].eq(_be16(a, 14)),
                     ),
                 ),
 
@@ -621,6 +690,7 @@ class PacketParser(LiteXModule):
                         # Tagged IPv6: VXLAN header @ 66: flags @ 66 (off 2), VNI @ 70..72 (off 6..8)
                         r_vx_i.eq(a[8 * 2 + 3]),
                         r_vni.eq(Cat(a[8 * 8:8 * 9], a[8 * 7:8 * 8], a[8 * 6:8 * 7])),
+                        r_gre_key[0:16].eq(_be16(a, 0)),
                     ),
                 ),
             ),

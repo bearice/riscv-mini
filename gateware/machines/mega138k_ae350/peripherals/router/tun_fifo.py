@@ -15,7 +15,11 @@ expected to stall, never to drop. ``end_valid``/``end_ok`` may arrive in the
 cycle of ``sink.last`` or any later cycle; one decision per frame.
 
 ``sink_side`` (e.g. tun_id) is sampled with the decision and presented on
-``source_side`` for the whole outgoing frame.
+``source_side`` for the whole outgoing frame. ``sink_beat_side`` (``beat_side_width``
+bits) is stored with every beat in the ring itself and comes out as
+``source_beat_side`` with that beat: per-frame data that is known from the first beat
+on costs a block-RAM column instead of side-FIFO flip-flops (GW5AST has no
+distributed RAM).
 
 Stream contract: keep is all-ones except on a frame's last beat, where it is
 contiguous from byte 0; ``error`` is not stored (``source.error`` is 0); a frame
@@ -29,7 +33,8 @@ from gateware.machines.mega138k_ae350.peripherals.xgmac128 import mac128_layout
 
 
 class StoreForwardFIFO(LiteXModule):
-    def __init__(self, depth=512, side_width=4, side_depth=8, name=None, reserved=False):
+    def __init__(self, depth=512, side_width=4, side_depth=8, name=None, reserved=False,
+                 beat_side_width=0):
         # reserved: the producer reserves room (beats and frames) before writing and
         # decides each frame on its last beat, so sink.ready is constant 1.
         assert depth & (depth - 1) == 0 and side_depth & (side_depth - 1) == 0
@@ -37,12 +42,14 @@ class StoreForwardFIFO(LiteXModule):
 
         self.sink = stream.Endpoint(mac128_layout())
         self.sink_side = Signal(side_width)
+        self.sink_beat_side = Signal(max(beat_side_width, 1))
         self.end_valid = Signal()
         self.end_ok = Signal()
 
         self.source = stream.Endpoint(mac128_layout())
         self.source_nbytes = Signal(5)   # valid bytes of the head beat (16 unless last)
         self.source_side = Signal(side_width)
+        self.source_beat_side = Signal(max(beat_side_width, 1))
 
         self.committed = Signal(32)     # frames published (drain fence)
         self.aborted = Signal(32)
@@ -51,7 +58,7 @@ class StoreForwardFIFO(LiteXModule):
         # Entry: data | last | byte count - 1. Frame streams carry a partial keep only on
         # their last beat (contiguous from byte 0) and never set error here, so 133 bits
         # (4 x 36-bit BSRAM columns) instead of data | keep | error | last (146, 5 columns).
-        ew = 128 + 1 + 4
+        ew = 128 + 1 + 4 + beat_side_width
         mem = Memory(ew, depth, name=name)
         self.specials += mem
         wp = mem.get_port(write_capable=True)
@@ -96,7 +103,8 @@ class StoreForwardFIFO(LiteXModule):
             # keep one side_fifo slot per frame.
             self.sink.ready.eq(1 if reserved else (~full_r & ~pending & (in_frame | side_ok_r))),
             wp.adr.eq(wr_ptr[:aw]),
-            wp.dat_w.eq(Cat(self.sink.data, self.sink.last, nb_m1)),
+            wp.dat_w.eq(Cat(self.sink.data, self.sink.last, nb_m1,
+                            self.sink_beat_side[:beat_side_width] if beat_side_width else [])),
             wp.we.eq(self.sink.valid & self.sink.ready),
             side_fifo.sink.valid.eq(decide & self.end_ok),
             side_fifo.sink.side.eq(self.sink_side),
@@ -157,6 +165,7 @@ class StoreForwardFIFO(LiteXModule):
             self.source_nbytes.eq(Mux(head[128], head[129:133] + 1, 16)),
             self.source.error.eq(0),
             self.source_side.eq(side_fifo.source.side),
+            self.source_beat_side.eq(head[133:] if beat_side_width else 0),
             side_fifo.source.ready.eq(pop & self.source.last),
         ]
         out_first = Signal(reset=1)

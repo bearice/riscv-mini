@@ -19,6 +19,11 @@ Table Command Format (table_id = 0x4, addr = nexthop_id 0..63):
   data2 : smac[47:16]
   data3 : valid[0] | (out_port[1] << 1) | (vlan_op[3:2] << 2)
           | (out_vlan[15:4] << 4) | (mtu[27:16] << 16)
+          | (encap[28] << 28) | (template[31:29] << 29)
+
+An encap adjacency (encap = 1) routes into a tunnel: the frame is encapsulated
+with TunnelEngine template ``template`` and recirculated, so out_port, VLAN and
+the MACs are unused; mtu is the tunnel's (inner) MTU.
 
 Update rule: the ingress fields (port/VLAN/MTU) are resolved when a frame is
 classified, but DMAC/SMAC are read at egress, so frames already queued see a
@@ -93,7 +98,7 @@ class NexthopTable(LiteXModule):
         wr_dmac = Cat(wr_data0, wr_data1[0:16])
         wr_smac = Cat(wr_data1[16:32], wr_data2)
         wr_mac_word = Cat(wr_dmac, wr_smac)
-        wr_meta_word = wr_data3[0:28]
+        wr_meta_word = wr_data3
 
         valid_bits = Signal(n_entries)
         self.sync += If(wr_en,
@@ -121,7 +126,7 @@ class NexthopTable(LiteXModule):
             return out
 
         # 2 Ingress metadata lookup ports (Pipe 0 & Pipe 1, 1-cycle synchronous read).
-        # 28 bits x 64 per pipe in BSRAM: the policy pipeline presents idx at S2 and uses
+        # 32 bits x 64 per pipe in BSRAM: the policy pipeline presents idx at S2 and uses
         # the result at S2b, which is exactly the read latency.
         self.ingress = []
         for i in range(2):
@@ -132,14 +137,16 @@ class NexthopTable(LiteXModule):
                 ('vlan_op', 2),
                 ('out_vlan', 12),
                 ('mtu', 12),
+                ('encap', 1),
+                ('template', 3),
             ])
             self.ingress.append(lk)
-            meta = bsram_read(f'rtr_nh_meta{i}', 28, wr_meta_word, lk.idx)
+            meta = bsram_read(f'rtr_nh_meta{i}', 32, wr_meta_word, lk.idx)
             valid_q = Signal()
             self.sync += valid_q.eq(Mux(wr_en & _eq(wr_idx, lk.idx),
                                         wr_data3[0], (valid_bits >> lk.idx)[0]))
             self.comb += [
-                Cat(lk.out_port, lk.vlan_op, lk.out_vlan, lk.mtu).eq(meta[1:28]),
+                Cat(lk.out_port, lk.vlan_op, lk.out_vlan, lk.mtu, lk.encap, lk.template).eq(meta[1:32]),
                 lk.valid.eq(valid_q),
             ]
 

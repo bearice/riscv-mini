@@ -45,15 +45,20 @@ from gateware.machines.mega138k_ae350.peripherals.router.layout import (
     PUNT_NONE,
     PUNT_PORT_DEFAULT,
     PUNT_TTL_EXPIRED,
+    RW_RECIRC_ENCAP,
+    RW_RECIRC_TTL,
+    TABLE_ENCAP,
     TABLE_L3_V4,
     TABLE_L3_V6,
     TABLE_MY_MAC,
     TABLE_NEXTHOP,
     TABLE_SCRATCH,
+    TABLE_TUN,
     TABLE_VIF,
     TABLE_VNI,
     VLAN_OP_NONE,
     VLAN_OP_SWAP,
+    TUN_GRE,
     packet_meta_layout,
     unpack_dma_header,
 )
@@ -67,6 +72,7 @@ from gateware.machines.mega138k_ae350.peripherals.router.parser import PacketPar
 from gateware.machines.mega138k_ae350.peripherals.router.pkt_buffer import PacketBuffer
 from gateware.machines.mega138k_ae350.peripherals.router.rewriter import PacketRewriter
 from gateware.machines.mega138k_ae350.peripherals.router.router_dma import RouterDMA
+from gateware.machines.mega138k_ae350.peripherals.router.tun_cam import TunnelCAM
 from gateware.machines.mega138k_ae350.peripherals.router.tunnel import TunnelEngine
 from gateware.machines.mega138k_ae350.peripherals.router.vif_table import VIFTable
 from gateware.machines.mega138k_ae350.peripherals.router.vni_table import VNITable
@@ -213,17 +219,23 @@ class RouterTop(LiteXModule):
 
         # TUN_CTRL (0x38):
         #   [0]     vxlan_en: terminate VXLAN (UDP 4789) whose (VRF, VNI) hits the VNI table
+        #   [1]     l3tun_en: terminate IPIP/GRE that hits the tunnel table (TABLE_TUN)
+        #   [2]     encap_en: route into encap nexthops (otherwise they punt LOCAL_CPU)
         #   [24:16] recirc_rate: recirculation token rate in 1/256 beat per cycle
         #           (256 = unlimited; default 51 = 2 Gbps of the 10 Gbps pipe)
         vxlan_en_sys = Signal()
+        l3tun_en_sys = Signal()
+        encap_en_sys = Signal()
         recirc_rate_sys = Signal(9, reset=51)
         vxlan_en_mac = Signal()
+        l3tun_en_mac = Signal()
+        encap_en_mac = Signal()
         recirc_rate_mac = Signal(9)
         if tunnels:
-            self.submodules.tun_ctrl_cdc = tun_ctrl_cdc = BusSynchronizer(10, 'sys', 'eth_xgmac')
+            self.submodules.tun_ctrl_cdc = tun_ctrl_cdc = BusSynchronizer(12, 'sys', 'eth_xgmac')
             self.comb += [
-                tun_ctrl_cdc.i.eq(Cat(vxlan_en_sys, recirc_rate_sys)),
-                Cat(vxlan_en_mac, recirc_rate_mac).eq(tun_ctrl_cdc.o),
+                tun_ctrl_cdc.i.eq(Cat(vxlan_en_sys, l3tun_en_sys, encap_en_sys, recirc_rate_sys)),
+                Cat(vxlan_en_mac, l3tun_en_mac, encap_en_mac, recirc_rate_mac).eq(tun_ctrl_cdc.o),
             ]
 
         # ------------------------------------------------------------------
@@ -268,6 +280,7 @@ class RouterTop(LiteXModule):
         self.submodules.nexthop = nexthop = ClockDomainsRenamer('eth_xgmac')(NexthopTable(n_entries=64))
         if tunnels:
             self.submodules.vni_table = vni_table = ClockDomainsRenamer('eth_xgmac')(VNITable(n_entries=16, n_pipes=2))
+            self.submodules.tun_cam = tun_cam = ClockDomainsRenamer('eth_xgmac')(TunnelCAM(n_entries=8, n_pipes=2))
 
         # eth_xgmac table command dispatcher (op[7:4] = table_id, op[0] = write)
         tbl_scratch = Signal(32)
@@ -317,7 +330,12 @@ class RouterTop(LiteXModule):
             *([vni_table.wr_en.eq(req_fire & req_wr & (req_tid == TABLE_VNI)),
                vni_table.wr_idx.eq(tbl_req_cdc.source.addr[:4]),
                vni_table.wr_data0.eq(tbl_req_cdc.source.data0),
-               vni_table.wr_data1.eq(tbl_req_cdc.source.data1)] if tunnels else []),
+               vni_table.wr_data1.eq(tbl_req_cdc.source.data1),
+               tun_cam.wr_en.eq(req_fire & req_wr & (req_tid == TABLE_TUN)),
+               tun_cam.wr_idx.eq(tbl_req_cdc.source.addr[:3]),
+               tun_cam.wr_data0.eq(tbl_req_cdc.source.data0),
+               tun_cam.wr_data1.eq(tbl_req_cdc.source.data1),
+               tun_cam.wr_data2.eq(tbl_req_cdc.source.data2)] if tunnels else []),
             nexthop.wr_en.eq(req_fire & req_wr & (req_tid == TABLE_NEXTHOP)),
             nexthop.wr_idx.eq(tbl_req_cdc.source.addr[:6]),
             nexthop.wr_data0.eq(tbl_req_cdc.source.data0),
@@ -376,12 +394,19 @@ class RouterTop(LiteXModule):
         self.submodules.p1_reg = p1_reg
         p1_from_recirc_reg = Signal()
         p1_recirc_tun_reg = Signal(4)
+        p1_recirc_cnt_reg = Signal(2)
         if tunnels:
             # Tunnel engine; its decapsulated frames re-enter pipe 1 (tunnel traffic usually
             # arrives on one port, so the other pipe carries the recirculation load).
             # SFP1 RX and recirculation alternate frame by frame (round robin), so SFP1
             # waits at most one recirculated frame; recirculation is token-rate limited.
             self.submodules.tun = tun = ClockDomainsRenamer('eth_xgmac')(TunnelEngine())
+            self.sync.eth_xgmac += [
+                tun.tmpl_wr_en.eq(req_fire & req_wr & (req_tid == TABLE_ENCAP)),
+                tun.tmpl_wr_adr.eq(tbl_req_cdc.source.addr[:6]),
+                tun.tmpl_wr_data.eq(Cat(tbl_req_cdc.source.data0, tbl_req_cdc.source.data1,
+                                        tbl_req_cdc.source.data2, tbl_req_cdc.source.data3)),
+            ]
             p1_arb = ClockDomainsRenamer('eth_xgmac')(_FrameArbiter(2))
             self.submodules.p1_arb = p1_arb
             # Token bucket in 1/256 beat units, gated at frame start only (the arbiter
@@ -407,7 +432,10 @@ class RouterTop(LiteXModule):
                 tok.eq(Mux(tok_next > tok_cap, tok_cap, tok_next)),
                 If(p1_arb.source.valid & p1_reg.sink.ready,
                     p1_from_recirc_reg.eq(rc_fire),
-                    If(rc_fire & tun.source.first, p1_recirc_tun_reg.eq(tun.source_tun_id)),
+                    If(rc_fire & tun.source.first,
+                        p1_recirc_tun_reg.eq(tun.source_tun_id),
+                        p1_recirc_cnt_reg.eq(tun.source_recirc),
+                    ),
                 ),
             ]
         else:
@@ -457,7 +485,7 @@ class RouterTop(LiteXModule):
             else:
                 self.comb += [
                     parser.in_port_override.eq(Mux(p1_from_recirc_reg, PORT_RECIRC, PORT_SFP1)),
-                    parser.recirc_override.eq(p1_from_recirc_reg),
+                    parser.recirc_override.eq(Mux(p1_from_recirc_reg, p1_recirc_cnt_reg, 0)),
                     parser.tun_id_override.eq(p1_recirc_tun_reg),
                 ]
 
@@ -518,13 +546,16 @@ class RouterTop(LiteXModule):
             ]
             if tunnels:
                 s1_fields += [
+                    # tunnels terminate only on frames that were never recirculated
                     ('vxlan', parser.vxlan_ok & (parser.meta.recirc_cnt == 0)),
+                    ('l3tun', parser.l3tun_ok & (parser.meta.recirc_cnt == 0)),
+                    ('rc', parser.meta.recirc_cnt),
                     ('beats', (parser.meta.pkt_len + 15)[4:12]),
                 ]
             if idx == 0:
                 s1_fields.append(('cpu_port', p0_cpu_out_port_reg))
             s1 = {n: _reg(v, f's1_{n}', 1 if n in ('bcast_arp', 'mcast', 'mymac', 'hdr_ok', 'slow',
-                                                   'has_vlan', 'short', 'vxlan') else None)
+                                                   'has_vlan', 'short', 'vxlan', 'l3tun') else None)
                   for n, v in s1_fields}
             # Only frames of >= 2 beats claim an LPM slot (see rt_slot)
             s1_valid = _reg(parser.meta_valid & (parser.meta.pkt_len > 16), 's1_valid', 1)
@@ -541,6 +572,19 @@ class RouterTop(LiteXModule):
                 ]
                 # (the s1_vni register lines the VNI up with s1['vrf'])
                 vni_res = _reg(Cat(vni_lk.hit, vni_lk.tun_id), 's1c_vni')
+                # IPIP/GRE tunnel CAM: address/key match registered from the parser outputs
+                # together with S1a, VRF folded in at S1b; result flops at the end of S1b,
+                # registered once more to line up with vni_res.
+                tcam_lk = tun_cam.lookups[idx]
+                self.comb += [
+                    tcam_lk.src.eq(parser.tun_src),
+                    tcam_lk.v6.eq(parser.tun_v6),
+                    tcam_lk.gre.eq(parser.meta.tunnel_type == TUN_GRE),
+                    tcam_lk.keyp.eq(parser.meta.gre_key),
+                    tcam_lk.key.eq(parser.gre_key_val),
+                    tcam_lk.vrf.eq(s1['vrf']),
+                ]
+                tcam_res = _reg(Cat(tcam_lk.hit, tcam_lk.tun_id), 's1c_tcam')
 
             # ---- S1b / S1c: shared LPM engine slot + its 1-cycle pipeline ----
             s1b_valid = _reg(s1_valid, 's1b_valid', 1)
@@ -588,11 +632,21 @@ class RouterTop(LiteXModule):
             nh_out_vlan = _reg(nh_lk.out_vlan, 's3_nh_out_vlan')
             if tunnels:
                 s3_vni = _reg(_delay(vni_res, 's2_vni', self.POLICY_STAGES - 6), 's3_vni')
-                tun_cand = vxlan_en_mac & s3['vxlan'] & s3_vni[0]
-                tun_id_s3 = s3_vni[1:5]
+                s3_tcam = _reg(_delay(tcam_res, 's2_tcam', self.POLICY_STAGES - 6), 's3_tcam')
+                tun_cand = ((vxlan_en_mac & s3['vxlan'] & s3_vni[0])
+                            | (l3tun_en_mac & s3['l3tun'] & s3_tcam[0]))
+                tun_id_s3 = Mux(s3['vxlan'], s3_vni[1:5], s3_tcam[1:5])
+                nh_encap = _reg(nh_lk.encap, 's3_nh_encap')
+                nh_tmpl = _reg(nh_lk.template, 's3_nh_tmpl')
+                # an encapsulated frame may come from a decapsulated one (recirc_cnt 1), but
+                # the outer frame (recirc_cnt 2) is never encapsulated again
+                encap_ok = encap_en_mac & (s3['rc'] <= 1)
             else:
                 tun_cand = Constant(0, 1)
                 tun_id_s3 = Constant(0, 4)
+                nh_encap = Constant(0, 1)
+                nh_tmpl = Constant(0, 3)
+                encap_ok = Constant(0, 1)
             # recirculated inner frames always take the L3 path, whatever the pipe's mode
             l3_mode = (port_mode_mac[idx] == MODE_L3_ROUTE)
             if tunnels and idx == 1:
@@ -662,6 +716,11 @@ class RouterTop(LiteXModule):
                         # Unicast not addressed to the router: not ours to route or punt
                         act.eq(ACT_DROP),
                         preason.eq(PUNT_NONE),
+                    ).Elif((s3['in_port'] == PORT_RECIRC) & s3['has_vlan'],
+                        # A recirculated frame never carries a VLAN tag; only a tagged
+                        # VXLAN inner frame does: discard it
+                        act.eq(ACT_DROP),
+                        preason.eq(PUNT_NONE),
                     ).Elif(~vif_hit | ~vif_l3 | ~is_ip | s3['short'],
                         # (<= 16 bytes: no LPM slot was claimed, see rt_slot)
                         act.eq(ACT_PUNT_CPU),
@@ -695,6 +754,21 @@ class RouterTop(LiteXModule):
                     ).Elif(mtu_exceeded,
                         act.eq(ACT_PUNT_CPU),
                         preason.eq(PUNT_MTU_EXCEEDED),
+                    ).Elif(nh_encap,
+                        # Route into a tunnel: the engine strips the Ethernet header (any
+                        # VLAN state), decrements the inner TTL and prepends the template;
+                        # the outer frame is routed on recirculation (S4 may still drop it
+                        # if the tunnel queue has no room)
+                        If(encap_ok,
+                            act.eq(ACT_RECIRC),
+                            preason.eq(PUNT_NONE),
+                            rw_op.eq(RW_RECIRC_ENCAP | RW_RECIRC_TTL),
+                            out_vlan.eq(nh_tmpl),
+                            nh_id.eq(rt_nh),
+                        ).Else(
+                            act.eq(ACT_PUNT_CPU),
+                            preason.eq(PUNT_LOCAL_CPU),
+                        ),
                     ).Elif(~vlan_ok,
                         act.eq(ACT_PUNT_CPU),
                         preason.eq(PUNT_LOCAL_CPU),
@@ -847,8 +921,7 @@ class RouterTop(LiteXModule):
             egress.append((arb_tun, ACT_RECIRC))
             self.comb += [
                 arb_tun.source.connect(tun.sink, omit={'first'}),
-                tun.sink_tun_id.eq(arb_tun.source_meta.tun_id),
-                tun.sink_l4_offset.eq(arb_tun.source_meta.l4_offset),
+                tun.sink_meta.raw_bits().eq(arb_tun.source_meta.raw_bits()),
             ]
 
         # Connect PktBuf0 & PktBuf1 to the 3 egress arbiters
@@ -942,8 +1015,8 @@ class RouterTop(LiteXModule):
         tun_fence_sys = [Constant(0, 32), Constant(0, 32)]
         if tunnels:
             # TUN_FENCE (0x3C): [15:0] frames granted a queue reservation, [31:16] frames
-            # consumed by the engine. TUN_FENCE2 (0x60): [15:0] frames published by the
-            # output FIFO, [31:16] frames recirculated. Sample in pipeline order:
+            # consumed by the engine. TUN_FENCE2 (0x60): [15:0] and [31:16] both count
+            # frames recirculated (the engine has no output FIFO any more). Sample in pipeline order:
             # PacketBuffers drained -> TUN_FENCE -> TUN_FENCE2 -> recirc pipe drained.
             tun_fence_sys = [
                 Cat(_gray_cross(self.tun_granted, 'rtr_tfence_grant'),
@@ -1036,7 +1109,7 @@ class RouterTop(LiteXModule):
             0x2C: pol_drops_sys[1],
             0x30: fence_sys[0],
             0x34: fence_sys[1],
-            0x38: Cat(vxlan_en_sys, Constant(0, 15), recirc_rate_sys),
+            0x38: Cat(vxlan_en_sys, l3tun_en_sys, encap_en_sys, Constant(0, 13), recirc_rate_sys),
             0x3C: tun_fence_sys[0],
             0x40: cmd_op,
             0x44: cmd_addr,
@@ -1105,6 +1178,8 @@ class RouterTop(LiteXModule):
                     ],
                     0x38: [
                         vxlan_en_sys.eq(self.wdata[0]),
+                        l3tun_en_sys.eq(self.wdata[1]),
+                        encap_en_sys.eq(self.wdata[2]),
                         recirc_rate_sys.eq(self.wdata[16:25]),
                     ],
                     0x44: cmd_addr.eq(self.wdata),
