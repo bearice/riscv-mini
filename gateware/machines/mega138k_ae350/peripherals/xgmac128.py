@@ -261,6 +261,59 @@ class XGMIIGearbox64to128(LiteXModule):
         ]
 
 
+XGMII_SEQ = 0x9C
+
+
+class XGMIIRxMonitor(LiteXModule):
+    """Character-level RX counters on the 128-bit XGMII stream, ahead of the MAC.
+
+    The MAC only counts frames it saw end to end, so a frame whose start character
+    never arrives disappears without trace. These counters come from the raw
+    characters instead:
+
+    * ``starts`` / ``terms``: /S/ and /T/ control characters (any lane);
+    * ``err_beats``: beats holding an /E/ (0xFE) control character;
+    * ``seq_beats``: beats holding a sequence ordered set (0x9C at lane 0/4/8/12),
+      i.e. local/remote fault signalling from the PCS;
+    * ``fifo_drops``: frames the RX frame FIFO dropped or truncated (``drop`` input).
+
+    Detection, population count and accumulation are separate register stages.
+    """
+    def __init__(self, width=32):
+        self.rxd = Signal(128)
+        self.rxc = Signal(16)
+        self.drop = Signal()
+        self.starts = Signal(width)
+        self.terms = Signal(width)
+        self.err_beats = Signal(width)
+        self.seq_beats = Signal(width)
+        self.fifo_drops = Signal(width)
+
+        lane = lambda i: self.rxd[8 * i:8 * (i + 1)]
+        s_v, t_v = Signal(16, reset_less=True), Signal(16, reset_less=True)
+        e_q, q_q, d_q = Signal(), Signal(), Signal()
+        self.sync += [
+            s_v.eq(Cat(*[self.rxc[i] & (lane(i) == XGMII_START) for i in range(16)])),
+            t_v.eq(Cat(*[self.rxc[i] & (lane(i) == XGMII_TERM) for i in range(16)])),
+            e_q.eq(Cat(*[self.rxc[i] & (lane(i) == XGMII_ERR) for i in range(16)]) != 0),
+            q_q.eq(Cat(*[self.rxc[i] & (lane(i) == XGMII_SEQ) for i in (0, 4, 8, 12)]) != 0),
+            d_q.eq(self.drop),
+        ]
+        def popcount(v):
+            return sum(v[i] for i in range(len(v)))
+        s_n, t_n = Signal(5, reset_less=True), Signal(5, reset_less=True)
+        e_d, q_d, d_d = Signal(), Signal(), Signal()
+        self.sync += [s_n.eq(popcount(s_v)), t_n.eq(popcount(t_v)),
+                      e_d.eq(e_q), q_d.eq(q_q), d_d.eq(d_q)]
+        self.sync += [
+            self.starts.eq(self.starts + s_n),
+            self.terms.eq(self.terms + t_n),
+            self.err_beats.eq(self.err_beats + e_d),
+            self.seq_beats.eq(self.seq_beats + q_d),
+            self.fifo_drops.eq(self.fifo_drops + d_d),
+        ]
+
+
 class XGMAC128RX(LiteXModule):
     """128-bit 10GBASE-R XGMII Receiver (78.125 MHz) with 2-stage pipelined CRC-32."""
     def __init__(self):
@@ -347,13 +400,21 @@ class XGMAC128RX(LiteXModule):
         first_beat = Signal()
         accept_start = Signal()
         term_win_pos = Signal(5)
+        prev_s_at2 = Signal()
         prev_s_at3 = Signal()
         self.comb += [
             accept_start.eq((~in_frame & ~pre_start) | (in_frame & term_found)),
             term_win_pos.eq(Cat(Constant(0, 2), shift_sel) + term_pos),
         ]
 
-        prev_s3_ok = in_frame & term_found & (shift_sel == 0) & (term_pos <= 3) & prev_s_at3
+        # /T/ and the next /S/ can share a raw beat with /T/ beyond the aligned window
+        # (raw lanes >= 4 * shift_sel): the /T/ only shows up a beat later, when the
+        # /S/ has gone by. term_win_pos then is /T/'s raw lane in the previous beat,
+        # so a /S/ that beat held at lane 8 or 12 still follows it. Gaps this short
+        # (5-8 bytes) appear once PCS clock compensation deletes idles from a
+        # DIC-minimum 9-byte IPG.
+        prev_s2_ok = in_frame & term_found & prev_s_at2 & (term_win_pos < 8)
+        prev_s3_ok = in_frame & term_found & prev_s_at3 & (term_win_pos < 12)
         s_ok = [
             s_at[0] & (~in_frame | (term_win_pos < 16)),
             s_at[1] & (~in_frame | (term_win_pos < 20)),
@@ -362,6 +423,7 @@ class XGMAC128RX(LiteXModule):
         ]
 
         self.sync += [
+            prev_s_at2.eq(s_at[2]),
             prev_s_at3.eq(s_at[3]),
             s2_valid.eq(in_frame),
             s2_first.eq(first_beat),
@@ -383,7 +445,11 @@ class XGMAC128RX(LiteXModule):
                 first_beat.eq(1),
                 shift_sel.eq(next_shift),
             ).Elif(accept_start,
-                If(prev_s3_ok,
+                If(prev_s2_ok,
+                    in_frame.eq(1),
+                    first_beat.eq(1),
+                    shift_sel.eq(0),
+                ).Elif(prev_s3_ok,
                     in_frame.eq(1),
                     first_beat.eq(1),
                     shift_sel.eq(1),

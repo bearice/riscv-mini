@@ -25,7 +25,7 @@ from litex.soc.interconnect import stream
 from gateware.machines.mega138k_ae350.peripherals.xgmac128 import (
     XGMAC128,
     XGMAC128RxFrameFIFO, XGMAC128TxFrameFIFO,
-    XGMIIGearbox64to128,
+    XGMIIGearbox64to128, XGMIIRxMonitor,
     mac128_layout,
 )
 
@@ -221,6 +221,7 @@ class EthernetSFP10G(LiteXModule):
         self.macs = []
         self.tx_fifos = []
         self.rx_fifos = []
+        self.rx_monitors = []
         loopback_mac = [Signal() for _ in range(2)]
         # The synchronized mode bits select the 128-bit RX/TX muxes (fanout ~300).
         # They are quasi-static, so one more register with a fanout cap lets
@@ -265,6 +266,13 @@ class EthernetSFP10G(LiteXModule):
             self.gearboxes.append(gb)
             self.macs.append(mac)
             self.rx_fifos.append(rx_buf)
+            # Character-level counters between the gearbox and the MAC: a frame whose
+            # /S/ is lost never reaches the MAC's own counters.
+            mon = ClockDomainsRenamer('eth_xgmac')(XGMIIRxMonitor())
+            setattr(self.submodules, f'rx_mon{idx}', mon)
+            self.rx_monitors.append(mon)
+            self.comb += [mon.rxd.eq(gb.rx128_d), mon.rxc.eq(gb.rx128_c),
+                          mon.drop.eq(rx_fifo.dropped | rx_fifo.truncated)]
 
             loopback_sync = Signal()
             self.specials += MultiReg(ctrl[idx][2], loopback_sync, 'eth_xgmac')
@@ -363,14 +371,17 @@ class EthernetSFP10G(LiteXModule):
 
         # MAC statistics: one shared snapshot instead of a 2-stage MultiReg per
         # counter; each value read is a value the counter really held.
-        stat_sys = [rx_frames_sys, rx_bytes_sys, rx_crc_err_sys, tx_frames_sys, tx_bytes_sys]
-        stat_src = [[m.rx.rx_frames, m.rx.rx_bytes, m.rx.rx_crc_errors, m.tx.tx_frames, m.tx.tx_bytes]
-                    for m in self.macs]
+        mon_sys = [[Signal(32) for _ in range(2)] for _ in range(5)]
+        stat_sys = [rx_frames_sys, rx_bytes_sys, rx_crc_err_sys, tx_frames_sys, tx_bytes_sys, *mon_sys]
+        stat_src = [[m.rx.rx_frames, m.rx.rx_bytes, m.rx.rx_crc_errors, m.tx.tx_frames, m.tx.tx_bytes,
+                     mon.starts, mon.terms, mon.err_beats, mon.seq_beats, mon.fifo_drops]
+                    for m, mon in zip(self.macs, self.rx_monitors)]
+        n_stat = len(stat_sys)
         self.submodules.stat_mirror = stat_mirror = CounterMirror(
-            [stat_src[idx][k] for idx in range(2) for k in range(5)], 'eth_xgmac')
+            [stat_src[idx][k] for idx in range(2) for k in range(n_stat)], 'eth_xgmac')
         for idx in range(2):
-            for k in range(5):
-                self.comb += stat_sys[k][idx].eq(stat_mirror.o[idx * 5 + k])
+            for k in range(n_stat):
+                self.comb += stat_sys[k][idx].eq(stat_mirror.o[idx * n_stat + k])
 
         # ---------------------------------------------------------------------
         # APB Register Map (0xF80B0000)
@@ -386,6 +397,10 @@ class EthernetSFP10G(LiteXModule):
         #     +0x14: rx_crc_errors
         #     +0x18: tx_frames
         #     +0x1C: tx_bytes
+        #   RX character counters (XGMIIRxMonitor), port 0 at 0x40, port 1 at 0x80:
+        #     +0x00: /S/ starts   +0x04: /T/ terms   +0x08: beats with /E/
+        #     +0x0C: beats with a sequence ordered set (link fault)
+        #     +0x10: frames dropped or truncated by the RX frame FIFO
         # ---------------------------------------------------------------------
         read_map = {
             0x00: Constant(self.ID_VALUE, 32),
@@ -401,6 +416,9 @@ class EthernetSFP10G(LiteXModule):
             read_map[base + 0x14] = rx_crc_err_sys[idx]
             read_map[base + 0x18] = tx_frames_sys[idx]
             read_map[base + 0x1C] = tx_bytes_sys[idx]
+        for idx, base in ((0, 0x40), (1, 0x80)):
+            for k in range(5):
+                read_map[base + 4 * k] = mon_sys[k][idx]
 
         writable_offs = (0x08, 0x20, 0x60)
         read_hit = Signal()

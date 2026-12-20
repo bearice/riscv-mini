@@ -9,6 +9,7 @@ from migen.sim import run_simulation
 from litex.soc.interconnect import stream
 
 from gateware.machines.mega138k_ae350.peripherals.xgmac128 import (
+    XGMIIRxMonitor,
     XGMAC128,
     XGMAC128RX,
     XGMAC128RxFrameFIFO,
@@ -478,6 +479,43 @@ class TestXGMAC128(unittest.TestCase):
         self.assertEqual([g for g, _ in got], frames)
         self.assertEqual([e for _, e in got], [int(e is not None) for e in err_beats])
 
+    def test_rx_monitor_counts_characters(self):
+        dut = XGMIIRxMonitor()
+        idle = (int('07' * 16, 16), 0xFFFF)
+        def beat(chars):
+            # chars: 16 entries, int = data byte, ('c', v) = control character
+            d = c = 0
+            for i, ch in enumerate(chars):
+                if isinstance(ch, tuple):
+                    d |= ch[1] << (8 * i); c |= 1 << i
+                else:
+                    d |= ch << (8 * i)
+            return d, c
+        S, T, E, Q, I = ('c', 0xFB), ('c', 0xFD), ('c', 0xFE), ('c', 0x9C), ('c', 0x07)
+        beats = [
+            beat([S] + [0x55] * 15),                 # start lane 0
+            beat([0xAA] * 4 + [T] + [I] * 11),       # term
+            beat([I] * 4 + [S] + [0x55] * 11),       # start lane 4
+            beat([0xAA] * 2 + [E] + [0xAA] * 13),    # error inside frame
+            beat([0xAA] * 8 + [T] + [I] * 3 + [S] + [0x55] * 3),  # term + start in one beat
+            beat([0xAA] * 15 + [T]),                 # term
+            beat([Q, 0, 0, 1] + [I] * 12),           # local fault ordered set
+            beat([I] * 4 + [Q, 0, 0, 2] + [I] * 8),  # remote fault at lane 4
+        ]
+        def stim():
+            for d, c in beats:
+                yield dut.rxd.eq(d); yield dut.rxc.eq(c)
+                yield dut.drop.eq(d == beats[3][0])
+                yield
+            yield dut.rxd.eq(idle[0]); yield dut.rxc.eq(idle[1]); yield dut.drop.eq(0)
+            for _ in range(5):
+                yield
+            got = []
+            for x in (dut.starts, dut.terms, dut.err_beats, dut.seq_beats, dut.fifo_drops):
+                got.append((yield x))
+            self.assertEqual(got, [3, 3, 1, 2, 1])
+        run_simulation(dut, stim())
+
     def test_rx_back_to_back_dic_min_ifg(self):
         """Verify RX handles back-to-back 10GBASE-R DIC-compressed IFG (9-12B)
         where /T/ and the next frame's /S/ share the same 128-bit beat."""
@@ -559,6 +597,63 @@ class TestXGMAC128(unittest.TestCase):
         for idx, ((got, err), want) in enumerate(zip(received, frames)):
             self.assertEqual(err, 0, f"DIC frame {idx} unexpected CRC/ctrl error")
             self.assertEqual(got, want, f"DIC frame {idx} payload mismatch")
+
+
+def _back_to_back_received(frames, idles_after_term):
+    """Feed frames back to back with ``idles_after_term`` idles after /T/ (then pad
+    so /S/ is 4-byte aligned) and return the frames XGMAC128RX delivers."""
+    dut = XGMAC128RX()
+    seq = [(XGMII_IDLE, 1)] * 16
+    for f in frames:
+        seq.append((XGMII_START, 1))
+        seq.extend((ETH_PREAMBLE, 0) for _ in range(6))
+        seq.append((ETH_SFD, 0))
+        seq.extend((b, 0) for b in f + zlib.crc32(f).to_bytes(4, "little"))
+        seq.append((XGMII_TERM, 1))
+        seq.extend((XGMII_IDLE, 1) for _ in range(idles_after_term))
+        while len(seq) % 4:
+            seq.append((XGMII_IDLE, 1))
+    seq.extend((XGMII_IDLE, 1) for _ in range(128))
+    while len(seq) % 16:
+        seq.append((XGMII_IDLE, 1))
+    received = []
+
+    def stim():
+        for d, c in _pack_128(seq):
+            yield dut.rxd.eq(d)
+            yield dut.rxc.eq(c)
+            yield
+
+    @passive
+    def mon():
+        cur = bytearray()
+        while True:
+            if (yield dut.source.valid):
+                d = (yield dut.source.data)
+                keep = (yield dut.source.keep)
+                for i in range(16):
+                    if (keep >> i) & 1:
+                        cur.append((d >> (8 * i)) & 0xFF)
+                if (yield dut.source.last):
+                    received.append((bytes(cur), (yield dut.source.error)))
+                    cur = bytearray()
+            yield
+
+    run_simulation(dut, [stim(), mon()])
+    return received
+
+
+class TestXGMAC128ShortIPG(unittest.TestCase):
+    def test_rx_ipg_5_to_8_after_clock_compensation(self):
+        """A receiver must accept IPGs down to 5 bytes: the PCS clock compensation
+        deletes idle columns from a DIC-minimum (9-byte) gap. /T/ and the next /S/
+        then share a 128-bit beat in every alignment."""
+        frames = [_make_frame(60 + n, 0x11 * n + 1) for n in range(32)]
+        for ipg in (5, 6, 7, 8, 9):
+            got = _back_to_back_received(frames, ipg - 1)
+            self.assertEqual(len(got), len(frames), f"IPG {ipg}: frames lost")
+            for idx, ((data, err), want) in enumerate(zip(got, frames)):
+                self.assertEqual((data, err), (want, 0), f"IPG {ipg}: frame {idx}")
 
 
 if __name__ == "__main__":
