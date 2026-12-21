@@ -1,31 +1,23 @@
-"""Phase 2 Adjacency / Nexthop Table (78.125 MHz, eth_xgmac domain).
+"""Adjacency / Nexthop Table (78.125 MHz, eth_xgmac domain).
 
 Stores up to 64 L3 adjacency entries (ARP/ND resolved next-hops):
   - valid (1b)
-  - out_port (1b: 0=SFP0, 1=SFP1)
-  - vlan_op (2b: 0=NONE, 1=POP, 2=PUSH, 3=SWAP)
-  - out_vlan (12b)
-  - mtu (12b)
+  - out_vif (4b): output interface, an entry index of the VIF table. The output
+    port, tag state and VID, L3 MTU and (tunnel VIFs) encapsulation template all
+    come from that VIF entry.
   - dmac (48b, little-endian wire byte order)
   - smac (48b, little-endian wire byte order)
 
-Total width = 124 bits x 64 entries = 7,936 bits (~4 SDPB per read port, or
-implemented cleanly as two mirrored 64x128 BSRAMs so Ingress Pipe 0/1 and
-Egress Rewriter 0/1 read concurrently without contention).
+The MACs are read at egress from two 96-bit BSRAM copies per egress rewriter;
+valid/out_vif at classification from a 32-bit BSRAM per pipe.
 
 Table Command Format (table_id = 0x4, addr = nexthop_id 0..63):
   data0 : dmac[31:0]
   data1 : dmac[47:32] | (smac[15:0] << 16)
   data2 : smac[47:16]
-  data3 : valid[0] | (out_port[1] << 1) | (vlan_op[3:2] << 2)
-          | (out_vlan[15:4] << 4) | (mtu[27:16] << 16)
-          | (encap[28] << 28) | (template[31:29] << 29)
+  data3 : valid[0] | (out_vif[4:1] << 1); bits [31:5] must be 0
 
-An encap adjacency (encap = 1) routes into a tunnel: the frame is encapsulated
-with TunnelEngine template ``template`` and recirculated, so out_port, VLAN and
-the MACs are unused; mtu is the tunnel's (inner) MTU.
-
-Update rule: the ingress fields (port/VLAN/MTU) are resolved when a frame is
+Update rule: valid/out_vif and the output VIF (port, VLAN, MTU) are resolved when a frame is
 classified, but DMAC/SMAC are read at egress, so frames already queued see a
 slot's new MACs. Rewriting the MACs of the same adjacency (e.g. ARP refresh) is
 safe. To repoint an index to a different adjacency, install the new adjacency in
@@ -44,10 +36,7 @@ from litex.gen import LiteXModule
 def nexthop_entry_layout():
     return [
         ('valid', 1),
-        ('out_port', 1),
-        ('vlan_op', 2),
-        ('out_vlan', 12),
-        ('mtu', 12),
+        ('out_vif', 4),
         ('dmac', 48),
         ('smac', 48),
     ]
@@ -56,7 +45,7 @@ def nexthop_entry_layout():
 class NexthopTable(LiteXModule):
     """64-entry adjacency table with independent ingress (meta) & egress (MAC) reads."""
 
-    def __init__(self, n_entries=64):
+    def __init__(self, n_entries=64, n_ingress=2):
         addr_bits = (n_entries - 1).bit_length()
 
         # Write port (eth_xgmac domain, from APB table CDC)
@@ -125,20 +114,15 @@ class NexthopTable(LiteXModule):
             self.sync += [bypass.eq(collide), wr_word_q.eq(wr_word)]
             return out
 
-        # 2 Ingress metadata lookup ports (Pipe 0 & Pipe 1, 1-cycle synchronous read).
+        # Ingress metadata lookup ports (one per policy pipeline, 1-cycle synchronous read).
         # 32 bits x 64 per pipe in BSRAM: the policy pipeline presents idx at S2 and uses
         # the result at S2b, which is exactly the read latency.
         self.ingress = []
-        for i in range(2):
+        for i in range(n_ingress):
             lk = Record([
                 ('idx', addr_bits),
                 ('valid', 1),
-                ('out_port', 1),
-                ('vlan_op', 2),
-                ('out_vlan', 12),
-                ('mtu', 12),
-                ('encap', 1),
-                ('template', 3),
+                ('out_vif', 4),
             ])
             self.ingress.append(lk)
             meta = bsram_read(f'rtr_nh_meta{i}', 32, wr_meta_word, lk.idx)
@@ -146,7 +130,7 @@ class NexthopTable(LiteXModule):
             self.sync += valid_q.eq(Mux(wr_en & _eq(wr_idx, lk.idx),
                                         wr_data3[0], (valid_bits >> lk.idx)[0]))
             self.comb += [
-                Cat(lk.out_port, lk.vlan_op, lk.out_vlan, lk.mtu, lk.encap, lk.template).eq(meta[1:32]),
+                lk.out_vif.eq(meta[1:5]),
                 lk.valid.eq(valid_q),
             ]
 

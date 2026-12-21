@@ -4,7 +4,9 @@ All router data-plane modules operate in the 78.125 MHz ``eth_xgmac`` domain
 (128-bit = 16 bytes/cycle = 10 Gbps per pipe). No new global clock domains
 are introduced.
 
-PacketMeta total width: 263 bits (kept compact to preserve GW5AST-138B CLS).
+PacketMeta total width: 143 bits. It travels with every frame (metadata ring,
+packet buffer, every egress arbiter, tunnel engine), so header fields that only
+classification needs live in the parser's separate PacketFlow record.
 RouterDMA header: 128 bits (16 bytes = exactly 1 data-plane beat = 1/2 DDR beat).
 """
 from migen import *
@@ -25,7 +27,6 @@ L3_IPV6 = 3
 TUN_NONE = 0
 TUN_IPIP = 1
 TUN_GRE = 2
-TUN_VXLAN = 3
 
 # Forwarding actions
 ACT_DROP = 0
@@ -65,7 +66,7 @@ TABLE_L3_V4 = 2
 TABLE_L3_V6 = 3
 TABLE_NEXTHOP = 4
 TABLE_MY_MAC = 5
-TABLE_VNI = 6
+# 6 was the VXLAN VNI table (removed)
 TABLE_TUN = 7      # IPIP/GRE tunnel CAM (tun_cam.py)
 TABLE_ENCAP = 8    # encapsulation templates (tunnel.py)
 
@@ -80,8 +81,20 @@ DMA_FLAG_DIRECT_TX = 1 << 0
 DMA_FLAG_CSUM_VALID = 1 << 1
 
 
+def packet_flow_layout():
+    """Parsed header fields used only by classification (S1a), never carried with the frame."""
+    return [
+        ('ethertype', 16),
+        ('ttl', 8),
+        ('src_port', 16),
+        ('dst_port', 16),
+        ('src_ip', 32),      # IPv4 src IP (or lower 32b of IPv6)
+        ('dst_ip', 32),      # IPv4 dst IP (or lower 32b of IPv6)
+    ]
+
+
 def packet_meta_layout():
-    """Compact 263-bit metadata carried alongside each packet through the pipeline."""
+    """Compact 143-bit metadata carried alongside each packet through the pipeline."""
     return [
         # Ingress & virtual interface identity (20b)
         ('in_port', 2),
@@ -89,29 +102,23 @@ def packet_meta_layout():
         ('vif', 8),
         ('vrf', 4),
         # Tunnel local id: for ACT_RECIRC frames the tunnel the outer frame terminates on
-        # (VNI CAM result); for recirculated inner frames (in_port PORT_RECIRC) the tunnel
+        # (tunnel CAM result); for recirculated inner frames (in_port PORT_RECIRC) the tunnel
         # they came out of, used as the VIF key instead of the inner VLAN.
         ('tun_id', 4),
-        # Parsed frame fields (221b)
+        # Parsed frame fields (91b)
         ('pkt_len', 12),
-        ('ethertype', 16),
         ('has_vlan', 1),
         ('vlan_id', 12),
         ('l3_type', 3),
         ('l3_offset', 6),
         ('l4_offset', 7),
         ('l4_proto', 8),
-        ('ttl', 8),
         ('tcp_flags', 6),
         ('tunnel_type', 2),
         # IPIP/GRE outer frames: inner datagram is IPv6 (IPIP protocol 41, GRE 0x86DD);
         # GRE header carries a key (8 bytes instead of 4)
         ('tun_inner_v6', 1),
         ('gre_key', 1),
-        ('src_port', 16),
-        ('dst_port', 16),
-        ('src_ip', 32),      # IPv4 src IP (or lower 32b of IPv6)
-        ('dst_ip', 32),      # IPv4 dst IP (or lower 32b of IPv6)
         ('flow_hash', 32),   # 32-bit folded 5-tuple hash (IPv4 & IPv6)
         # Forwarding & rewrite decisions (32b)
         ('action', 3),

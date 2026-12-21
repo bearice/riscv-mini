@@ -1,4 +1,4 @@
-"""Tunnel engine: VXLAN/IPIP/GRE decapsulation and encapsulation (eth_xgmac domain).
+"""Tunnel engine: IPIP/GRE decapsulation and encapsulation (eth_xgmac domain).
 
   arb_tun -> rewriter (inner TTL/Hop Limit - 1 for encapsulation)
           -> queue (StoreForwardFIFO, frames committed on their last beat)
@@ -11,7 +11,6 @@ The caller reserves queue space for every frame it classifies ACT_RECIRC
 
 Every operation is "output = H[0:Lh] ++ in[X:]":
 
-  VXLAN decap   X = l4_offset + 16 (UDP + VXLAN), Lh = 0
   IPIP decap    X = l4_offset,               Lh = 14
   GRE decap     X = l4_offset + 4 (+4 key),  Lh = 14
   encap         X = l3_offset (inner Ethernet header removed), Lh = template length
@@ -23,24 +22,21 @@ and floor(E / 16) input beats are skipped (E > 0) or -floor(E / 16) - 1 header-o
 beats are inserted before the first input beat (E < 0).
 
 Encapsulation templates (8, table TABLE_ENCAP, addr = template * 8 + word):
-  words 0..5: header bytes 0..95, byte 0 in data0[7:0] (only the first Lh bytes used)
-  word 7:     data0[0] valid, [2:1] kind (0 IPIP, 1 GRE, 2 VXLAN), [3] outer IPv6,
+  words 0..3: header bytes 0..63, byte 0 in data0[7:0] (only the first Lh bytes used)
+  word 7:     data0[0] valid, [1] kind (0 IPIP, 1 GRE), [2] must be 0, [3] outer IPv6,
               [7:4] underlay tun_id (VIF key of the recirculated outer frame),
-              [14:8] Lh (even, 34..84), [31:16] IPv4 header checksum of the template
+              [14:8] Lh (even, 34..62; larger makes the template invalid), [31:16] IPv4 header checksum of the template
               header with Total Length 0 (and Protocol 0 for IPIP)
 The header is outer Ethernet (DMAC = router MAC: the outer frame is routed again on
 recirculation, then MAC-rewritten and TTL-decremented by the egress rewriter, so the
-stored TTL is one above the wire value) + IPv4 (ID 0) or IPv6 + nothing (IPIP), GRE
-(4 or 8 bytes) or UDP + VXLAN + inner Ethernet (DMAC, SMAC). Per packet the engine
-fills in: IPv4 Total Length and header checksum / IPv6 Payload Length, the IPIP
-protocol (4/41), the GRE protocol type and VXLAN inner EtherType (0x0800/0x86DD),
-the UDP length and source port (0xC000 | flow_hash[13:0]); UDP checksum stays 0.
+stored TTL is one above the wire value) + IPv4 (ID 0) or IPv6 + nothing (IPIP) or GRE
+(4 or 8 bytes). Per packet the engine fills in: IPv4 Total Length and header checksum /
+IPv6 Payload Length, the IPIP protocol (4/41) and the GRE protocol type (0x0800/0x86DD).
 Templates may be rewritten only while no frame uses them.
 
 Dropped (``drop_inner``) before any output beat: frames whose output would be
 shorter than an Ethernet header (14 bytes) and encapsulation with an invalid
-template. A VLAN-tagged VXLAN inner frame is recirculated and dropped by the
-pipeline (a recirculated frame never carries a VLAN tag).
+template.
 """
 from migen import *
 from litex.gen import LiteXModule
@@ -50,7 +46,6 @@ from gateware.machines.mega138k_ae350.peripherals.xgmac128 import mac128_layout
 from gateware.machines.mega138k_ae350.peripherals.router.layout import (
     L3_IPV6,
     TUN_GRE,
-    TUN_VXLAN,
     packet_meta_layout,
 )
 from gateware.machines.mega138k_ae350.peripherals.router.rewriter import PacketRewriter
@@ -58,7 +53,6 @@ from gateware.machines.mega138k_ae350.peripherals.router.tun_fifo import StoreFo
 
 KIND_IPIP = 0
 KIND_GRE = 1
-KIND_VXLAN = 2
 
 # per-frame side word, stored with every beat in the queue RAM (5 x 36-bit columns
 # with the 133-bit beat); template fields (kind, outer v6, Lh) are read again from
@@ -71,13 +65,11 @@ SIDE_FIELDS = [
     ('encap', 1),
     ('iv6', 1),       # inner datagram is IPv6
     ('tmpl', 3),
-    ('sport', 14),
-    ('vxchk', 1),     # VXLAN decap: check the inner Ethernet header
     ('bad', 1),       # cannot be processed: consume and drop
 ]
 SIDE_W = sum(w for _, w in SIDE_FIELDS)
 N_TMPL = 8
-HDR_WORDS = 6
+HDR_WORDS = 4
 
 
 def _keep_mask(n):
@@ -121,7 +113,7 @@ class TunnelEngine(LiteXModule):
         # Template storage: header words in BSRAM, per-template meta in flops
         # ------------------------------------------------------------------
         t_valid = Array(Signal(name=f't_valid{i}') for i in range(N_TMPL))
-        t_kind = Array(Signal(2, name=f't_kind{i}') for i in range(N_TMPL))
+        t_kind = Array(Signal(name=f't_kind{i}') for i in range(N_TMPL))
         t_v6 = Array(Signal(name=f't_v6{i}') for i in range(N_TMPL))
         t_utun = Array(Signal(4, name=f't_utun{i}') for i in range(N_TMPL))
         t_lh = Array(Signal(7, name=f't_lh{i}') for i in range(N_TMPL))
@@ -148,8 +140,8 @@ class TunnelEngine(LiteXModule):
         ]
         wt = wr_adr_q[3:6]
         self.sync += If(wr_q & (wr_adr_q[0:3] == 7),
-            t_valid[wt].eq(wr_data_q[0]),
-            t_kind[wt].eq(wr_data_q[1:3]),
+            t_valid[wt].eq(wr_data_q[0] & ~wr_data_q[2] & (wr_data_q[8:15] <= 16 * HDR_WORDS)),
+            t_kind[wt].eq(wr_data_q[1]),
             t_v6[wt].eq(wr_data_q[3]),
             t_utun[wt].eq(wr_data_q[4:8]),
             t_lh[wt].eq(wr_data_q[8:15]),
@@ -159,7 +151,7 @@ class TunnelEngine(LiteXModule):
         # ------------------------------------------------------------------
         # Front: inner TTL rewrite (encap) + per-frame side word, two flop stages
         # ------------------------------------------------------------------
-        rw = PacketRewriter()
+        rw = PacketRewriter(vlan_shift=False)
         self.submodules.rw = rw
         m = self.sink_meta
         self.comb += [
@@ -176,19 +168,16 @@ class TunnelEngine(LiteXModule):
         r = Record([('x', 7), ('lh', 7), ('pkt_len', 12)]
                    + [f for f in SIDE_FIELDS if f[0] not in ('e', 'out_len')])
         x_dec = Signal(7)
-        self.comb += x_dec.eq(m.l4_offset + Mux(m.tunnel_type == TUN_VXLAN, 16,
-                                                Mux(m.tunnel_type == TUN_GRE, Mux(m.gre_key, 8, 4), 0)))
+        self.comb += x_dec.eq(m.l4_offset + Mux(m.tunnel_type == TUN_GRE, Mux(m.gre_key, 8, 4), 0))
         self.sync += If(in_fire,
             r.x.eq(Mux(encap, m.l3_offset, x_dec)),
-            r.lh.eq(Mux(encap, t_lh[ti], Mux(m.tunnel_type == TUN_VXLAN, 0, 14))),
+            r.lh.eq(Mux(encap, t_lh[ti], 14)),
             r.pkt_len.eq(m.pkt_len),
             r.tun.eq(Mux(encap, t_utun[ti], m.tun_id)),
             r.rc.eq(m.recirc_cnt + 1),
             r.encap.eq(encap),
             r.iv6.eq(Mux(encap, m.l3_type == L3_IPV6, m.tun_inner_v6)),
             r.tmpl.eq(ti),
-            r.sport.eq(m.flow_hash[0:14]),
-            r.vxchk.eq(~encap & (m.tunnel_type == TUN_VXLAN)),
             r.bad.eq(encap & ~t_valid[ti]),
         )
 
@@ -285,7 +274,7 @@ class TunnelEngine(LiteXModule):
         # ------------------------------------------------------------------
         # Per-frame registers, latched when the engine picks up a frame (IDLE)
         # ------------------------------------------------------------------
-        fr = Record(SIDE_FIELDS + [('kind', 2), ('v6', 1)])
+        fr = Record(SIDE_FIELDS + [('kind', 1), ('v6', 1)])
         fr_pos = Signal()          # E >= 0: skip input beats
         fr_skip = Signal(3)
         fr_ins = Signal(3)         # header-only beats before the first input beat
@@ -320,7 +309,7 @@ class TunnelEngine(LiteXModule):
             fr_skip.eq(e_q[0:3]),
             fr_ins.eq(Mux(hs.e[7], ~e_q[0:3], 0)),
             fr_csum_t.eq(t_csum[hs.tmpl]),
-            rem.eq(Mux(hs.encap, t_lh[hs.tmpl], Mux(hs.vxchk, 0, 14))),
+            rem.eq(Mux(hs.encap, t_lh[hs.tmpl], 14)),
             state.eq(Mux(hs.encap & ~hs.bad, ST_LOAD, ST_RUN)),
             ld.eq(0),
         )
@@ -329,7 +318,6 @@ class TunnelEngine(LiteXModule):
         # valid from the second LOAD cycle; the first patched word (1) completes in the
         # fifth.
         v_len = Signal(16)
-        v_ulen = Signal(16)
         v_sum = Signal(17)
         v_fold = Signal(16)
         v_csum = Signal(16)
@@ -343,7 +331,6 @@ class TunnelEngine(LiteXModule):
         ]
         self.sync += [
             v_len.eq(fr.out_len - Mux(fr.v6, 54, 14)),
-            v_ulen.eq(fr.out_len - Mux(fr.v6, 54, 34)),
             # one's-complement sum: no second end-around carry (out_len < 4096)
             v_sum.eq((~fr_csum_t & 0xFFFF) + fr.out_len - 14 + Mux(fr.kind == KIND_IPIP, v_proto, 0)),
         ]
@@ -359,8 +346,6 @@ class TunnelEngine(LiteXModule):
         v4 = ~fr.v6
         k_ipip = fr.kind == KIND_IPIP
         k_gre = fr.kind == KIND_GRE
-        k_vx = fr.kind == KIND_VXLAN
-        sport = Cat(fr.sport, Constant(0b11, 2))
         self.comb += [
             patched.eq(Cat(ld_lo, tr.dat_r)),
             If(ld_w == 1,
@@ -373,22 +358,8 @@ class TunnelEngine(LiteXModule):
                     If(k_ipip, patched[32:40].eq(v_proto)),
                 ),
             ),
-            If(v4 & (ld_w == 2),
-                If(k_gre, *_put_be16(patched, 4, v_et)),
-                If(k_vx,
-                    *_put_be16(patched, 2, sport),
-                    *_put_be16(patched, 6, v_ulen),
-                ),
-            ),
-            If(v4 & k_vx & (ld_w == 3), *_put_be16(patched, 14, v_et)),
-            If(fr.v6 & (ld_w == 3),
-                If(k_gre, *_put_be16(patched, 8, v_et)),
-                If(k_vx,
-                    *_put_be16(patched, 6, sport),
-                    *_put_be16(patched, 10, v_ulen),
-                ),
-            ),
-            If(fr.v6 & k_vx & (ld_w == 5), *_put_be16(patched, 2, v_et)),
+            If(v4 & k_gre & (ld_w == 2), *_put_be16(patched, 4, v_et)),
+            If(fr.v6 & k_gre & (ld_w == 3), *_put_be16(patched, 8, v_et)),
         ]
 
         # ------------------------------------------------------------------

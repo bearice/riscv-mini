@@ -247,8 +247,10 @@ class EthernetSFP10G(LiteXModule):
             # (same 5 x 36-bit BSRAM columns as 256 at this width) absorb the
             # backlog a port builds while its pipe carries recirculated frames.
             rx_fifo = ClockDomainsRenamer('eth_xgmac')(XGMAC128RxFrameFIFO(depth=512, reserve=128))
+            # PipeValid + PipeReady: the consumer's ready (the router's ingress arbiter
+            # lock) ends at a flop instead of running into the FIFO's read enable
             rx_buf = ClockDomainsRenamer('eth_xgmac')(
-                stream.PipeValid(mac128_layout())
+                stream.Buffer(mac128_layout(), pipe_valid=True, pipe_ready=True)
             )
             # XGMII cannot pause inside a frame: every TX source (router, loopback,
             # cut-through cross_forward) goes through a frame store-and-forward FIFO

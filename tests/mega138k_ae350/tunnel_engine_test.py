@@ -1,7 +1,7 @@
-"""TunnelEngine: VXLAN/IPIP/GRE decapsulation and template encapsulation.
+"""TunnelEngine: IPIP/GRE decapsulation and template encapsulation.
 
 Random mixes of every outer format (IPv4/IPv6, tagged/untagged, GRE with and
-without key), inner lengths, encapsulation templates (IPIP/GRE/VXLAN over
+without key), inner lengths, encapsulation templates (IPIP/GRE over
 IPv4/IPv6, tagged and untagged inner frames), drops and output backpressure.
 
 Run: PYTHONPATH=tests/mega138k_ae350:. .venv/bin/python tests/mega138k_ae350/tunnel_engine_test.py
@@ -14,11 +14,11 @@ from migen.fhdl.specials import Memory
 from migen.sim import passive, run_simulation
 
 from gateware.machines.mega138k_ae350.peripherals.router.layout import (
-    L3_IPV4, L3_IPV6, TUN_GRE, TUN_IPIP, TUN_VXLAN,
+    L3_IPV4, L3_IPV6, TUN_GRE, TUN_IPIP,
 )
 from gateware.machines.mega138k_ae350.peripherals.router.tunnel import TunnelEngine
 from tunnel_pkts import (
-    KIND_GRE, KIND_IPIP, KIND_VXLAN, encap_expected, eth, inner_ip, ip_ttl_dec, outer_frame,
+    KIND_GRE, KIND_IPIP, encap_expected, eth, inner_ip, ip_ttl_dec, outer_frame,
     template, template_meta, template_words,
 )
 
@@ -34,8 +34,8 @@ TEMPLATES = [
     (KIND_IPIP, True, None, 10),
     (KIND_GRE, False, None, 11),
     (KIND_GRE, True, 0x01020304, 12),
-    (KIND_VXLAN, False, None, 13),
-    (KIND_VXLAN, True, None, 14),
+    (KIND_IPIP, True, None, 13),
+    (KIND_GRE, True, None, 14),
     (KIND_GRE, False, 0xCAFEF00D, 15),
 ]
 INVALID_TMPL = 7
@@ -81,20 +81,6 @@ def make_case(rng, kinds):
     meta = dict(tun_id=tid, recirc_cnt=0, rw_op=0, out_vlan=0, tunnel_type=0, l4_offset=0,
                 l3_offset=14, gre_key=0, tun_inner_v6=0, l3_type=L3_IPV4, has_vlan=0,
                 flow_hash=rng.getrandbits(32))
-    if op == 'vxlan':
-        v6, vlan = rng.random() < 0.5, rng.random() < 0.5
-        l4 = (54 if v6 else 34) + 4 * vlan
-        r = rng.random()
-        if r < 0.1:
-            # tagged inner: passed on (the pipeline drops recirculated tagged frames)
-            inner, ok = rand_inner_eth(rng, rng.randint(14, 200), vlan=True), True
-        elif r < 0.15:
-            inner, ok = rand_inner_eth(rng, rng.randint(1, 13)), False
-        else:
-            inner, ok = rand_inner_eth(rng, rng.randint(14, 1500)), True
-        frame = bytes(rng.randrange(256) for _ in range(l4 + 16)) + inner
-        meta.update(tunnel_type=TUN_VXLAN, l4_offset=l4)
-        return frame, meta, inner if ok else None, tid, 1
     if op in ('ipip', 'gre'):
         v6, vlan, iv6 = rng.random() < 0.5, rng.random() < 0.5, rng.random() < 0.5
         key = rng.getrandbits(32) if op == 'gre' and rng.random() < 0.5 else None
@@ -127,7 +113,7 @@ def make_case(rng, kinds):
     return frame, meta, expected, utun, rc + 1
 
 
-def run(seed, n=40, in_gap=0.2, out_stall=0.3, kinds=('vxlan', 'ipip', 'gre', 'encap')):
+def run(seed, n=40, in_gap=0.2, out_stall=0.3, kinds=('ipip', 'gre', 'encap')):
     rng = random.Random(seed)
     dut = TunnelEngine(queue_depth=512, queue_frames=16)
     cases = [make_case(rng, kinds) for _ in range(n)]
@@ -220,9 +206,6 @@ class TunnelEngineTest(unittest.TestCase):
 
     def test_random(self):
         self.check()
-
-    def test_vxlan_decap(self):
-        self.check(kinds=('vxlan',), seeds=2)
 
     def test_l3_decap(self):
         self.check(kinds=('ipip', 'gre'), seeds=2)

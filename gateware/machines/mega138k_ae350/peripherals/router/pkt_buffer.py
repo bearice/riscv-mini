@@ -111,27 +111,35 @@ class PacketBuffer(LiteXModule):
         # Must-Fix 1: a commit's beats count as used from the cycle after commit_valid
         # (used_beats reserves them before the delayed push), and descriptors still in the
         # delay line are tracked in pending_descs, so a 0-gap back-to-back SOP never
-        # over-commits. has_room is registered: it is computed one cycle ahead from
-        # registered counters plus the commit the current beat may cause next cycle.
-        # Frees and FIFO pops in that cycle are ignored, so the prediction can only be
-        # conservative (by at most one cycle's release).
+        # over-commits. has_room(t+1) is a registered compare of a constant with bounds
+        # registered at t-1, so no adder sits in front of the compare:
+        #   used(t) + beats_now(t) <= used(t-1) + beats_now(t-1) + next_beats(t-1)
+        #     (a commit at t is the frame that ended at t-1; frees only lower it)
+        #   next_beats(t) <= 1 after a last beat (the next frame may be 1 beat), else
+        #     <= wr_beat_cnt(t-1) + 2 mid-frame, else 2
+        # and likewise for descriptors. Frees and FIFO pops are ignored, so the flag can
+        # only be conservative (by a couple of beats and cycles).
         has_room = Signal(reset=1)
         pending_descs = Signal(max=commit_delay + 2)
         self.sync += pending_descs.eq(pending_descs + commit_valid - out_valid)
         last_now = Signal()
         next_beats = Signal(beat_bits)
         beats_now = Signal(beat_bits)
-        need_beats = Signal(addr_bits + 3)
+        nb_bound = Signal(beat_bits + 1)
+        beats_bound = Signal(addr_bits + 3)
+        descs_bound = Signal(max=meta_depth + commit_delay + 8)
         self.comb += [
             last_now.eq(self.sink.valid & self.sink.last),
             next_beats.eq(Mux(last_now, Mux(sop, 1, wr_beat_cnt + 1), 0)),
             beats_now.eq(Mux(commit_valid, commit_beats, 0)),
-            need_beats.eq(self.used_beats + beats_now + next_beats + max_frame_beats),
+            nb_bound.eq(Mux(last_now, next_beats + 1, Mux(sop, 2, wr_beat_cnt + 2))),
         ]
-        self.sync += has_room.eq(
-            (need_beats <= depth_beats)
-            & ((meta_fifo.level + pending_descs + commit_valid + last_now) < (meta_depth - 2))
-        )
+        self.sync += [
+            beats_bound.eq(self.used_beats + beats_now + nb_bound),
+            descs_bound.eq(meta_fifo.level + pending_descs + commit_valid + last_now + 1),
+            has_room.eq((beats_bound + max_frame_beats <= depth_beats)
+                        & (descs_bound < (meta_depth - 2))),
+        ]
 
         # Effective drop decision on current beat
         cur_drop = Signal()

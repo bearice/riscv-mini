@@ -108,7 +108,6 @@ AE350_CLOSURE = (
     'gateware/machines/mega138k_ae350/peripherals/router/tun_fifo.py',
     'gateware/machines/mega138k_ae350/peripherals/router/tunnel.py',
     'gateware/machines/mega138k_ae350/peripherals/router/vif_table.py',
-    'gateware/machines/mega138k_ae350/peripherals/router/vni_table.py',
 )
 
 AE350_SCRIPTS = (

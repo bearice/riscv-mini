@@ -1,8 +1,14 @@
-"""Phase 2 Ingress Virtual Interface (VIF) Table (78.125 MHz, eth_xgmac domain).
+"""Virtual Interface (VIF) Table (78.125 MHz, eth_xgmac domain).
 
-Maps ``(in_port, has_vlan, vlan_id)`` -> ``(hit, vif_id, vrf_id, l3_en, mtu)``
-for up to 16 active VLAN/port interfaces using a 0-BSRAM priority CAM so both
-Pipe 0 and Pipe 1 look up concurrently in 1 cycle with zero BSRAM cost.
+Up to 16 port/VLAN/tunnel interfaces held in flops (0 BSRAM). Each entry is used
+in both directions:
+
+- Ingress: a priority CAM maps ``(in_port, has_vlan, vlan_id)`` ->
+  ``(hit, vif_id, vrf_id, l3_en)``; both pipes look up concurrently.
+- Egress: a nexthop names its output interface by entry index (0..15). The entry's
+  port, tag state, VID, L3 MTU and (tunnel VIFs) encapsulation template are read
+  straight from the entry flops (``egress_fields``), so the frame leaves tagged
+  with the VID exactly when the output interface is a tagged VIF.
 
 Table Command Format (table_id = 0x1, addr = entry index 0..15):
   data0[0]     : valid
@@ -15,7 +21,13 @@ Table Command Format (table_id = 0x1, addr = entry index 0..15):
   data0[23:16] : vif_id (8-bit)
   data0[27:24] : vrf_id (4-bit)
   data0[28]    : l3_en (1=enable L3 routing on this VIF)
-  data1[11:0]  : mtu (12-bit, default 1518)
+  data1[11:0]  : egress L3 MTU (IP datagram length; larger routed frames punt)
+  data1[14:12] : encapsulation template (port 3 tunnel VIFs; egress only)
+
+An egress-only VIF (e.g. a second tunnel VIF using another template) still sits
+in the CAM; give it a key no frame arrives with. Changing an entry that queued
+frames may still be using as their output interface follows the nexthop rule:
+install a new entry, repoint the nexthops, then wait for the drain fence.
 """
 from migen import *
 from litex.gen import LiteXModule
@@ -52,7 +64,7 @@ class VIFTable(LiteXModule):
             ),
         ]
 
-        # Storage arrays (compact FF CAM: 16 x ~42 bits = ~672 FFs, 0 BSRAM)
+        # Storage arrays (16 x 45 bits of flops, 0 BSRAM)
         e_valid = [Signal() for _ in range(n_entries)]
         e_port = [Signal(2) for _ in range(n_entries)]
         e_m_vlan = [Signal() for _ in range(n_entries)]
@@ -61,6 +73,11 @@ class VIFTable(LiteXModule):
         e_vrf = [Signal(4) for _ in range(n_entries)]
         e_l3_en = [Signal() for _ in range(n_entries)]
         e_mtu = [Signal(12) for _ in range(n_entries)]
+        e_tmpl = [Signal(3) for _ in range(n_entries)]
+        # Egress view of every entry (flops), indexed by the nexthop's out_vif
+        self.egress_fields = [dict(valid=e_valid[i], port=e_port[i], tagged=e_m_vlan[i],
+                                   vid=e_vid[i], mtu=e_mtu[i], tmpl=e_tmpl[i])
+                              for i in range(n_entries)]
 
         # Writes are registered once before they land (WR_LATENCY, as in
         # L3RouteTable): the one-hot row enables and the data are flops, so the
@@ -87,15 +104,16 @@ class VIFTable(LiteXModule):
                     e_vrf[i].eq(wq_d0[24:28]),
                     e_l3_en[i].eq(wq_d0[28]),
                     e_mtu[i].eq(wq_d1[0:12]),
+                    e_tmpl[i].eq(wq_d1[12:15]),
                 ),
             ]
 
         # A row rewritten on the edge that captures the match vector must still answer
         # with its old payload in the next cycle, so the written row and its old payload
         # are snapshotted (as in L3RouteTable).
-        pay = [Cat(e_vif[i], e_vrf[i], e_l3_en[i], e_mtu[i]) for i in range(n_entries)]
+        pay = [Cat(e_vif[i], e_vrf[i], e_l3_en[i]) for i in range(n_entries)]
         wr_oh = Signal(n_entries)
-        old_pay = Signal(25)
+        old_pay = Signal(13)
         self.sync += [
             wr_oh.eq(we),
             old_pay.eq(Array(pay)[wq_idx]),
@@ -112,7 +130,6 @@ class VIFTable(LiteXModule):
                 ('vif_id', 8),
                 ('vrf_id', 4),
                 ('l3_en', 1),
-                ('mtu', 12),
             ])
             self.lookups.append(lk)
 
@@ -130,11 +147,9 @@ class VIFTable(LiteXModule):
             vif_expr = Mux(hit_expr, sel[0:8], 0)
             vrf_expr = Mux(hit_expr, sel[8:12], 0)
             l3_expr = hit_expr & sel[12]
-            mtu_expr = Mux(hit_expr, sel[13:25], 1518)
             self.comb += [
                 lk.hit.eq(hit_expr),
                 lk.vif_id.eq(vif_expr),
                 lk.vrf_id.eq(vrf_expr),
                 lk.l3_en.eq(l3_expr),
-                lk.mtu.eq(mtu_expr),
             ]

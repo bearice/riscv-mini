@@ -38,7 +38,7 @@ from gateware.machines.mega138k_ae350.peripherals.router.layout import (
     MODE_BRIDGE_CROSS,
     MODE_L2_ARP_PUNT,
     PUNT_ARP_ND,
-    TUN_VXLAN,
+    TUN_NONE,
     VLAN_OP_SWAP,
 )
 from gateware.machines.mega138k_ae350.peripherals.router.parser import PacketParser
@@ -157,11 +157,11 @@ class TestRouterPhase1(unittest.TestCase):
                             (yield dut.meta.vlan_id),
                             (yield dut.meta.l3_type),
                             (yield dut.meta.l4_proto),
-                            (yield dut.meta.ttl),
-                            (yield dut.meta.src_ip),
-                            (yield dut.meta.dst_ip),
-                            (yield dut.meta.src_port),
-                            (yield dut.meta.dst_port),
+                            (yield dut.flow.ttl),
+                            (yield dut.flow.src_ip),
+                            (yield dut.flow.dst_ip),
+                            (yield dut.flow.src_port),
+                            (yield dut.flow.dst_port),
                             (yield dut.meta.tcp_flags),
                             (yield dut.meta.tunnel_type),
                             (yield dut.dst_is_bcast),
@@ -179,11 +179,11 @@ class TestRouterPhase1(unittest.TestCase):
                         (yield dut.meta.vlan_id),
                         (yield dut.meta.l3_type),
                         (yield dut.meta.l4_proto),
-                        (yield dut.meta.ttl),
-                        (yield dut.meta.src_ip),
-                        (yield dut.meta.dst_ip),
-                        (yield dut.meta.src_port),
-                        (yield dut.meta.dst_port),
+                        (yield dut.flow.ttl),
+                        (yield dut.flow.src_ip),
+                        (yield dut.flow.dst_ip),
+                        (yield dut.flow.src_port),
+                        (yield dut.flow.dst_port),
                         (yield dut.meta.tcp_flags),
                         (yield dut.meta.tunnel_type),
                         (yield dut.dst_is_bcast),
@@ -217,7 +217,7 @@ class TestRouterPhase1(unittest.TestCase):
         self.assertEqual(r1[5], 55)
         self.assertEqual(r1[8], 50000)
         self.assertEqual(r1[9], 4789)
-        self.assertEqual(r1[11], TUN_VXLAN)
+        self.assertEqual(r1[11], TUN_NONE)   # UDP 4789 is plain UDP (no VXLAN)
 
         # 2: IPv6 VXLAN
         r2 = results[2]
@@ -227,7 +227,7 @@ class TestRouterPhase1(unittest.TestCase):
         self.assertEqual(r2[5], 42)
         self.assertEqual(r2[8], 51820)
         self.assertEqual(r2[9], 4789)
-        self.assertEqual(r2[11], TUN_VXLAN)
+        self.assertEqual(r2[11], TUN_NONE)
 
         # 3: Broadcast ARP
         r3 = results[3]

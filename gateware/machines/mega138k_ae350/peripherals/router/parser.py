@@ -7,7 +7,7 @@ synchronized 1:1 with PacketBuffer frame commit.
 Supports:
 - Ethernet II & 802.1Q / 802.1ad single VLAN tag
 - ARP (0x0806), IPv4 (0x0800), IPv6 (0x86DD)
-- TCP (6), UDP (17), ICMP (1), ICMPv6 (58), VXLAN (UDP 4789)
+- TCP (6), UDP (17), ICMP (1), ICMPv6 (58)
 - IPIP (IPv4 protocol / IPv6 next header 4 and 41) and GRE (47) over IPv4 or IPv6:
   GRE version 0 without checksum/routing/sequence, optional key, protocol 0x0800/0x86DD
 - 32-bit folded 5-tuple hash covering both IPv4 and IPv6
@@ -29,7 +29,7 @@ from gateware.machines.mega138k_ae350.peripherals.router.layout import (
     TUN_GRE,
     TUN_IPIP,
     TUN_NONE,
-    TUN_VXLAN,
+    packet_flow_layout,
     packet_meta_layout,
 )
 
@@ -76,6 +76,8 @@ class PacketParser(LiteXModule):
         # timing into PacketBuffer's meta FIFO is purely register-to-register.
         self.meta_valid = Signal()
         self.meta = Record(packet_meta_layout())
+        # Header fields only the classification stages use (not carried with the frame)
+        self.flow = Record(packet_flow_layout())
         self.dst_is_bcast = Signal()
         # Sideband fields kept outside PacketMeta to keep the meta FIFO narrow:
         # - dst_mac: 48-bit DMAC in little-endian wire byte order (for my_mac L3 check)
@@ -90,10 +92,6 @@ class PacketParser(LiteXModule):
         # - ip_len: declared L3 datagram length (IPv4 Total Length; IPv6 Payload Length + 40).
         #   l3_hdr_ok also requires header <= ip_len <= received L3 bytes (no truncation).
         self.ip_len = Signal(17)
-        # - vni / vxlan_ok: VXLAN (UDP 4789) with the I flag set on a non-fragmented outer
-        #   IPv4 (IHL 5) or IPv6 (no extension header) packet; vni is its 24-bit VNI.
-        self.vni = Signal(24)
-        self.vxlan_ok = Signal()
         # - l3tun_ok: IPIP or GRE (meta.tunnel_type) that the tunnel engine can decapsulate:
         #   non-fragmented outer IPv4 (IHL 5) or IPv6 (no extension header), a supported GRE
         #   header, and no bytes after the outer datagram except minimum-frame padding.
@@ -106,7 +104,7 @@ class PacketParser(LiteXModule):
 
         # ------------------------------------------------------------------
         # Stage A: input register + every data-dependent decode.
-        # Compares on the raw beat (ethertypes, protocol numbers, UDP 4789), the IPv4
+        # Compares on the raw beat (ethertypes, protocol numbers), the IPv4
         # checksum adder trees and the IPv6 hash XOR terms are computed here and
         # registered, so stage B's register enables and muxes start from flops only.
         # A keeps its own copy of the beat counter and the VLAN / IPv6 class so it can
@@ -289,8 +287,6 @@ class PacketParser(LiteXModule):
             p = d[8 * off:8 * off + 8]
             q_proto[off] = {n: _q(p == v) for n, v in (('tcp', 6), ('udp', 17), ('ipip', 4),
                                                          ('ip6ip', 41), ('gre', 47))}
-        # UDP destination port 4789 at the three positions that can hold it
-        q_vx = {off: _q(_be16(d, off) == 4789) for off in (4, 8, 12)}
         # GRE header at the three positions that can hold it (beat 2 off 2/6, beat 3 off 6/10):
         # C, R, S, strict source route, recursion, flags and version all 0 (K free), protocol
         # IPv4 or IPv6.
@@ -338,8 +334,6 @@ class PacketParser(LiteXModule):
         r_tmp16 = Signal(16)  # carries cross-beat 16-bit half of IPv4 dst/src IP
         r_ip_ver = Signal(4)
         r_ihl_raw = Signal(4)
-        r_vni = Signal(24)
-        r_vx_i = Signal()        # VXLAN flags I bit (0x08)
         r_frag = Signal()        # IPv4 MF set or fragment offset != 0
         r_ip_sum = Signal(20)  # IPv4 header one's-complement sum (10 x 16-bit words)
         r_ip_len = Signal(17)
@@ -394,10 +388,6 @@ class PacketParser(LiteXModule):
             self.dst_is_bcast.eq(r_bcast),
             self.dst_mac.eq(r_dmac),
             self.dst_ip_v6_hi64.eq(r_v6_dst_hi64),
-            self.vni.eq(r_vni),
-            # ... and no bytes after the outer IP datagram (they would become inner bytes)
-            self.vxlan_ok.eq((r_tunnel_type == TUN_VXLAN) & r_vx_i & ~r_frag
-                             & ((r_ip_len + r_l3_offset) == r_pkt_len)),
             # IPIP/GRE inner frames are IP datagrams: padding of a minimum-size outer frame
             # only trails the inner datagram (l3_hdr_ok already rejects truncation)
             self.l3tun_ok.eq(((r_tunnel_type == TUN_IPIP) | ((r_tunnel_type == TUN_GRE) & r_gre_ok))
@@ -416,18 +406,18 @@ class PacketParser(LiteXModule):
             self.meta.pkt_len.eq(r_pkt_len),
             self.meta.has_vlan.eq(r_has_vlan),
             self.meta.vlan_id.eq(r_vlan_id),
-            self.meta.ethertype.eq(r_ethertype),
+            self.flow.ethertype.eq(r_ethertype),
             self.meta.l3_type.eq(r_l3_type),
             self.meta.l3_offset.eq(r_l3_offset),
             self.meta.l4_offset.eq(r_l4_offset),
             self.meta.l4_proto.eq(r_l4_proto),
-            self.meta.ttl.eq(r_ttl),
+            self.flow.ttl.eq(r_ttl),
             self.meta.tcp_flags.eq(r_tcp_flags),
             self.meta.tunnel_type.eq(r_tunnel_type),
-            self.meta.src_port.eq(r_src_port),
-            self.meta.dst_port.eq(r_dst_port),
-            self.meta.src_ip.eq(r_src_ip),
-            self.meta.dst_ip.eq(r_dst_ip),
+            self.flow.src_port.eq(r_src_port),
+            self.flow.dst_port.eq(r_dst_port),
+            self.flow.src_ip.eq(r_src_ip),
+            self.flow.dst_ip.eq(r_dst_ip),
             self.meta.flow_hash.eq(hash_comb),
             # Decision fields default to 0 (filled by lookup / policy stage)
             self.meta.action.eq(0),
@@ -477,8 +467,6 @@ class PacketParser(LiteXModule):
                     r_in_port.eq(q_in_port),
                     r_recirc.eq(q_recirc),
                     r_tun_id.eq(q_tun_id),
-                    r_vni.eq(0),
-                    r_vx_i.eq(0),
                     r_frag.eq(0),
                     r_inner_v6.eq(0),
                     r_gre_ok.eq(0),
@@ -585,12 +573,6 @@ class PacketParser(LiteXModule):
                             If(r_tcp | r_udp,
                                 r_src_port.eq(_be16(a, 2)),
                                 r_dst_port.eq(_be16(a, 4)),
-                                If(r_udp & q_vx[4],
-                                    r_tunnel_type.eq(TUN_VXLAN),
-                                ),
-                                # VXLAN header @ 42: flags @ 42 (off 10), VNI[23:8] @ 46..47
-                                r_vx_i.eq(a[8 * 10 + 3]),
-                                r_vni.eq(Cat(Constant(0, 8), _be16(a, 14))),
                             ),
                             If(r_tcp,
                                 r_tcp_flags.eq(a[8 * 15:8 * 15 + 6]),
@@ -607,11 +589,6 @@ class PacketParser(LiteXModule):
                             If(r_tcp | r_udp,
                                 r_src_port.eq(_be16(a, 6)),
                                 r_dst_port.eq(_be16(a, 8)),
-                                If(r_udp & q_vx[8],
-                                    r_tunnel_type.eq(TUN_VXLAN),
-                                ),
-                                # VXLAN header @ 46: flags @ 46 (off 14)
-                                r_vx_i.eq(a[8 * 14 + 3]),
                             ),
                             # GRE @ 38 (off 6), key @ 42..45 (off 10..13)
                             *_gre(6, _be32(a, 10)),
@@ -641,25 +618,13 @@ class PacketParser(LiteXModule):
                         # Tagged IPv4 TCP flags @ byte 51 (off 3)
                         r_tcp_flags.eq(a[8 * 3:8 * 3 + 6]),
                     ),
-                    # IPv4 VNI: untagged VNI[7:0] @ 48 (off 0); tagged VNI @ 50..52 (off 2..4)
-                    If(r_v4_tag,
-                        r_vni.eq(Cat(a[8 * 4:8 * 5], a[8 * 3:8 * 4], a[8 * 2:8 * 3])),
-                    ),
-                    If(r_v4_untag,
-                        r_vni[0:8].eq(a[0:8]),
-                    ),
                     If(r_v6_untag,
                         # Untagged IPv6: DstIP[47:0] @ 48..53 (off 0..5), L4 @ 54..57 (off 6..9)
                         r_dst_ip.eq(_be32(a, 2)),
                         If(r_tcp | r_udp,
                             r_src_port.eq(_be16(a, 6)),
                             r_dst_port.eq(_be16(a, 8)),
-                            If(r_udp & q_vx[8],
-                                r_tunnel_type.eq(TUN_VXLAN),
-                            ),
                         ),
-                        # VXLAN header @ 62: flags @ 62 (off 14)
-                        r_vx_i.eq(a[8 * 14 + 3]),
                         # GRE @ 54 (off 6), key @ 58..61 (off 10..13)
                         *_gre(6, _be32(a, 10)),
                     ),
@@ -670,9 +635,6 @@ class PacketParser(LiteXModule):
                         If(r_tcp | r_udp,
                             r_src_port.eq(_be16(a, 10)),
                             r_dst_port.eq(_be16(a, 12)),
-                            If(r_udp & q_vx[12],
-                                r_tunnel_type.eq(TUN_VXLAN),
-                            ),
                         ),
                         # GRE @ 58 (off 10), key @ 62..65 (off 14..15 + next beat)
                         *_gre(10, None),
@@ -680,16 +642,9 @@ class PacketParser(LiteXModule):
                     ),
                 ),
 
-                # Beat 4: bytes 64..79 (IPv6 VXLAN header)
+                # Beat 4: bytes 64..79 (tagged IPv6 GRE key low half)
                 If(q_b[4],
-                    If(r_v6_untag,
-                        # Untagged IPv6: VNI @ 66..68 (off 2..4)
-                        r_vni.eq(Cat(a[8 * 4:8 * 5], a[8 * 3:8 * 4], a[8 * 2:8 * 3])),
-                    ),
                     If(r_v6_tag,
-                        # Tagged IPv6: VXLAN header @ 66: flags @ 66 (off 2), VNI @ 70..72 (off 6..8)
-                        r_vx_i.eq(a[8 * 2 + 3]),
-                        r_vni.eq(Cat(a[8 * 8:8 * 9], a[8 * 7:8 * 8], a[8 * 6:8 * 7])),
                         r_gre_key[0:16].eq(_be16(a, 0)),
                     ),
                 ),

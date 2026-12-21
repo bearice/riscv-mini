@@ -19,7 +19,7 @@ from litex.soc.interconnect import stream
 
 from gateware.machines.mega138k_ae350.peripherals.ethernet_dma import EthernetDDRPort
 from gateware.machines.mega138k_ae350.sd_cdc import name_memory
-from gateware.machines.mega138k_ae350.peripherals.xgmac128 import mac128_layout
+from gateware.machines.mega138k_ae350.peripherals.xgmac128 import Mac128PackedFIFO, mac128_layout
 from gateware.machines.mega138k_ae350.peripherals.router.layout import (
     pack_dma_header,
     packet_meta_layout,
@@ -83,12 +83,12 @@ class RouterDMA(LiteXModule):
 
         punt_cdc = ResetInserter(['sys'])(
             ClockDomainsRenamer({'write': 'eth_xgmac', 'read': 'sys'})(
-                stream.AsyncFIFO(mac128_layout(), depth=16, buffered=True)
+                Mac128PackedFIFO(stream.AsyncFIFO, depth=16, buffered=True)
             )
         )
         inject_cdc = ResetInserter(['sys'])(
             ClockDomainsRenamer({'write': 'sys', 'read': 'eth_xgmac'})(
-                stream.AsyncFIFO(mac128_layout(), depth=16, buffered=True)
+                Mac128PackedFIFO(stream.AsyncFIFO, depth=16, buffered=True)
             )
         )
         self.submodules.punt_cdc = punt_cdc

@@ -7,7 +7,7 @@ import unittest
 from migen import *
 from migen.sim import run_simulation
 
-from gateware.machines.mega138k_ae350.peripherals.router.layout import TUN_GRE, TUN_IPIP, TUN_NONE, TUN_VXLAN
+from gateware.machines.mega138k_ae350.peripherals.router.layout import TUN_GRE, TUN_IPIP, TUN_NONE
 from gateware.machines.mega138k_ae350.peripherals.router.parser import PacketParser
 from gateware.machines.mega138k_ae350.peripherals.router.tun_cam import fold_v6
 from tunnel_pkts import KIND_GRE, KIND_IPIP, KIND_VXLAN, eth, inner_ip, ipv4, outer_frame
@@ -51,7 +51,6 @@ def parse(frames):
         return {
             'type': (yield dut.meta.tunnel_type),
             'ok': (yield dut.l3tun_ok),
-            'vx': (yield dut.vxlan_ok),
             'src': (yield dut.tun_src),
             'v6': (yield dut.tun_v6),
             'key': (yield dut.gre_key_val),
@@ -83,7 +82,6 @@ class TestParserTunnel(unittest.TestCase):
                 self.assertEqual(r['hdr_ok'], 1)
                 self.assertEqual(r['type'], TUN_IPIP if c['kind'] == KIND_IPIP else TUN_GRE)
                 self.assertEqual(r['ok'], 1)
-                self.assertEqual(r['vx'], 0)
                 self.assertEqual(r['v6'], int(c['v6']))
                 src = fold_v6(SRC6) if c['v6'] else SRC4
                 self.assertEqual(r['src'], src)
@@ -119,7 +117,7 @@ class TestParserTunnel(unittest.TestCase):
             with self.subTest(case=i):
                 self.assertEqual(r['ok'], 0)
 
-    def test_minimum_frame_padding_and_vxlan(self):
+    def test_minimum_frame_padding_and_udp(self):
         # IPIP with a 20-byte inner header only: 54 bytes, padded to 60
         inner = ipv4(0xAC100005, 0xC0A83209, 59, b'', flags_frag=0)
         f = outer_frame(KIND_IPIP, inner, MAC_A, MAC_B, SRC4, DST4)
@@ -128,8 +126,8 @@ class TestParserTunnel(unittest.TestCase):
                          SRC4, DST4, vni=0x123456)
         res = parse([padded, vx])
         self.assertEqual(res[0]['ok'], 1)
-        self.assertEqual(res[1]['type'], TUN_VXLAN)
-        self.assertEqual(res[1]['vx'], 1)
+        # VXLAN is not terminated: plain UDP
+        self.assertEqual(res[1]['type'], TUN_NONE)
         self.assertEqual(res[1]['ok'], 0)
 
 

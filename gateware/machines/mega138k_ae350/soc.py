@@ -543,8 +543,7 @@ class DDRSoC(LiteXModule):
             # of the congested fabric
             *([
                 'puts $syn_constraints {INS "%s" syn_ramstyle=block_ram}' % name
-                for j in range(2)
-                for name in ('rtr_p%d_meta_dl' % j, 'rtr_nh_meta%d' % j)
+                for name in ('rtr_p0_meta_dl', 'rtr_p1_meta_dl', 'rtr_nh_meta0')
             ] if self.router is not None else []),
             # The 64-entry SD read FIFO: one block RAM instead of ~900 flip-flops
             # plus a 64:1 read multiplexer (GW5AST has no distributed RAM).

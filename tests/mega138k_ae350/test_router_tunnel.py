@@ -1,21 +1,17 @@
-"""End-to-end RouterTop simulation of P1 tunnel VIFs (VXLAN termination).
+"""End-to-end RouterTop simulation of stateless IPIP/GRE tunnels.
 
-SFP0 receives VXLAN to the router's own address (IPv4/IPv6 outer, untagged and
-VLAN-tagged). The L3 lookup resolves LOCAL, the (VRF, VNI) table maps it to a
-tunnel id, the frame is decapsulated by the tunnel engine and recirculated into
-pipe 1, where (PORT_RECIRC, tun_id) selects the tunnel VIF and VRF 1 routes the
-inner packet to SFP1 with nexthop MACs and TTL-1.
+IPIP/GRE termination: SFP0 receives IPIP/GRE (IPv4/IPv6 outer, untagged and
+VLAN-tagged, GRE with and without key) to the router's own address. The L3 lookup
+resolves LOCAL, the tunnel CAM (TABLE_TUN) maps (remote, type, key) to a tunnel id,
+the engine decapsulates and recirculates into pipe 1, where (PORT_RECIRC, tun_id)
+selects the tunnel VIF and VRF 1 routes the inner packet to SFP1 (nexthop MACs, TTL-1).
 
-IPIP/GRE termination (TABLE_TUN) and encapsulation into IPIP/GRE/VXLAN over
-IPv4/IPv6 (encap nexthops + TABLE_ENCAP templates, the outer frame routed on
-recirculation) are covered by test_ipip_gre_termination / test_encapsulation.
+Encapsulation: encap nexthops + TABLE_ENCAP templates (IPIP/GRE over IPv4/IPv6);
+the outer frame is routed on recirculation.
 
-Also checked:
-- an unknown VNI and a VXLAN frame with vxlan_en clear are not decapsulated;
-- a VLAN-tagged inner frame is dropped by the pipeline on recirculation;
-- trailing bytes after the outer IP datagram keep the frame off the tunnel path;
-- pipe 1 decides recirculated frames by L3 rules even in its default bridge mode;
-- the tunnel fences (0x3C, 0x60) settle to granted == consumed, published == sent.
+Also checked: l3tun_en / encap_en clear, unknown remote and key mismatches, the
+tunnel queue filling under a slow recirculation without costing transit frames, and
+the tunnel fences (0x3C, 0x60).
 
 Run: PYTHONPATH=tests/mega138k_ae350:. .venv/bin/python tests/mega138k_ae350/test_router_tunnel.py
 """
@@ -34,8 +30,6 @@ from gateware.machines.mega138k_ae350.peripherals.router.layout import (
     TABLE_VIF,
     TABLE_ENCAP,
     TABLE_TUN,
-    TABLE_VNI,
-    VLAN_OP_NONE,
 )
 from gateware.machines.mega138k_ae350.peripherals.router.l3_route import ROUTE_FWD_NH, ROUTE_LOCAL_CPU
 from gateware.machines.mega138k_ae350.peripherals.router.router_top import RouterTop
@@ -52,12 +46,11 @@ NH_DMAC = b'\xde\xad\xbe\xef\x11\x22'
 NH_SMAC = b'\x02\xaa\xbb\xcc\xdd\x02'
 OUTER_V4 = 0x0A000001                       # router's outer IPv4 address
 OUTER_V6 = bytes.fromhex('20010db8000000010000000000000001')
-VNI = 0x123456
 TUN = 5
 DEBUG = False
 
 from tunnel_pkts import (  # noqa: E402
-    KIND_GRE, KIND_IPIP, KIND_VXLAN, csum, encap_expected, eth, inner_ip, ip_ttl_dec, outer_frame,
+    KIND_GRE, KIND_IPIP, csum, encap_expected, eth, inner_ip, ip_ttl_dec, outer_frame,
     template, template_meta, template_words,
 )
 
@@ -72,7 +65,7 @@ UL_TUN = 6
 GRE_KEY = 0xABCD1234
 INNER_V6_DST = bytes.fromhex('fd000000000000010000000000000009')   # vrf 1 route
 ENC_TEMPLATES = [(KIND_IPIP, False, None), (KIND_IPIP, True, None), (KIND_GRE, False, GRE_KEY),
-                 (KIND_GRE, True, None), (KIND_VXLAN, False, None), (KIND_VXLAN, True, None)]
+                 (KIND_GRE, True, None), (KIND_GRE, False, None), (KIND_GRE, True, GRE_KEY)]
 
 
 def enc_hdr(kind, v6, key):
@@ -99,12 +92,6 @@ def expect_encap(kind, v6, key, frame, l3_off, got):
         e[22] -= 1
         e[24:26] = b'\0\0'
         struct.pack_into('!H', e, 24, csum(bytes(e[14:34])))
-    if kind == KIND_VXLAN:
-        # source port from the flow hash: take it from the frame, check its range
-        l4 = 54 if v6 else 34
-        sport = got[l4:l4 + 2] if len(got) >= l4 + 2 else b'\0\0'
-        e[l4:l4 + 2] = sport
-        assert sport[0] >= 0xC0, sport.hex()
     return bytes(e)
 
 
@@ -115,19 +102,9 @@ def tun_cam_write(tbl_write, entry, src, gre, v6, key, tun, vrf=0):
                          | (vrf << 4) | (tun << 8), key or 0, fold_v6(src) if v6 else src)
 
 
-def vxlan(inner, vni=VNI, v6=False, vlan=None, trailer=b'', flags=0x08):
-    eth = ROUTER_MAC + b'\x66\x77\x88\x99\xaa\xbb'
-    if vlan is not None:
-        eth += struct.pack('!HH', 0x8100, vlan)
-    vx = struct.pack('!BBHI', flags, 0, 0, vni << 8) + inner
-    udp = struct.pack('!HHHH', 49152, 4789, 8 + len(vx), 0) + vx
-    if v6:
-        src6 = bytes.fromhex('20010db8000000020000000000000009')
-        ip = struct.pack('!IHBB', 0x60000000, len(udp), 17, 64) + src6 + OUTER_V6
-        return eth + struct.pack('!H', 0x86DD) + ip + udp + trailer
-    ip = bytearray(struct.pack('!BBHHHBBHII', 0x45, 0, 20 + len(udp), 1, 0, 64, 17, 0, 0x0A000099, OUTER_V4))
-    struct.pack_into('!H', ip, 10, _ip_checksum(bytes(ip)))
-    return eth + struct.pack('!H', 0x0800) + bytes(ip) + udp + trailer
+def ipip(inner_eth):
+    """IPIP (outer IPv4 REMOTE_V4 -> OUTER_V4) carrying the IP datagram of an inner frame."""
+    return outer_frame(KIND_IPIP, inner_eth[14:], ROUTER_MAC, PEER_MAC, REMOTE_V4, OUTER_V4)
 
 
 def inner_v4(payload, dst=0xC0A83209, vlan=None):
@@ -246,7 +223,7 @@ class TestRouterTunnel(unittest.TestCase):
                         off += w
                     print(f'pipe{p} desc beats={(yield fifo.beat_count)}',
                           {k: f[k] for k in ('in_port', 'pkt_len', 'l3_type', 'action', 'punt_reason',
-                                             'vif', 'vrf', 'tun_id', 'tunnel_type', 'dst_port', 'recirc_cnt')})
+                                             'vif', 'vrf', 'tun_id', 'tunnel_type', 'recirc_cnt')})
 
         def wait_tx(port, n, cycles=600):
             for _ in range(cycles):
@@ -265,25 +242,25 @@ class TestRouterTunnel(unittest.TestCase):
             # VIF 2: tunnel (port 3: data0[1] | data0[3]) tun_id 5 -> vif 7, vrf 1
             yield from tbl_write(TABLE_VIF, 2, 1 | (1 << 1) | (1 << 3) | (1 << 2) | (TUN << 4)
                                  | (7 << 16) | (1 << 24) | (1 << 28), 1518)
-            # VNI table: (vrf 0, VNI) -> tun 5
-            yield from tbl_write(TABLE_VNI, 0, 1 | (0 << 4) | (TUN << 8), VNI)
+            # tunnel CAM 0: IPIP from REMOTE_V4 -> tun 5
+            yield from tun_cam_write(tbl_write, 0, REMOTE_V4, gre=False, v6=False, key=None, tun=TUN)
             # Outer addresses are local in vrf 0
             yield from tbl_write(TABLE_L3_V4, 0, OUTER_V4, 0xFFFFFFFF, 1 | (ROUTE_LOCAL_CPU << 1))
             yield from tbl_write(TABLE_L3_V6, 0, int.from_bytes(OUTER_V6[0:4], 'big'),
                                  int.from_bytes(OUTER_V6[4:8], 'big'),
                                  1 | (ROUTE_LOCAL_CPU << 1) | (64 << 16))
-            # Inner: 192.168.50.0/24 in vrf 1 -> nexthop 3 (SFP1, no VLAN)
+            # Inner: 192.168.50.0/24 in vrf 1 -> nexthop 3 (out VIF 3: SFP1, no VLAN)
             yield from tbl_write(TABLE_NEXTHOP, 3, int.from_bytes(NH_DMAC[0:4], 'little'),
                                  int.from_bytes(NH_DMAC[4:6] + NH_SMAC[0:2], 'little'),
-                                 int.from_bytes(NH_SMAC[2:6], 'little'),
-                                 1 | (1 << 1) | (VLAN_OP_NONE << 2) | (1500 << 16))
+                                 int.from_bytes(NH_SMAC[2:6], 'little'), 1 | (3 << 1))
             yield from tbl_write(TABLE_L3_V4, 1, 0xC0A83200, 0xFFFFFF00,
                                  1 | (ROUTE_FWD_NH << 1) | (1 << 4) | (3 << 8))
             # Transit (non-tunnel) route in vrf 0: 10.20.0.0/16 -> nexthop 3
             yield from tbl_write(TABLE_L3_V4, 2, 0x0A140000, 0xFFFF0000,
                                  1 | (ROUTE_FWD_NH << 1) | (0 << 4) | (3 << 8))
-            # VIF 3: SFP1 untagged -> vif 3, vrf 0 (used once pipe 1 is put in L3 mode)
-            yield from tbl_write(TABLE_VIF, 3, 1 | (1 << 1) | (3 << 16) | (1 << 28), 1518)
+            # VIF 3: SFP1 untagged -> vif 3, vrf 0 (ingress once pipe 1 is put in L3 mode;
+            # output interface of nexthops 3 and 4, L3 MTU 1600)
+            yield from tbl_write(TABLE_VIF, 3, 1 | (1 << 1) | (3 << 16) | (1 << 28), 1600)
             # Pipe 0 routes; pipe 1 stays in its default bridge mode
             yield from apb_write(0x08, MODE_L3_ROUTE)
 
@@ -304,70 +281,6 @@ class TestRouterTunnel(unittest.TestCase):
         )
 
 
-    def test_vxlan_termination(self):
-        self._bench(self._scn_termination)
-
-    def _scn_termination(self, h):
-        # vxlan_en clear: terminating VXLAN is punted, never decapsulated
-        yield from h.apb_write(0x38, 256 << 16)
-        h.tx_queues[0].append(vxlan(inner_v4(b'DISABLED')))
-        for _ in range(300):
-            yield
-        self.assertEqual(len(h.tx_captured[1]), 0)
-
-        yield from h.apb_write(0x38, 1 | (256 << 16))
-        self.assertEqual((yield from h.apb_read(0x38)), 1 | (256 << 16))
-
-        expected = []
-        cases = [
-            vxlan(inner_v4(b'V4_UNTAGGED')),
-            vxlan(inner_v4(b'V4_TAGGED' * 3), vlan=10),
-            vxlan(inner_v4(b'V6_OUTER' * 9), v6=True),
-            vxlan(inner_v4(b'V6_TAGGED' * 50), v6=True, vlan=10),
-        ]
-        for i, c in enumerate(cases):
-            h.tx_queues[0].append(c)
-            inner = c[c.index(b'\x52\x54\x00\x00\x00\x07') - 6:]
-            expected.append(expect_routed(inner))
-            yield from h.wait_tx(1, i + 1)
-        for k, (g, e) in enumerate(zip(h.tx_captured[1], expected)):
-            self.assertEqual(g.hex(), e.hex(), f'case {k}')
-
-        # back-to-back burst of mixed outer formats
-        burst = [vxlan(inner_v4(bytes([65 + k]) * (20 + 37 * k)), v6=bool(k & 1),
-                       vlan=10 if k & 2 else None) for k in range(8)]
-        for c in burst:
-            h.tx_queues[0].append(c)
-            expected.append(expect_routed(c[c.index(b'\x52\x54\x00\x00\x00\x07') - 6:]))
-        yield from h.wait_tx(1, len(expected), cycles=2500)
-        for k, (g, e) in enumerate(zip(h.tx_captured[1], expected)):
-            self.assertEqual(g.hex(), e.hex(), f'frame {k}')
-
-        # negatives: unknown VNI, trailing bytes, VXLAN I flag clear -> not decapsulated;
-        # tagged inner -> decapsulated, then dropped by the pipeline on recirculation
-        n_ok = len(h.tx_captured[1])
-        h.tx_queues[0].append(vxlan(inner_v4(b'BAD_VNI'), vni=0x654321))
-        h.tx_queues[0].append(vxlan(inner_v4(b'TRAILER'), trailer=b'\xee' * 6))
-        h.tx_queues[0].append(vxlan(inner_v4(b'NO_I_FLAG'), flags=0))
-        h.tx_queues[0].append(vxlan(inner_v4(b'INNER_TAG', vlan=0x0005)))
-        for _ in range(800):
-            yield
-        self.assertEqual(len(h.tx_captured[1]), n_ok)
-        self.assertEqual((yield from h.apb_read(0x68)), 0, 'engine drops')
-        self.assertEqual((yield from h.apb_read(0x64)), 0, 'tunnel queue drops')
-
-        # fences settle
-        f1 = yield from h.apb_read(0x3C)
-        f2 = yield from h.apb_read(0x60)
-        n_tun = len(expected) + 1
-        self.assertEqual(f1 & 0xFFFF, n_tun)
-        self.assertEqual(f1 >> 16, n_tun)
-        # the tagged inner frame is recirculated too (the pipeline drops it afterwards)
-        self.assertEqual(f2 & 0xFFFF, len(expected) + 1)
-        self.assertEqual(f2 >> 16, len(expected) + 1)
-        self.assertEqual(len(h.tx_captured[0]), 0)
-
-
     def test_queue_full_drops_tunnel_not_transit(self):
         # production PacketBuffer depth: admission keeps room for a 99-beat frame, so 256
         # beats leave under four of these 41-beat frames of headroom
@@ -380,7 +293,7 @@ class TestRouterTunnel(unittest.TestCase):
         exactly once."""
         # both pipes route; recirculation at 4/256 beat per cycle (about 160 Mb/s)
         yield from h.apb_write(0x08, MODE_L3_ROUTE | (MODE_L3_ROUTE << 4))
-        yield from h.apb_write(0x38, 1 | (4 << 16))
+        yield from h.apb_write(0x38, 2 | (4 << 16))
         # ~80% of line rate (41-beat frames + 10 idle cycles): a pipe at a hard 100% with
         # zero inter-frame gap cannot absorb any egress contention, tunnels or not
         h.ifg[0] = 10
@@ -392,7 +305,7 @@ class TestRouterTunnel(unittest.TestCase):
         # still has room each pipe drains tunnel frames at ~5 Gb/s and can overflow.)
         for k in range(24):
             for port in ((0, 1) if k % 4 == 0 else (0,)):
-                h.tx_queues[port].append(vxlan(inner_v4(bytes([48 + k % 40]) * 560)))
+                h.tx_queues[port].append(ipip(inner_v4(bytes([48 + k % 40]) * 560)))
                 n_tun += 1
             if k % 2 == 0:
                 f = _build_ipv4_pkt(dmac=ROUTER_MAC, dst_ip=0x0A140100 + k, proto=17, ttl=64,
@@ -415,7 +328,7 @@ class TestRouterTunnel(unittest.TestCase):
         q_drops = yield from h.apb_read(0x64)
         self.assertGreater(q_drops, 0, 'tunnel queue never filled')
         # drain at full rate
-        yield from h.apb_write(0x38, 1 | (256 << 16))
+        yield from h.apb_write(0x38, 2 | (256 << 16))
         for _ in range(6000):
             n_out = len(h.tx_captured[1]) - n_transit
             if n_out + (yield h.dut.tun_q_drops) >= n_tun:
@@ -442,7 +355,6 @@ class TestRouterTunnel(unittest.TestCase):
 
     def _scn_l3_termination(self, h):
         tw = h.tbl_write
-        yield from tun_cam_write(tw, 0, REMOTE_V4, gre=False, v6=False, key=None, tun=TUN)
         yield from tun_cam_write(tw, 1, REMOTE_V4, gre=True, v6=False, key=GRE_KEY, tun=TUN)
         yield from tun_cam_write(tw, 2, REMOTE_V6, gre=True, v6=True, key=None, tun=TUN)
         yield from tun_cam_write(tw, 3, REMOTE_V6, gre=False, v6=True, key=None, tun=TUN)
@@ -499,22 +411,29 @@ class TestRouterTunnel(unittest.TestCase):
         self.assertEqual((yield from h.apb_read(0x64)), 0, 'tunnel queue drops')
         self.assertEqual((yield from h.apb_read(0x68)), 0, 'engine drops')
         f1 = yield from h.apb_read(0x3C)
+        f2 = yield from h.apb_read(0x60)
         self.assertEqual(f1 & 0xFFFF, len(expected))
         self.assertEqual(f1 >> 16, len(expected))
+        self.assertEqual(f2 & 0xFFFF, len(expected))
+        self.assertEqual(f2 >> 16, len(expected))
+        self.assertEqual(len(h.tx_captured[0]), 0)
 
     def test_encapsulation(self):
         self._bench(self._scn_encap)
 
     def _scn_encap(self, h):
         tw = h.tbl_write
-        # templates 0..5 and their encap nexthops 8..13
+        # templates 0..5, tunnel VIFs 5..10 (template t, MTU 1400; keyed on unused tun_ids
+        # 8+t, encapsulation only) and their nexthops 8..13
         for t, (kind, v6, key) in enumerate(ENC_TEMPLATES):
             hdr = enc_hdr(kind, v6, key)
             for wi, word in enumerate(template_words(hdr)):
                 yield from tw(TABLE_ENCAP, t * 8 + wi, word & 0xFFFFFFFF, (word >> 32) & 0xFFFFFFFF,
                               (word >> 64) & 0xFFFFFFFF, word >> 96)
             yield from tw(TABLE_ENCAP, t * 8 + 7, template_meta(kind, v6, hdr, UL_TUN))
-            yield from tw(TABLE_NEXTHOP, 8 + t, 0, 0, 0, 1 | (1400 << 16) | (1 << 28) | (t << 29))
+            yield from tw(TABLE_VIF, 5 + t, 1 | (1 << 1) | (1 << 3) | (1 << 2) | ((8 + t) << 4)
+                          | ((16 + t) << 16) | (1 << 28), 1400 | (t << 12))
+            yield from tw(TABLE_NEXTHOP, 8 + t, 0, 0, 0, 1 | ((5 + t) << 1))
             # inner routes in vrf 0: 172.31.t.0/24 -> nexthop 8+t; fd00:31:t::/64 likewise
             yield from tw(TABLE_L3_V4, 3 + t, 0xAC1F0000 | (t << 8), 0xFFFFFF00,
                           1 | (ROUTE_FWD_NH << 1) | (0 << 4) | ((8 + t) << 8))
@@ -526,8 +445,7 @@ class TestRouterTunnel(unittest.TestCase):
                       | (8 << 16) | (2 << 24) | (1 << 28), 1518)
         yield from tw(TABLE_NEXTHOP, 4, int.from_bytes(UL_DMAC[0:4], 'little'),
                       int.from_bytes(UL_DMAC[4:6] + UL_SMAC[0:2], 'little'),
-                      int.from_bytes(UL_SMAC[2:6], 'little'),
-                      1 | (1 << 1) | (VLAN_OP_NONE << 2) | (1600 << 16))
+                      int.from_bytes(UL_SMAC[2:6], 'little'), 1 | (3 << 1))
         yield from tw(TABLE_L3_V4, 9, 0x0A1E0000, 0xFFFF0000, 1 | (ROUTE_FWD_NH << 1) | (2 << 4) | (4 << 8))
         yield from tw(TABLE_L3_V6, 8, int.from_bytes(UL_V6[0:4], 'big'), int.from_bytes(UL_V6[4:8], 'big'),
                       1 | (ROUTE_FWD_NH << 1) | (2 << 4) | (4 << 8) | (64 << 16))

@@ -55,9 +55,6 @@ from gateware.machines.mega138k_ae350.peripherals.router.layout import (
     TABLE_SCRATCH,
     TABLE_TUN,
     TABLE_VIF,
-    TABLE_VNI,
-    VLAN_OP_NONE,
-    VLAN_OP_SWAP,
     TUN_GRE,
     packet_meta_layout,
     unpack_dma_header,
@@ -75,7 +72,6 @@ from gateware.machines.mega138k_ae350.peripherals.router.router_dma import Route
 from gateware.machines.mega138k_ae350.peripherals.router.tun_cam import TunnelCAM
 from gateware.machines.mega138k_ae350.peripherals.router.tunnel import TunnelEngine
 from gateware.machines.mega138k_ae350.peripherals.router.vif_table import VIFTable
-from gateware.machines.mega138k_ae350.peripherals.router.vni_table import VNITable
 
 
 class _FrameArbiter(LiteXModule):
@@ -163,7 +159,7 @@ class RouterTop(LiteXModule):
     # Caps: [7:0]=ports(2), [15:8]=pktbuf_kb(8), [23:16]=dma_hdr_bytes(16), [24]=dma_present(1)
     CAPS_VALUE = (1 << 24) | (16 << 16) | (8 << 8) | 2
     # Registered classification/lookup stages between parser meta and PacketBuffer commit
-    POLICY_STAGES = 9
+    POLICY_STAGES = 10
     # PacketBuffer commits the cycle after the last beat; the parser's meta arrives
     # PacketParser.LATENCY cycles after it, so the commit waits for both.
     COMMIT_DELAY = POLICY_STAGES + PacketParser.LATENCY - 1
@@ -218,24 +214,22 @@ class RouterTop(LiteXModule):
         ]
 
         # TUN_CTRL (0x38):
-        #   [0]     vxlan_en: terminate VXLAN (UDP 4789) whose (VRF, VNI) hits the VNI table
+        #   [0]     reserved (was vxlan_en)
         #   [1]     l3tun_en: terminate IPIP/GRE that hits the tunnel table (TABLE_TUN)
         #   [2]     encap_en: route into encap nexthops (otherwise they punt LOCAL_CPU)
         #   [24:16] recirc_rate: recirculation token rate in 1/256 beat per cycle
         #           (256 = unlimited; default 51 = 2 Gbps of the 10 Gbps pipe)
-        vxlan_en_sys = Signal()
         l3tun_en_sys = Signal()
         encap_en_sys = Signal()
         recirc_rate_sys = Signal(9, reset=51)
-        vxlan_en_mac = Signal()
         l3tun_en_mac = Signal()
         encap_en_mac = Signal()
         recirc_rate_mac = Signal(9)
         if tunnels:
-            self.submodules.tun_ctrl_cdc = tun_ctrl_cdc = BusSynchronizer(12, 'sys', 'eth_xgmac')
+            self.submodules.tun_ctrl_cdc = tun_ctrl_cdc = BusSynchronizer(11, 'sys', 'eth_xgmac')
             self.comb += [
-                tun_ctrl_cdc.i.eq(Cat(vxlan_en_sys, l3tun_en_sys, encap_en_sys, recirc_rate_sys)),
-                Cat(vxlan_en_mac, l3tun_en_mac, encap_en_mac, recirc_rate_mac).eq(tun_ctrl_cdc.o),
+                tun_ctrl_cdc.i.eq(Cat(l3tun_en_sys, encap_en_sys, recirc_rate_sys)),
+                Cat(l3tun_en_mac, encap_en_mac, recirc_rate_mac).eq(tun_ctrl_cdc.o),
             ]
 
         # ------------------------------------------------------------------
@@ -277,10 +271,9 @@ class RouterTop(LiteXModule):
         # One LPM engine shared by both pipes in alternating eth_xgmac cycles (see the
         # per-pipe policy stages below); the TCAM compares dominate Phase 2 logic.
         self.submodules.l3_route = l3_route = ClockDomainsRenamer('eth_xgmac')(L3RouteTable(n_v4=32, n_v6=16, n_pipes=1))
-        self.submodules.nexthop = nexthop = ClockDomainsRenamer('eth_xgmac')(NexthopTable(n_entries=64))
+        self.submodules.nexthop = nexthop = ClockDomainsRenamer('eth_xgmac')(NexthopTable(n_entries=64, n_ingress=1))
         if tunnels:
-            self.submodules.vni_table = vni_table = ClockDomainsRenamer('eth_xgmac')(VNITable(n_entries=16, n_pipes=2))
-            self.submodules.tun_cam = tun_cam = ClockDomainsRenamer('eth_xgmac')(TunnelCAM(n_entries=8, n_pipes=2))
+            self.submodules.tun_cam = tun_cam = ClockDomainsRenamer('eth_xgmac')(TunnelCAM(n_entries=8, n_pipes=1))
 
         # eth_xgmac table command dispatcher (op[7:4] = table_id, op[0] = write)
         tbl_scratch = Signal(32)
@@ -327,11 +320,7 @@ class RouterTop(LiteXModule):
             l3_route.v6_wr_prefix_hi.eq(tbl_req_cdc.source.data0),
             l3_route.v6_wr_prefix_lo.eq(tbl_req_cdc.source.data1),
             l3_route.v6_wr_meta.eq(tbl_req_cdc.source.data2),
-            *([vni_table.wr_en.eq(req_fire & req_wr & (req_tid == TABLE_VNI)),
-               vni_table.wr_idx.eq(tbl_req_cdc.source.addr[:4]),
-               vni_table.wr_data0.eq(tbl_req_cdc.source.data0),
-               vni_table.wr_data1.eq(tbl_req_cdc.source.data1),
-               tun_cam.wr_en.eq(req_fire & req_wr & (req_tid == TABLE_TUN)),
+            *([tun_cam.wr_en.eq(req_fire & req_wr & (req_tid == TABLE_TUN)),
                tun_cam.wr_idx.eq(tbl_req_cdc.source.addr[:3]),
                tun_cam.wr_data0.eq(tbl_req_cdc.source.data0),
                tun_cam.wr_data1.eq(tbl_req_cdc.source.data1),
@@ -442,23 +431,52 @@ class RouterTop(LiteXModule):
             self.comb += self.sfp_rx[1].connect(p1_reg.sink)
 
         # ------------------------------------------------------------------
-        # eth_xgmac domain: Dual Symmetric Ingress Pipes (Parser + Policy + PktBuf)
+        # eth_xgmac domain: per-port ingress (Parser + PktBuf) and one shared policy
+        # pipeline
+        #
+        # Each port keeps its parser, packet buffer, VIF CAM lookup (it supplies the VRF
+        # the LPM needs) and metadata ring. The classification itself runs once: the
+        # ports take turns in alternate cycles (slot 0 = port 0, slot 1 = port 1).
+        #
+        #   a-1  parser meta_valid; S1a snapshot loads (frames of >= 2 beats only)
+        #   c    selection (c = a in the port's slot, else a + 1); LPM and tunnel CAM
+        #        keys presented
+        #   c+1  X:   selected request registered (tunnel CAM VRF)
+        #   c+3  S2:  LPM result registered; nexthop metadata BSRAM read issued
+        #   c+4  S2b: nexthop BSRAM output registered
+        #   c+5  S2c: output-VIF muxes / MTU compare
+        #   c+6  S3:  every decision input is a flop
+        #   c+7  S4:  registered decision
+        #   a+8  per-port alignment: a request selected at c = a waits one cycle, so
+        #        every result reaches meta_in at the same age (POLICY_STAGES)
+        #
+        # A port's requests are >= 2 cycles apart (frames of >= 2 beats), so each one is
+        # selected within one cycle and its S1a snapshot is never overwritten while it
+        # waits. 1-beat frames (<= 16 bytes: CPU TX before XGMAC padding, runts) bypass
+        # the shared pipeline with a decision that needs no lookup.
         # ------------------------------------------------------------------
         self.parsers = []
         self.pkt_bufs = []
         pipe_streams = [p0_reg.source, p1_reg.source]
+        tun_s4 = []   # per port: (recirc commit, beats, grant) for the tunnel reservation
 
-        # Shared LPM engine time slots: slot 0 serves pipe 0, slot 1 serves pipe 1.
-        # A pipe's request sits in S1a for one cycle and S1b for the next, so exactly one
-        # of those cycles is its slot; the result is ready for S2 two cycles after S1a.
-        # Only frames of >= 2 beats claim a slot, so claims on one pipe are >= 2 cycles
-        # apart. 1-beat frames (<= 16 bytes, e.g. CPU TX before XGMAC padding) still
-        # commit but never use the LPM result (L3 mode sends them to the CPU).
-        rt_slot = Signal()
-        self.sync.eth_xgmac += rt_slot.eq(~rt_slot)
-        rt_req = []   # per pipe: (s1a_valid, s1a_fields, s1b_valid, s1b_fields)
-        rt_s2 = [Record([('hit', 1), ('action', 2), ('nh', 6)], name=f'rtr_p{i}_s2_rt') for i in range(2)]
-        tun_s4 = []   # per pipe: (recirc decision flop, beats flop, policy_meta) for the reservation
+        def _sreg(src, name, width=None):
+            r = Signal(width if width is not None else len(src), name=f'rtr_sh_{name}')
+            self.sync.eth_xgmac += r.eq(src)
+            return r
+
+        def _sdelay(src, name, n, start=0):
+            for k in range(start, start + n):
+                src = _sreg(src, f'{name}_d{k + 1}')
+                # keep in flops: a BSRAM-mapped shift chain puts a slow macro output on
+                # the decision path (and spends BSRAM)
+                src.attr.add(('syn_srlstyle', 'registers'))
+            return src
+
+        ONE_BIT = ('bcast_arp', 'mcast', 'mymac', 'hdr_ok', 'slow', 'has_vlan', 'l3tun',
+                   'tun_v6', 'tun_gre', 'tun_keyp')
+        req_bundles = []   # per port: (pending, first cycle, fields dict)
+        port_out = []      # per port: (parser, pktbuf, short decision at a+8, ring meta)
 
         for idx in range(2):
             parser = ClockDomainsRenamer('eth_xgmac')(PacketParser(port_id=idx))
@@ -489,174 +507,124 @@ class RouterTop(LiteXModule):
                     parser.tun_id_override.eq(p1_recirc_tun_reg),
                 ]
 
-            # Phase 1 + Phase 2 Classification / L3 Routing Policy, pipelined over
-            # POLICY_STAGES eth_xgmac cycles (PacketBuffer delays its commit to match):
-            #   S1a: register parser outputs + VIF CAM result + MY_MAC compare
-            #   S1b: hold for the shared IPv4/IPv6 LPM engine slot (VRF from S1)
-            #   S1c: LPM engine match-vector cycle
-            #   S1d: LPM engine priority-select cycle
-            #   S2:  LPM result registered; nexthop metadata BSRAM read issued
-            #   S2b: nexthop BSRAM output; MTU / VLAN-state / validity compares
-            #   S3:  every decision input is a flop; decision registered
-            #   S4:  registered decision merged into the ring metadata -> meta_in
-            # Every stage shifts each cycle, so back-to-back frames never stall.
-            vif_lk = vif_table.lookups[idx]
-            nh_lk = nexthop.ingress[idx]
-
             def _reg(src, name, width=None):
                 r = Signal(width if width is not None else len(src), name=f'rtr_p{idx}_{name}')
                 self.sync.eth_xgmac += r.eq(src)
                 return r
 
-            # ---- S1a ----
+            # ---- VIF lookup (per port) ----
+            vif_lk = vif_table.lookups[idx]
             from_recirc = parser.meta.in_port == PORT_RECIRC
             self.comb += [
                 vif_lk.port.eq(parser.meta.in_port),
                 # Recirculated tunnel inner frames: (PORT_RECIRC, tun_id) selects the tunnel
-                # VIF; the inner VLAN never takes part (tagged inner frames are dropped).
+                # VIF; recirculated frames carry a synthesized untagged Ethernet header.
                 vif_lk.has_vlan.eq(Mux(from_recirc, 1, parser.meta.has_vlan)),
                 vif_lk.vlan_id.eq(Mux(from_recirc, parser.meta.tun_id, parser.meta.vlan_id)),
             ]
             short_frame = Signal(name=f'rtr_p{idx}_short_frame')
             self.comb += short_frame.eq(parser.meta.pkt_len <= 16)
-            s1_fields = [
-                ('bcast_arp', (parser.meta.l3_type == L3_ARP) | parser.dst_is_bcast),
-                # Group bit of the first DMAC byte (wire byte 0, bit 0): multicast incl. IPv6 ND 33:33:..
-                ('mcast', parser.dst_mac[0]),
-                ('mymac', parser.dst_mac == vif_table.my_mac),
+            bcast_arp = (parser.meta.l3_type == L3_ARP) | parser.dst_is_bcast
+            mcast = parser.dst_mac[0]   # group bit of the first DMAC byte (incl. IPv6 ND 33:33:..)
+            mymac = parser.dst_mac == vif_table.my_mac
+
+            # ---- S1a snapshot: loaded by a long frame's meta_valid, held until selected ----
+            fields = [
+                ('bcast_arp', bcast_arp),
+                ('mcast', mcast),
+                ('mymac', mymac),
                 ('hdr_ok', parser.l3_hdr_ok),
                 # IPv4 options and IPv6 Hop-by-Hop (incl. Jumbo Payload, whose Payload Length 0
                 # defeats the length checks) are router-processed: slow path
                 ('slow', parser.ipv4_opts | ((parser.meta.l3_type == L3_IPV6) & (parser.meta.l4_proto == 0))),
                 ('ip_len', parser.ip_len),
                 # The VIF match vector is registered from the previous cycle's parser
-                # fields (see VIFTable), valid only for frames of >= 2 beats. A <= 16-byte
-                # frame is punted LOCAL_CPU anyway; it reports a VIF miss.
-                ('vif_hit', vif_lk.hit & ~short_frame),
-                ('vif_l3', vif_lk.l3_en & ~short_frame),
-                ('vif', Mux(short_frame, 0, vif_lk.vif_id)),
-                ('vrf', Mux(short_frame, 0, vif_lk.vrf_id)),
-                # Parser fields the decision needs, carried in flops so no BSRAM output
-                # (metadata ring) sits on the decision path
+                # fields (see VIFTable), valid for frames of >= 2 beats
+                ('vif_hit', vif_lk.hit),
+                ('vif_l3', vif_lk.l3_en),
+                ('vif', vif_lk.vif_id),
+                ('vrf', vif_lk.vrf_id),
                 ('l3_type', parser.meta.l3_type),
-                ('ttl', parser.meta.ttl),
+                ('ttl', parser.flow.ttl),
                 ('has_vlan', parser.meta.has_vlan),
                 ('in_port', parser.meta.in_port),
-                ('short', short_frame),
+                ('dst_ip', parser.flow.dst_ip),
+                ('v6hi', parser.dst_ip_v6_hi64),
+                ('cpu_port', p0_cpu_out_port_reg if idx == 0 else Constant(0, 2)),
             ]
             if tunnels:
-                s1_fields += [
+                fields += [
                     # tunnels terminate only on frames that were never recirculated
-                    ('vxlan', parser.vxlan_ok & (parser.meta.recirc_cnt == 0)),
                     ('l3tun', parser.l3tun_ok & (parser.meta.recirc_cnt == 0)),
                     ('rc', parser.meta.recirc_cnt),
                     ('beats', (parser.meta.pkt_len + 15)[4:12]),
+                    ('tun_src', parser.tun_src),
+                    ('tun_v6', parser.tun_v6),
+                    ('tun_gre', parser.meta.tunnel_type == TUN_GRE),
+                    ('tun_keyp', parser.meta.gre_key),
+                    ('tun_key', parser.gre_key_val),
                 ]
-            if idx == 0:
-                s1_fields.append(('cpu_port', p0_cpu_out_port_reg))
-            s1 = {n: _reg(v, f's1_{n}', 1 if n in ('bcast_arp', 'mcast', 'mymac', 'hdr_ok', 'slow',
-                                                   'has_vlan', 'short', 'vxlan', 'l3tun') else None)
-                  for n, v in s1_fields}
-            # Only frames of >= 2 beats claim an LPM slot (see rt_slot)
-            s1_valid = _reg(parser.meta_valid & (parser.meta.pkt_len > 16), 's1_valid', 1)
-            s1_req = Cat(_reg(parser.meta.l3_type, 's1_l3_type'), s1['vrf'],
-                         _reg(parser.meta.dst_ip, 's1_dst_ip'), _reg(parser.dst_ip_v6_hi64, 's1_v6hi'))
+            long_valid = parser.meta_valid & ~short_frame
+            snap = {}
+            for n, v in fields:
+                r = Signal(1 if n in ONE_BIT else len(v), name=f'rtr_p{idx}_s1_{n}')
+                self.sync.eth_xgmac += If(long_valid, r.eq(v))
+                snap[n] = r
+            pend = Signal(name=f'rtr_p{idx}_s1_pend')
+            first = _reg(long_valid, 's1_first', 1)   # snapshot is in its first cycle
+            req_bundles.append((pend, first, snap))
 
-            if tunnels:
-                # VNI CAM keyed by the S1a-registered VIF VRF and VNI: match vector at the
-                # end of S1b, result registered at the end of S1c, then delayed to S3.
-                vni_lk = vni_table.lookups[idx]
-                self.comb += [
-                    vni_lk.vrf.eq(s1['vrf']),
-                    vni_lk.vni.eq(_reg(parser.vni, 's1_vni')),
-                ]
-                # (the s1_vni register lines the VNI up with s1['vrf'])
-                vni_res = _reg(Cat(vni_lk.hit, vni_lk.tun_id), 's1c_vni')
-                # IPIP/GRE tunnel CAM: address/key match registered from the parser outputs
-                # together with S1a, VRF folded in at S1b; result flops at the end of S1b,
-                # registered once more to line up with vni_res.
-                tcam_lk = tun_cam.lookups[idx]
-                self.comb += [
-                    tcam_lk.src.eq(parser.tun_src),
-                    tcam_lk.v6.eq(parser.tun_v6),
-                    tcam_lk.gre.eq(parser.meta.tunnel_type == TUN_GRE),
-                    tcam_lk.keyp.eq(parser.meta.gre_key),
-                    tcam_lk.key.eq(parser.gre_key_val),
-                    tcam_lk.vrf.eq(s1['vrf']),
-                ]
-                tcam_res = _reg(Cat(tcam_lk.hit, tcam_lk.tun_id), 's1c_tcam')
+            # ---- short-frame bypass (no lookup needed), aligned to a+8 ----
+            mode = port_mode_mac[idx]
+            peer_act = ACT_FWD_PORT1 if idx == 0 else ACT_FWD_PORT0
+            sh_act = Signal(3, name=f'rtr_p{idx}_short_act')
+            sh_reason = Signal(4, name=f'rtr_p{idx}_short_reason')
+            l3_like = (mode == MODE_L3_ROUTE) | from_recirc
+            self.comb += [
+                If(parser.meta.in_port == PORT_CPU,
+                    sh_act.eq(Mux(p0_cpu_out_port_reg == 0, ACT_FWD_PORT0,
+                                  Mux(p0_cpu_out_port_reg == 1, ACT_FWD_PORT1, ACT_DROP))) if idx == 0
+                    else sh_act.eq(ACT_DROP),
+                    sh_reason.eq(PUNT_NONE),
+                ).Elif(l3_like,
+                    If(bcast_arp,
+                        sh_act.eq(ACT_PUNT_CPU), sh_reason.eq(PUNT_ARP_ND),
+                    ).Elif(mcast,
+                        sh_act.eq(ACT_PUNT_CPU), sh_reason.eq(PUNT_LOCAL_CPU),
+                    ).Elif(~mymac,
+                        sh_act.eq(ACT_DROP), sh_reason.eq(PUNT_NONE),
+                    ).Else(
+                        sh_act.eq(ACT_PUNT_CPU), sh_reason.eq(PUNT_LOCAL_CPU),
+                    ),
+                ).Elif(mode == MODE_PUNT_ALL,
+                    sh_act.eq(ACT_PUNT_CPU), sh_reason.eq(PUNT_PORT_DEFAULT),
+                ).Elif(mode == MODE_L2_ARP_PUNT,
+                    If(bcast_arp,
+                        sh_act.eq(ACT_PUNT_CPU), sh_reason.eq(PUNT_ARP_ND),
+                    ).Else(
+                        sh_act.eq(peer_act), sh_reason.eq(PUNT_NONE),
+                    ),
+                ).Elif(mode == MODE_DROP_ALL,
+                    sh_act.eq(ACT_DROP), sh_reason.eq(PUNT_NONE),
+                ).Else(
+                    If(arp_punt_mac & (parser.meta.l3_type == L3_ARP),
+                        sh_act.eq(ACT_PUNT_CPU), sh_reason.eq(PUNT_ARP_ND),
+                    ).Else(
+                        sh_act.eq(peer_act), sh_reason.eq(PUNT_NONE),
+                    ),
+                ),
+            ]
+            sh = Cat(parser.meta_valid & short_frame, sh_act, sh_reason)
+            for k in range(self.POLICY_STAGES - 1):
+                sh = _reg(sh, f'short_d{k + 1}')
+                sh.attr.add(('syn_srlstyle', 'registers'))
 
-            # ---- S1b / S1c: shared LPM engine slot + its 1-cycle pipeline ----
-            s1b_valid = _reg(s1_valid, 's1b_valid', 1)
-            s1b_req = _reg(s1_req, 's1b_req')
-            rt_req.append((s1_valid, s1_req, s1b_valid, s1b_req))
-
-            # ---- S2b / S3: small decision inputs, delayed S1a -> S1b -> S1c -> S1d -> S2 -> S2b -> S3 ----
-            def _delay(src, name, n):
-                for k in range(n):
-                    src = _reg(src, f'{name}_d{k + 1}')
-                    # keep in flops: a BSRAM-mapped shift chain puts a slow macro
-                    # output on the S3/S4 decision (and spends BSRAM)
-                    src.attr.add(('syn_srlstyle', 'registers'))
-                return src
-            s2b = {n: _delay(v, f's2_{n}', self.POLICY_STAGES - 4) for n, v in s1.items()}
-            s3 = {n: _reg(v, f's3_{n}') for n, v in s2b.items()}
-            is_arp_or_bcast = s3['bcast_arp']
-            is_mcast = s3['mcast']
-            is_mymac = s3['mymac']
-            hdr_ok = s3['hdr_ok']
-            slow_path = s3['slow']
-            cpu_out_port = s3['cpu_port'] if idx == 0 else Constant(0, 2)
-            vif_hit = s3['vif_hit']
-            vif_l3 = s3['vif_l3']
-            vif_id = s3['vif']
-            vrf_id = s3['vrf']
-            l3_type = s3['l3_type']
-            # S2: nexthop ingress lookup from the LPM result (a synchronous BSRAM read, so
-            # nh_lk.* is valid at S2b). S2b compares the BSRAM output and registers only the
-            # results, so the S3 decision starts from flops.
-            self.comb += nh_lk.idx.eq(rt_s2[idx].nh)
-            rt_hit = _reg(_reg(rt_s2[idx].hit, 's2b_rt_hit'), 's3_rt_hit')
-            rt_action = _reg(_reg(rt_s2[idx].action, 's2b_rt_action'), 's3_rt_action')
-            rt_nh = _reg(_reg(rt_s2[idx].nh, 's2b_rt_nh'), 's3_rt_nh')
-            nh_valid = _reg(nh_lk.valid, 's3_nh_valid')
-            # Nexthop MTU is an L3 MTU: compare the declared datagram length (validated
-            # against the received bytes by parser.l3_hdr_ok).
-            mtu_exceeded = _reg(s2b['ip_len'] > nh_lk.mtu, 's3_mtu_exc')
-            # The rewriter implements VLAN NONE (untagged in/out) and SWAP (tagged in/out) only;
-            # PUSH/POP and tag-state mismatches go to the CPU slow path instead of leaking a VID.
-            vlan_ok = _reg(((nh_lk.vlan_op == VLAN_OP_NONE) & ~s2b['has_vlan'])
-                           | ((nh_lk.vlan_op == VLAN_OP_SWAP) & s2b['has_vlan']), 's3_vlan_ok')
-            nh_out_port = _reg(nh_lk.out_port, 's3_nh_out_port')
-            nh_vlan_op = _reg(nh_lk.vlan_op, 's3_nh_vlan_op')
-            nh_out_vlan = _reg(nh_lk.out_vlan, 's3_nh_out_vlan')
-            if tunnels:
-                s3_vni = _reg(_delay(vni_res, 's2_vni', self.POLICY_STAGES - 6), 's3_vni')
-                s3_tcam = _reg(_delay(tcam_res, 's2_tcam', self.POLICY_STAGES - 6), 's3_tcam')
-                tun_cand = ((vxlan_en_mac & s3['vxlan'] & s3_vni[0])
-                            | (l3tun_en_mac & s3['l3tun'] & s3_tcam[0]))
-                tun_id_s3 = Mux(s3['vxlan'], s3_vni[1:5], s3_tcam[1:5])
-                nh_encap = _reg(nh_lk.encap, 's3_nh_encap')
-                nh_tmpl = _reg(nh_lk.template, 's3_nh_tmpl')
-                # an encapsulated frame may come from a decapsulated one (recirc_cnt 1), but
-                # the outer frame (recirc_cnt 2) is never encapsulated again
-                encap_ok = encap_en_mac & (s3['rc'] <= 1)
-            else:
-                tun_cand = Constant(0, 1)
-                tun_id_s3 = Constant(0, 4)
-                nh_encap = Constant(0, 1)
-                nh_tmpl = Constant(0, 3)
-                encap_ok = Constant(0, 1)
-            # recirculated inner frames always take the L3 path, whatever the pipe's mode
-            l3_mode = (port_mode_mac[idx] == MODE_L3_ROUTE)
-            if tunnels and idx == 1:
-                l3_mode = l3_mode | (s3['in_port'] == PORT_RECIRC)
-
-            # Full parser metadata for the same frame (POLICY_STAGES - 1 cycles old, used at
-            # S4) comes from a small block-RAM ring buffer (soc.py pins it to BSRAM) instead of
-            # 257-bit register stages. The read is synchronous: the address presented one
-            # cycle earlier points at the slot written POLICY_STAGES - 1 cycles before now.
-            # The ring is deeper than that age so a slot is never rewritten on its read edge.
+            # Full parser metadata for the same frame (POLICY_STAGES - 1 cycles old at the
+            # alignment cycle) comes from a small block-RAM ring buffer (soc.py pins it to
+            # BSRAM) instead of 143-bit register stages. The read is synchronous: the
+            # address presented one cycle earlier points at the slot written
+            # POLICY_STAGES - 1 cycles before now. The ring is deeper than that age so a
+            # slot is never rewritten on its read edge.
             meta_dl_depth = 16
             assert self.POLICY_STAGES - 1 < meta_dl_depth
             meta_dl = Memory(len(parser.meta.raw_bits()), meta_dl_depth, name=f'rtr_p{idx}_meta_dl')
@@ -673,234 +641,371 @@ class RouterTop(LiteXModule):
                 meta_dl_r.adr.eq(meta_dl_ptr - (self.POLICY_STAGES - 2)),
                 m.raw_bits().eq(meta_dl_r.dat_r),
             ]
+            port_out.append((parser, pktbuf, sh, m))
 
-            # ---- S3: decision (all inputs are flops) ----
-            policy_meta = Record(packet_meta_layout())
-            peer_act = ACT_FWD_PORT1 if idx == 0 else ACT_FWD_PORT0
-            is_ip = (l3_type == L3_IPV4) | (l3_type == L3_IPV6)
+        # ---- selection: port 0 in even slots, port 1 in odd slots ----
+        slot = Signal(name='rtr_sh_slot')
+        self.sync.eth_xgmac += slot.eq(~slot)
+        names = [n for n, _ in fields]
+        take = [~slot & req_bundles[0][0], slot & req_bundles[1][0]]
+        for p in range(2):
+            pend, first, _ = req_bundles[p]
+            self.sync.eth_xgmac += If(port_out[p][0].meta_valid & ~(port_out[p][0].meta.pkt_len <= 16),
+                pend.eq(1),
+            ).Elif(take[p],
+                pend.eq(0),
+            )
+        sel = {n: Signal(len(req_bundles[0][2][n]), name=f'rtr_sh_sel_{n}') for n in names}
+        sel_valid = Signal(name='rtr_sh_sel_valid')
+        sel_early = Signal(name='rtr_sh_sel_early')
+        self.comb += [
+            sel_valid.eq(take[0] | take[1]),
+            sel_early.eq(Mux(slot, req_bundles[1][1], req_bundles[0][1])),
+            *[sel[n].eq(Mux(slot, req_bundles[1][2][n], req_bundles[0][2][n])) for n in names],
+        ]
 
-            act = Signal(3)
-            preason = Signal(4)
-            rw_op = Signal(3)
-            vlan_op = Signal(2)
-            out_vlan = Signal(12)
-            nh_id = Signal(8)
-            out_vif = Signal(8)
-            out_vrf = Signal(4)
+        # LPM key presented at selection; result two cycles later (LATENCY 2)
+        assert l3_route.LATENCY == 2
+        rt_lk = l3_route.lookups[0]
+        self.comb += Cat(rt_lk.l3_type, rt_lk.vrf_id, rt_lk.dst_ip_v4, rt_lk.dst_ip_v6_hi64).eq(
+            Cat(sel['l3_type'], sel['vrf'], sel['dst_ip'], sel['v6hi']))
+
+        # ---- X (c+1): the selected request; only what later stages use is kept ----
+        carry_names = ['bcast_arp', 'mcast', 'mymac', 'hdr_ok', 'slow', 'ip_len', 'vif_hit',
+                       'vif_l3', 'vif', 'vrf', 'l3_type', 'ttl', 'has_vlan', 'in_port', 'cpu_port']
+        if tunnels:
+            carry_names += ['l3tun', 'rc', 'beats']
+        x = {n: _sreg(sel[n], f'x_{n}') for n in carry_names}
+        x['valid'] = _sreg(sel_valid, 'x_valid', 1)
+        x['early'] = _sreg(sel_early, 'x_early', 1)
+        x['pid'] = _sreg(slot, 'x_pid', 1)
+
+        if tunnels:
+            # IPIP/GRE tunnel CAM: address/kind/key registered at selection, VRF folded in
+            # from X; result flops at c+2, delayed to S3 (c+6)
+            tcam_lk = tun_cam.lookups[0]
             self.comb += [
-                rw_op.eq(0),
-                vlan_op.eq(0),
-                out_vlan.eq(0),
-                nh_id.eq(0),
-                out_vif.eq(Mux(vif_hit, vif_id, 0)),
-                out_vrf.eq(Mux(vif_hit, vrf_id, 0)),
-                If(s3['in_port'] == PORT_CPU,
-                    # CPU Inject: validate out_port in {0, 1}; drop invalid ports (Should-Fix #6)
-                    If(cpu_out_port == 0,
-                        act.eq(ACT_FWD_PORT0),
-                    ).Elif(cpu_out_port == 1,
-                        act.eq(ACT_FWD_PORT1),
-                    ).Else(
-                        act.eq(ACT_DROP),
-                    ),
-                    preason.eq(PUNT_NONE),
-                ).Elif(l3_mode,
-                    # Phase 2 Dual-Stack IPv4/IPv6 Wire-Speed L3 Routing
-                    If(is_arp_or_bcast,
-                        act.eq(ACT_PUNT_CPU),
-                        preason.eq(PUNT_ARP_ND),
-                    ).Elif(is_mcast,
-                        act.eq(ACT_PUNT_CPU),
-                        preason.eq(PUNT_LOCAL_CPU),
-                    ).Elif(~is_mymac,
-                        # Unicast not addressed to the router: not ours to route or punt
-                        act.eq(ACT_DROP),
-                        preason.eq(PUNT_NONE),
-                    ).Elif((s3['in_port'] == PORT_RECIRC) & s3['has_vlan'],
-                        # A recirculated frame never carries a VLAN tag; only a tagged
-                        # VXLAN inner frame does: discard it
-                        act.eq(ACT_DROP),
-                        preason.eq(PUNT_NONE),
-                    ).Elif(~vif_hit | ~vif_l3 | ~is_ip | s3['short'],
-                        # (<= 16 bytes: no LPM slot was claimed, see rt_slot)
-                        act.eq(ACT_PUNT_CPU),
-                        preason.eq(PUNT_LOCAL_CPU),
-                    ).Elif(~hdr_ok,
-                        # Bad IP version / IHL / length / IPv4 header checksum: silently discard
-                        # (RFC 1812 5.2.2)
-                        act.eq(ACT_DROP),
-                        preason.eq(PUNT_NONE),
-                    ).Elif(slow_path,
-                        act.eq(ACT_PUNT_CPU),
-                        preason.eq(PUNT_LOCAL_CPU),
-                    ).Elif(~rt_hit,
-                        act.eq(ACT_PUNT_CPU),
-                        preason.eq(PUNT_L3_MISS),
-                    ).Elif(rt_action == ROUTE_LOCAL_CPU,
-                        # Terminating tunnel: decapsulate and recirculate (S4 may still drop
-                        # it if the tunnel queue has no room); other local traffic punts
-                        act.eq(Mux(tun_cand, ACT_RECIRC, ACT_PUNT_CPU)),
-                        preason.eq(Mux(tun_cand, PUNT_NONE, PUNT_LOCAL_CPU)),
-                    ).Elif(rt_action == ROUTE_DROP,
-                        act.eq(ACT_DROP),
-                        preason.eq(PUNT_NONE),
-                    ).Elif(s3['ttl'] <= 1,
-                        # Transit only: local delivery and drop routes are resolved above
-                        act.eq(ACT_PUNT_CPU),
-                        preason.eq(PUNT_TTL_EXPIRED),
-                    ).Elif(~nh_valid,
-                        act.eq(ACT_PUNT_CPU),
-                        preason.eq(PUNT_L3_MISS),
-                    ).Elif(mtu_exceeded,
-                        act.eq(ACT_PUNT_CPU),
-                        preason.eq(PUNT_MTU_EXCEEDED),
-                    ).Elif(nh_encap,
-                        # Route into a tunnel: the engine strips the Ethernet header (any
-                        # VLAN state), decrements the inner TTL and prepends the template;
-                        # the outer frame is routed on recirculation (S4 may still drop it
-                        # if the tunnel queue has no room)
-                        If(encap_ok,
-                            act.eq(ACT_RECIRC),
-                            preason.eq(PUNT_NONE),
-                            rw_op.eq(RW_RECIRC_ENCAP | RW_RECIRC_TTL),
-                            out_vlan.eq(nh_tmpl),
-                            nh_id.eq(rt_nh),
-                        ).Else(
-                            act.eq(ACT_PUNT_CPU),
-                            preason.eq(PUNT_LOCAL_CPU),
-                        ),
-                    ).Elif(~vlan_ok,
-                        act.eq(ACT_PUNT_CPU),
-                        preason.eq(PUNT_LOCAL_CPU),
-                    ).Else(
-                        act.eq(Mux(nh_out_port == 0, ACT_FWD_PORT0, ACT_FWD_PORT1)),
-                        preason.eq(PUNT_NONE),
-                        rw_op.eq(0b111),  # L2 MAC rewrite + TTL/HopLimit-1 + VLAN op
-                        vlan_op.eq(nh_vlan_op),
-                        out_vlan.eq(nh_out_vlan),
-                        nh_id.eq(rt_nh),
-                    ),
-                ).Elif(port_mode_mac[idx] == MODE_PUNT_ALL,
+                tcam_lk.src.eq(sel['tun_src']),
+                tcam_lk.v6.eq(sel['tun_v6']),
+                tcam_lk.gre.eq(sel['tun_gre']),
+                tcam_lk.keyp.eq(sel['tun_keyp']),
+                tcam_lk.key.eq(sel['tun_key']),
+                tcam_lk.vrf.eq(x['vrf']),
+            ]
+            s3_tcam = _sdelay(Cat(tcam_lk.hit, tcam_lk.tun_id), 'tcam', 4)
+
+        # ---- X (c+1) -> S2b (c+4) -> S2c (c+5) -> S3 (c+6): decision inputs in flops ----
+        s2b = {n: _sdelay(v, f's2_{n}', 3) for n, v in x.items()}
+        s2c = {n: _sreg(v, f's2c_{n}') for n, v in s2b.items()}
+        s3 = {n: _sreg(v, f's3_{n}') for n, v in s2c.items()}
+
+        # S2 (c+3): LPM result registered; nexthop ingress lookup (BSRAM, output at S2b)
+        nh_lk = nexthop.ingress[0]
+        rt_s2 = Record([('hit', 1), ('action', 2), ('nh', 6)], name='rtr_sh_s2_rt')
+        self.sync.eth_xgmac += rt_s2.raw_bits().eq(Cat(rt_lk.hit, rt_lk.action, rt_lk.nexthop_id))
+        self.comb += nh_lk.idx.eq(rt_s2.nh)
+        rt_hit = _sdelay(rt_s2.hit, 'rt_hit', 3)
+        rt_action = _sdelay(rt_s2.action, 'rt_action', 3)
+        rt_nh = _sdelay(rt_s2.nh, 'rt_nh', 3)
+        nh_valid = _sreg(_sreg(nh_lk.valid, 's2c_nh_valid'), 's3_nh_valid')
+        # Output interface: the nexthop names a VIF entry (nh_lk.out_vif, BSRAM output at
+        # S2b, registered for S2c) whose attributes are flops. Each S2c mux selects one
+        # entry field and is registered, so the S3 decision still starts from flops.
+        eg = vif_table.egress_fields
+        out_vif_s2c = _sreg(nh_lk.out_vif, 's2c_out_vif')
+
+        def _eg(key):
+            return _sreg(Array([f[key] for f in eg])[out_vif_s2c], f's3_eg_{key}')
+        eg_valid = _eg('valid')
+        eg_port = _eg('port')
+        eg_tagged = _eg('tagged')
+        eg_vid = _eg('vid')
+        eg_tmpl = _eg('tmpl')
+        # The VIF MTU is an L3 MTU: compare the declared datagram length (validated against
+        # the received bytes by parser.l3_hdr_ok) with the selected MTU at S2c.
+        mtu_exceeded = _sreg(s2c['ip_len'] > Array([f['mtu'] for f in eg])[out_vif_s2c], 's3_mtu_exc')
+        # 802.1Q operation from the ingress tag state and the output VIF's:
+        # [0] ingress tagged, [1] egress tagged -> NONE / POP / PUSH / SWAP
+        eg_vlan_op = Cat(s3['has_vlan'], eg_tagged)
+        if tunnels:
+            tun_cand = l3tun_en_mac & s3['l3tun'] & s3_tcam[0]
+            tun_id_s3 = s3_tcam[1:5]
+            # an encapsulated frame may come from a decapsulated one (recirc_cnt 1), but the
+            # outer frame (recirc_cnt 2) is never encapsulated again
+            encap_ok = encap_en_mac & (s3['rc'] <= 1)
+        else:
+            tun_cand = Constant(0, 1)
+            tun_id_s3 = Constant(0, 4)
+            encap_ok = Constant(0, 1)
+        pid = s3['pid']
+        mode = Signal(3, name='rtr_sh_s3_mode')
+        self.comb += mode.eq(Mux(pid, port_mode_mac[1], port_mode_mac[0]))
+        # recirculated inner frames always take the L3 path, whatever the port's mode
+        l3_mode = (mode == MODE_L3_ROUTE) | (s3['in_port'] == PORT_RECIRC)
+        peer_act = Mux(pid, ACT_FWD_PORT0, ACT_FWD_PORT1)
+        is_arp_or_bcast = s3['bcast_arp']
+        is_mcast = s3['mcast']
+        is_mymac = s3['mymac']
+        hdr_ok = s3['hdr_ok']
+        slow_path = s3['slow']
+        cpu_out_port = s3['cpu_port']
+        vif_hit = s3['vif_hit']
+        vif_l3 = s3['vif_l3']
+        vif_id = s3['vif']
+        vrf_id = s3['vrf']
+        l3_type = s3['l3_type']
+        is_ip = (l3_type == L3_IPV4) | (l3_type == L3_IPV6)
+
+        # ---- S3: decision (all inputs are flops) ----
+        act = Signal(3, name='rtr_sh_s3_act')
+        preason = Signal(4, name='rtr_sh_s3_reason')
+        rw_op = Signal(3, name='rtr_sh_s3_rw_op')
+        vlan_op = Signal(2, name='rtr_sh_s3_vlan_op')
+        out_vlan = Signal(12, name='rtr_sh_s3_out_vlan')
+        nh_id = Signal(8, name='rtr_sh_s3_nh_id')
+        out_vif = Signal(8, name='rtr_sh_s3_out_vif')
+        out_vrf = Signal(4, name='rtr_sh_s3_out_vrf')
+        self.comb += [
+            rw_op.eq(0),
+            vlan_op.eq(0),
+            out_vlan.eq(0),
+            nh_id.eq(0),
+            out_vif.eq(Mux(vif_hit, vif_id, 0)),
+            out_vrf.eq(Mux(vif_hit, vrf_id, 0)),
+            If(s3['in_port'] == PORT_CPU,
+                # CPU Inject: validate out_port in {0, 1}; drop invalid ports (Should-Fix #6)
+                If(cpu_out_port == 0,
+                    act.eq(ACT_FWD_PORT0),
+                ).Elif(cpu_out_port == 1,
+                    act.eq(ACT_FWD_PORT1),
+                ).Else(
+                    act.eq(ACT_DROP),
+                ),
+                preason.eq(PUNT_NONE),
+            ).Elif(l3_mode,
+                # Dual-stack IPv4/IPv6 wire-speed L3 routing
+                If(is_arp_or_bcast,
                     act.eq(ACT_PUNT_CPU),
-                    preason.eq(PUNT_PORT_DEFAULT),
-                ).Elif(port_mode_mac[idx] == MODE_L2_ARP_PUNT,
-                    If(is_arp_or_bcast,
-                        act.eq(ACT_PUNT_CPU),
-                        preason.eq(PUNT_ARP_ND),
-                    ).Else(
-                        act.eq(peer_act),
-                        preason.eq(PUNT_NONE),
-                    ),
-                ).Elif(port_mode_mac[idx] == MODE_DROP_ALL,
+                    preason.eq(PUNT_ARP_ND),
+                ).Elif(is_mcast,
+                    act.eq(ACT_PUNT_CPU),
+                    preason.eq(PUNT_LOCAL_CPU),
+                ).Elif(~is_mymac,
+                    # Unicast not addressed to the router: not ours to route or punt
                     act.eq(ACT_DROP),
                     preason.eq(PUNT_NONE),
-                ).Else(
-                    # MODE_BRIDGE_CROSS (default)
-                    If(arp_punt_mac & (l3_type == L3_ARP),
-                        act.eq(ACT_PUNT_CPU),
-                        preason.eq(PUNT_ARP_ND),
-                    ).Else(
-                        act.eq(peer_act),
+                ).Elif(~vif_hit | ~vif_l3 | ~is_ip,
+                    act.eq(ACT_PUNT_CPU),
+                    preason.eq(PUNT_LOCAL_CPU),
+                ).Elif(~hdr_ok,
+                    # Bad IP version / IHL / length / IPv4 header checksum: silently discard
+                    # (RFC 1812 5.2.2)
+                    act.eq(ACT_DROP),
+                    preason.eq(PUNT_NONE),
+                ).Elif(slow_path,
+                    act.eq(ACT_PUNT_CPU),
+                    preason.eq(PUNT_LOCAL_CPU),
+                ).Elif(~rt_hit,
+                    act.eq(ACT_PUNT_CPU),
+                    preason.eq(PUNT_L3_MISS),
+                ).Elif(rt_action == ROUTE_LOCAL_CPU,
+                    # Terminating tunnel: decapsulate and recirculate (the reservation may
+                    # still drop it if the tunnel queue has no room); other local traffic punts
+                    act.eq(Mux(tun_cand, ACT_RECIRC, ACT_PUNT_CPU)),
+                    preason.eq(Mux(tun_cand, PUNT_NONE, PUNT_LOCAL_CPU)),
+                ).Elif(rt_action == ROUTE_DROP,
+                    act.eq(ACT_DROP),
+                    preason.eq(PUNT_NONE),
+                ).Elif(s3['ttl'] <= 1,
+                    # Transit only: local delivery and drop routes are resolved above
+                    act.eq(ACT_PUNT_CPU),
+                    preason.eq(PUNT_TTL_EXPIRED),
+                ).Elif(~nh_valid | ~eg_valid,
+                    act.eq(ACT_PUNT_CPU),
+                    preason.eq(PUNT_L3_MISS),
+                ).Elif(mtu_exceeded,
+                    act.eq(ACT_PUNT_CPU),
+                    preason.eq(PUNT_MTU_EXCEEDED),
+                ).Elif(eg_port == PORT_RECIRC,
+                    # Output VIF is a tunnel: the engine strips the Ethernet header (any
+                    # VLAN state), decrements the inner TTL and prepends the VIF's
+                    # template; the outer frame is routed on recirculation (the reservation
+                    # may still drop it if the tunnel queue has no room)
+                    If(encap_ok,
+                        act.eq(ACT_RECIRC),
                         preason.eq(PUNT_NONE),
+                        rw_op.eq(RW_RECIRC_ENCAP | RW_RECIRC_TTL),
+                        out_vlan.eq(eg_tmpl),
+                        nh_id.eq(rt_nh),
+                    ).Else(
+                        act.eq(ACT_PUNT_CPU),
+                        preason.eq(PUNT_LOCAL_CPU),
                     ),
+                ).Elif(eg_port == PORT_CPU,
+                    act.eq(ACT_PUNT_CPU),
+                    preason.eq(PUNT_LOCAL_CPU),
+                ).Else(
+                    act.eq(Mux(eg_port[0], ACT_FWD_PORT1, ACT_FWD_PORT0)),
+                    preason.eq(PUNT_NONE),
+                    rw_op.eq(0b111),  # L2 MAC rewrite + TTL/HopLimit-1 + VLAN op
+                    vlan_op.eq(eg_vlan_op),
+                    out_vlan.eq(eg_vid),
+                    nh_id.eq(rt_nh),
+                ),
+            ).Elif(mode == MODE_PUNT_ALL,
+                act.eq(ACT_PUNT_CPU),
+                preason.eq(PUNT_PORT_DEFAULT),
+            ).Elif(mode == MODE_L2_ARP_PUNT,
+                If(is_arp_or_bcast,
+                    act.eq(ACT_PUNT_CPU),
+                    preason.eq(PUNT_ARP_ND),
+                ).Else(
+                    act.eq(peer_act),
+                    preason.eq(PUNT_NONE),
+                ),
+            ).Elif(mode == MODE_DROP_ALL,
+                act.eq(ACT_DROP),
+                preason.eq(PUNT_NONE),
+            ).Else(
+                # MODE_BRIDGE_CROSS (default)
+                If(arp_punt_mac & (l3_type == L3_ARP),
+                    act.eq(ACT_PUNT_CPU),
+                    preason.eq(PUNT_ARP_ND),
+                ).Else(
+                    act.eq(peer_act),
+                    preason.eq(PUNT_NONE),
+                ),
+            ),
+        ]
+
+        # ---- S4 (c+7): registered decision ----
+        dec_fields = [out_vif, out_vrf, act, preason, rw_op, vlan_op, out_vlan, nh_id]
+        if tunnels:
+            dec_fields += [tun_id_s3, s3['beats']]
+        dec = _sreg(Cat(*dec_fields), 's4_dec')
+        s4_valid = _sreg(s3['valid'], 's4_valid', 1)
+        s4_early = _sreg(s3['early'], 's4_early', 1)
+        s4_pid = _sreg(pid, 's4_pid', 1)
+
+        # ---- per-port alignment (a+8) and merge into the ring metadata -> meta_in ----
+        for idx in range(2):
+            parser, pktbuf, sh, m = port_out[idx]
+            mine = s4_valid & (s4_pid == idx)
+            hold = Signal(len(dec), name=f'rtr_p{idx}_al_hold')
+            hold_v = Signal(name=f'rtr_p{idx}_al_hold_v')
+            self.sync.eth_xgmac += [
+                hold.eq(dec),
+                hold_v.eq(mine & s4_early),
+            ]
+            al = Signal(len(dec), name=f'rtr_p{idx}_al_dec')
+            al_valid = Signal(name=f'rtr_p{idx}_al_valid')
+            self.comb += [
+                al.eq(Mux(hold_v, hold, dec)),
+                al_valid.eq(hold_v | (mine & ~s4_early)),
+            ]
+            d = Record([('out_vif', 8), ('out_vrf', 4), ('act', 3), ('preason', 4), ('rw_op', 3),
+                        ('vlan_op', 2), ('out_vlan', 12), ('nh_id', 8)]
+                       + ([('tun', 4), ('beats', 8)] if tunnels else []))
+            assert len(d.raw_bits()) == len(dec)
+            self.comb += d.raw_bits().eq(al)
+            sh_valid, sh_act, sh_reason = sh[0], sh[1:4], sh[4:8]
+            final_meta = Record(packet_meta_layout())
+            self.comb += [
+                final_meta.raw_bits().eq(m.raw_bits()),
+                If(sh_valid,
+                    # 1-beat frame: no lookup; it reports a VIF miss
+                    final_meta.vif.eq(0),
+                    final_meta.vrf.eq(0),
+                    final_meta.action.eq(sh_act),
+                    final_meta.punt_reason.eq(sh_reason),
+                    final_meta.rw_op.eq(0),
+                    final_meta.vlan_op.eq(0),
+                    final_meta.out_vlan.eq(0),
+                    final_meta.nexthop_id.eq(0),
+                ).Else(
+                    final_meta.vif.eq(d.out_vif),
+                    final_meta.vrf.eq(d.out_vrf),
+                    final_meta.action.eq(d.act),
+                    final_meta.punt_reason.eq(d.preason),
+                    final_meta.rw_op.eq(d.rw_op),
+                    final_meta.vlan_op.eq(d.vlan_op),
+                    final_meta.out_vlan.eq(d.out_vlan),
+                    final_meta.nexthop_id.eq(d.nh_id),
                 ),
             ]
-            # ---- S4: registered decision overrides the ring metadata copy -> meta_in ----
-            dec = _reg(Cat(out_vif, out_vrf, act, preason, rw_op, vlan_op, out_vlan, nh_id), 's4_dec')
-            self.comb += [
-                policy_meta.raw_bits().eq(m.raw_bits()),
-                Cat(policy_meta.vif, policy_meta.vrf, policy_meta.action, policy_meta.punt_reason,
-                    policy_meta.rw_op, policy_meta.vlan_op, policy_meta.out_vlan,
-                    policy_meta.nexthop_id).eq(dec),
-            ]
             if tunnels:
-                s4_recirc = _reg(act == ACT_RECIRC, 's4_recirc', 1)
-                s4_tun = _reg(tun_id_s3, 's4_tun')
-                s4_beats = _reg(s3['beats'], 's4_beats')
-                final_meta = Record(packet_meta_layout())
+                recirc = Signal(name=f'rtr_p{idx}_al_recirc')
                 tun_grant = Signal(name=f'rtr_p{idx}_tun_grant')
                 self.comb += [
-                    final_meta.raw_bits().eq(policy_meta.raw_bits()),
-                    If(s4_recirc,
-                        final_meta.tun_id.eq(s4_tun),
+                    recirc.eq(al_valid & ~sh_valid & (d.act == ACT_RECIRC)),
+                    If(recirc,
+                        final_meta.tun_id.eq(d.tun),
                         If(~tun_grant, final_meta.action.eq(ACT_DROP)),
                     ),
                 ]
-                tun_s4.append((s4_recirc & pktbuf.commit_next, s4_beats, tun_grant))
-                self.sync.eth_xgmac += pktbuf.meta_in.raw_bits().eq(final_meta.raw_bits())
-            else:
-                self.sync.eth_xgmac += pktbuf.meta_in.raw_bits().eq(policy_meta.raw_bits())
+                tun_s4.append((recirc & pktbuf.commit_next, d.beats, tun_grant))
+            self.sync.eth_xgmac += pktbuf.meta_in.raw_bits().eq(final_meta.raw_bits())
 
         # ------------------------------------------------------------------
         # Tunnel queue reservation: each ACT_RECIRC frame reserves its beats and one
-        # descriptor as its descriptor is pushed; both pipes are judged together in one
-        # cycle (pipe 0 first). A frame that does not fit becomes ACT_DROP, so a slow
-        # engine never stalls a PacketBuffer head: arb_tun only waits for arbitration.
+        # descriptor as its descriptor is pushed; both ports are judged together in one
+        # cycle. A frame that does not fit becomes ACT_DROP, so a slow engine never stalls
+        # a PacketBuffer head: arb_tun only waits for arbitration.
         # ------------------------------------------------------------------
         self.tun_q_drops = Signal(32)
         self.tun_granted = Signal(32)
         if tunnels:
-            # Grants come from registered room flags computed from the counters' next
-            # values: room for two maximum frames (both pipes may be granted in one cycle)
-            # admits both, room for one admits pipe 0 first. This spends up to two maximum
-            # frames of queue slack but keeps the adders off the grant -> meta_in path.
+            # A grant needs only the registered room flag, and the counters see the grants
+            # (and the engine's pops) through one more register, so neither the adders nor
+            # the cross-port grant logic sit on one long path. The room flag used in cycle
+            # t counts grants up to t - 2; grants of t - 1 and t are unaccounted. A port
+            # commits at most one RECIRC frame every 2 cycles (RECIRC frames have >= 2
+            # beats), so those are at most two frames: room for two maximum frames admits
+            # any request. Lagging pops only make the flag conservative.
             MAXB = 99
             res_beats = Signal(max=tun.QUEUE_DEPTH + 1)
             res_frames = Signal(max=tun.QUEUE_FRAMES + 1)
             (w0, b0, g0), (w1, b1, g1) = tun_s4
-            room1 = Signal(reset=1)   # empty queue: room for both
-            room2 = Signal(reset=1)
+            room = Signal(reset=1)
+            gq0, gq1 = Signal(), Signal()
+            bq0, bq1 = Signal(len(b0)), Signal(len(b1))
+            pop_b_q = Signal(len(tun.pop_beat))
+            pop_l_q = Signal()
             res_beats_n = Signal(max=tun.QUEUE_DEPTH + 2 * MAXB + 1)
             res_frames_n = Signal(max=tun.QUEUE_FRAMES + 3)
             self.comb += [
-                g0.eq(w0 & room1),
-                g1.eq(w1 & Mux(g0, room2, room1)),
-                res_beats_n.eq(res_beats + Mux(g0, b0, 0) + Mux(g1, b1, 0) - tun.pop_beat),
-                res_frames_n.eq(res_frames + g0 + g1 - tun.pop_last),
+                g0.eq(w0 & room),
+                g1.eq(w1 & room),
+                res_beats_n.eq(res_beats + Mux(gq0, bq0, 0) + Mux(gq1, bq1, 0) - pop_b_q),
+            ]
+            # Frame count: the step is -1..+2, so the next value and its room compare are
+            # selected from candidates computed in parallel straight from the counter
+            # flop (constant compares, no carry chain in front of the room flag).
+            f_step = Cat(gq0 & gq1, gq0 ^ gq1, pop_l_q)   # [0]: +2, [1]: +1, [2]: -1
+            f_cands = {}
+            for k in (-1, 0, 1, 2):
+                f_cands[k] = ((res_frames - 1) if k < 0 else (res_frames + k),
+                              res_frames <= tun.QUEUE_FRAMES - 2 - k)
+            frames_room = Signal()
+            self.comb += [
+                Case(f_step, {
+                    0b000: [res_frames_n.eq(f_cands[0][0]), frames_room.eq(f_cands[0][1])],
+                    0b001: [res_frames_n.eq(f_cands[2][0]), frames_room.eq(f_cands[2][1])],
+                    0b010: [res_frames_n.eq(f_cands[1][0]), frames_room.eq(f_cands[1][1])],
+                    0b100: [res_frames_n.eq(f_cands[-1][0]), frames_room.eq(f_cands[-1][1])],
+                    0b101: [res_frames_n.eq(f_cands[1][0]), frames_room.eq(f_cands[1][1])],
+                    0b110: [res_frames_n.eq(f_cands[0][0]), frames_room.eq(f_cands[0][1])],
+                    'default': [res_frames_n.eq(f_cands[0][0]), frames_room.eq(f_cands[0][1])],
+                }),
             ]
             self.sync.eth_xgmac += [
+                gq0.eq(g0), gq1.eq(g1), bq0.eq(b0), bq1.eq(b1),
+                pop_b_q.eq(tun.pop_beat), pop_l_q.eq(tun.pop_last),
                 res_beats.eq(res_beats_n),
                 res_frames.eq(res_frames_n),
-                room1.eq((res_beats_n <= tun.QUEUE_DEPTH - MAXB) & (res_frames_n <= tun.QUEUE_FRAMES - 1)),
-                room2.eq((res_beats_n <= tun.QUEUE_DEPTH - 2 * MAXB) & (res_frames_n <= tun.QUEUE_FRAMES - 2)),
-                self.tun_granted.eq(self.tun_granted + g0 + g1),
+                room.eq((res_beats_n <= tun.QUEUE_DEPTH - 2 * MAXB) & frames_room),
+                self.tun_granted.eq(self.tun_granted + gq0 + gq1),
                 self.tun_q_drops.eq(self.tun_q_drops + (w0 & ~g0) + (w1 & ~g1)),
-            ]
-
-        # Shared LPM engine: in its slot a pipe presents its S1b request if one is waiting
-        # (it missed its slot while in S1a), otherwise its S1a request. The engine answers
-        # two cycles later (l3_route.LATENCY == 2: input register, match vectors, select).
-        assert l3_route.LATENCY == 2
-        rt_lk = l3_route.lookups[0]
-        rt_sel = Signal(len(rt_req[0][1]))
-        rt_res = Signal(9)
-        self.comb += [
-            rt_sel.eq(Mux(rt_slot,
-                          Mux(rt_req[1][2], rt_req[1][3], rt_req[1][1]),
-                          Mux(rt_req[0][2], rt_req[0][3], rt_req[0][1]))),
-            Cat(rt_lk.l3_type, rt_lk.vrf_id, rt_lk.dst_ip_v4, rt_lk.dst_ip_v6_hi64).eq(rt_sel),
-            rt_res.eq(Cat(rt_lk.hit, rt_lk.action, rt_lk.nexthop_id)),
-        ]
-        for p in range(2):
-            s1a_v, _, s1b_v, _ = rt_req[p]
-            mine = rt_slot if p else ~rt_slot
-            # Which request the engine took for this pipe two cycles ago: one now in S1d
-            # (served from S1b) or one now in S1c (served from S1a)
-            got_b = Signal(name=f'rtr_p{p}_rt_got_b')
-            got_a = Signal(name=f'rtr_p{p}_rt_got_a')
-            got_b2 = Signal(name=f'rtr_p{p}_rt_got_b2')
-            got_a2 = Signal(name=f'rtr_p{p}_rt_got_a2')
-            held = Signal(9, name=f'rtr_p{p}_rt_held')
-            self.sync.eth_xgmac += [
-                got_b.eq(mine & s1b_v),
-                got_a.eq(mine & s1a_v & ~s1b_v),
-                got_b2.eq(got_b),
-                got_a2.eq(got_a),
-                # A result for a request now in S1c waits one cycle in `held`
-                If(got_a2, held.eq(rt_res)),
-                # S2 is loaded at the end of the request's S1d cycle: straight from the
-                # engine if it was served from S1b, else from `held`
-                rt_s2[p].raw_bits().eq(Mux(got_b2, rt_res, held)),
             ]
 
         # ------------------------------------------------------------------
@@ -1109,7 +1214,7 @@ class RouterTop(LiteXModule):
             0x2C: pol_drops_sys[1],
             0x30: fence_sys[0],
             0x34: fence_sys[1],
-            0x38: Cat(vxlan_en_sys, l3tun_en_sys, encap_en_sys, Constant(0, 13), recirc_rate_sys),
+            0x38: Cat(Constant(0, 1), l3tun_en_sys, encap_en_sys, Constant(0, 13), recirc_rate_sys),
             0x3C: tun_fence_sys[0],
             0x40: cmd_op,
             0x44: cmd_addr,
@@ -1177,7 +1282,6 @@ class RouterTop(LiteXModule):
                         ),
                     ],
                     0x38: [
-                        vxlan_en_sys.eq(self.wdata[0]),
                         l3tun_en_sys.eq(self.wdata[1]),
                         encap_en_sys.eq(self.wdata[2]),
                         recirc_rate_sys.eq(self.wdata[16:25]),

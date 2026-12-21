@@ -15,7 +15,7 @@ GW5AST-138B C1/I0) with a clean, deeply pipelined 128-bit datapath:
   /S/ preamble insertion, /T/ termination, and >=12B inter-frame gap.
 """
 from functools import reduce
-from operator import xor
+from operator import or_, xor
 
 from migen import *
 from litex.gen import LiteXModule
@@ -929,6 +929,59 @@ class XGMAC128TX(LiteXModule):
         ]
 
 
+def mac128_packed_layout():
+    """mac128 beat as stored in FIFO memory: the 16-bit keep becomes the byte count - 1
+    of the beat (4 bits). With first/last added by the stream endpoint this is 135 bits,
+    four 36-bit BSRAM columns instead of five for the 147-bit full beat."""
+    return [
+        ("data", 128),
+        ("nb_m1", 4),
+        ("error", 1),
+    ]
+
+
+class Mac128PackedFIFO(LiteXModule):
+    """``fifo_cls`` (stream.SyncFIFO / AsyncFIFO) storing mac128 beats packed.
+
+    Stream contract: keep is all-ones on every beat but the last, and contiguous from
+    byte 0 with at least one byte on the last. Every mac128 producer in this design
+    (XGMAC128RX, the router egress, RouterDMA inject, the tunnel engine) meets it.
+    """
+    def __init__(self, fifo_cls, depth, **kwargs):
+        self.sink = stream.Endpoint(mac128_layout())
+        self.source = stream.Endpoint(mac128_layout())
+        self.submodules.fifo = fifo = fifo_cls(mac128_packed_layout(), depth, **kwargs)
+        if hasattr(fifo, 'level'):
+            self.level = fifo.level
+
+        nb_m1 = Signal(4)
+        keep = Signal(16)
+        # Highest kept byte of a contiguous keep: byte i is the top one when keep[i] is
+        # set and keep[i + 1] is not, so each nb_m1 bit is an OR of 8 such edges (two
+        # LUT levels instead of a 16-way compare on the TX/RX write path).
+        k = self.sink.keep
+        edge = [k[i] & ~k[i + 1] for i in range(15)] + [k[15]]
+        self.comb += [
+            *[nb_m1[b].eq(reduce(or_, [edge[i] for i in range(16) if (i >> b) & 1])) for b in range(4)],
+            fifo.sink.valid.eq(self.sink.valid),
+            self.sink.ready.eq(fifo.sink.ready),
+            fifo.sink.first.eq(self.sink.first),
+            fifo.sink.last.eq(self.sink.last),
+            fifo.sink.data.eq(self.sink.data),
+            fifo.sink.nb_m1.eq(nb_m1),
+            fifo.sink.error.eq(self.sink.error),
+
+            Case(fifo.source.nb_m1, {n: keep.eq((1 << (n + 1)) - 1) for n in range(16)}),
+            self.source.valid.eq(fifo.source.valid),
+            fifo.source.ready.eq(self.source.ready),
+            self.source.first.eq(fifo.source.first),
+            self.source.last.eq(fifo.source.last),
+            self.source.data.eq(fifo.source.data),
+            self.source.keep.eq(Mux(fifo.source.last, keep, 0xFFFF)),
+            self.source.error.eq(fifo.source.error),
+        ]
+
+
 class XGMAC128RxFrameFIFO(LiteXModule):
     """Elastic RX buffer behind the non-stallable XGMAC128RX output.
 
@@ -951,7 +1004,7 @@ class XGMAC128RxFrameFIFO(LiteXModule):
         self.dropped = Signal()     # pulses on the first beat of a dropped frame
         self.truncated = Signal()   # pulses on the truncating beat
 
-        self.submodules.fifo = fifo = stream.SyncFIFO(mac128_layout(), depth, buffered=True)
+        self.submodules.fifo = fifo = Mac128PackedFIFO(stream.SyncFIFO, depth, buffered=True)
         in_frame = Signal()
         dropping = Signal()
         start = Signal()
@@ -1001,7 +1054,7 @@ class XGMAC128TxFrameFIFO(LiteXModule):
         self.sink = stream.Endpoint(mac128_layout())
         self.source = stream.Endpoint(mac128_layout())
 
-        self.submodules.fifo = fifo = stream.SyncFIFO(mac128_layout(), depth, buffered=True)
+        self.submodules.fifo = fifo = Mac128PackedFIFO(stream.SyncFIFO, depth, buffered=True)
         frames = Signal(max=depth + 2)
         in_frame = Signal()
         in_last = Signal()

@@ -36,8 +36,6 @@ from gateware.machines.mega138k_ae350.peripherals.router.layout import (
     TABLE_MY_MAC,
     TABLE_NEXTHOP,
     TABLE_VIF,
-    VLAN_OP_NONE,
-    VLAN_OP_SWAP,
 )
 from gateware.machines.mega138k_ae350.peripherals.router.l3_route import ROUTE_FWD_NH, ROUTE_LOCAL_CPU
 from gateware.machines.mega138k_ae350.peripherals.router.router_top import RouterTop
@@ -173,15 +171,19 @@ class TestRouterPhase2(unittest.TestCase):
             # VIF 1: port=0, untagged, vif=2, vrf=0, l3_en=1, mtu=1518
             vif1_d0 = 1 | (0 << 1) | (0 << 2) | (0 << 4) | (2 << 16) | (0 << 24) | (1 << 28)
             yield from tbl_write(TABLE_VIF, 1, vif1_d0, 1518)
+            # Output interfaces on SFP1: VIF 4 tagged VID 20 with L3 MTU 128 (to test the MTU
+            # punt too), VIF 5 untagged with MTU 1500
+            yield from tbl_write(TABLE_VIF, 4, 1 | (1 << 1) | (1 << 2) | (20 << 4) | (4 << 16) | (1 << 28), 128)
+            yield from tbl_write(TABLE_VIF, 5, 1 | (1 << 1) | (5 << 16) | (1 << 28), 1500)
 
-            # 3. Program Nexthop 1: out_port=1, VLAN_OP_SWAP -> VID=20, mtu=128 (to test MTU punt too!)
+            # 3. Program Nexthop 1: out VIF 4 (SFP1, VLAN 20, MTU 128)
             nh_d0 = int.from_bytes(nh_dmac[0:4], 'little')
             nh_d1 = int.from_bytes(nh_dmac[4:6] + nh_smac[0:2], 'little')
             nh_d2 = int.from_bytes(nh_smac[2:6], 'little')
-            nh1_d3 = 1 | (1 << 1) | (VLAN_OP_SWAP << 2) | (20 << 4) | (128 << 16)
+            nh1_d3 = 1 | (4 << 1)
             yield from tbl_write(TABLE_NEXTHOP, 1, nh_d0, nh_d1, nh_d2, nh1_d3)
-            # Nexthop 2: out_port=1, VLAN_OP_NONE, mtu=1500
-            nh2_d3 = 1 | (1 << 1) | (VLAN_OP_NONE << 2) | (0 << 4) | (1500 << 16)
+            # Nexthop 2: out VIF 5 (SFP1 untagged, MTU 1500)
+            nh2_d3 = 1 | (5 << 1)
             yield from tbl_write(TABLE_NEXTHOP, 2, int.from_bytes(nh2_dmac[0:4], 'little'),
                                  int.from_bytes(nh2_dmac[4:6] + nh2_smac[0:2], 'little'),
                                  int.from_bytes(nh2_smac[2:6], 'little'), nh2_d3)
@@ -198,6 +200,8 @@ class TestRouterPhase2(unittest.TestCase):
             # 2001:0db8:abcd:1234::/64 (vrf=0) -> Nexthop 1 (tagged IPv6, nonzero DstIP[79:64])
             v6b_meta = 1 | (ROUTE_FWD_NH << 1) | (0 << 4) | (1 << 8) | (64 << 16)
             yield from tbl_write(TABLE_L3_V6, 1, 0x20010DB8, 0xABCD1234, v6b_meta)
+            # 10.20.31.0/24 -> Nexthop 2 (untagged output: tagged ingress pops)
+            yield from tbl_write(TABLE_L3_V4, 3, 0x0A141F00, 0xFFFFFF00, 1 | (ROUTE_FWD_NH << 1) | (2 << 8))
 
             # 6. Enable RouterDMA RX ring (8 descriptors) for Punt verification
             tx_ring, rx_ring = 0x100000, 0x101000
@@ -245,12 +249,11 @@ class TestRouterPhase2(unittest.TestCase):
                     break
                 yield
 
-            # --- Case F: untagged ingress routed to a VLAN_OP_SWAP nexthop -> tag-state mismatch
-            # must go to the CPU (PUNT_LOCAL_CPU) instead of leaving untagged / leaking a VID ---
-            pkt_vmis = _build_ipv4_pkt(dmac=router_mac, dst_ip=0x0A141E28, ttl=64, payload=b'VLAN_MISMATCH')
+            # --- Case F: untagged ingress routed to the tagged VIF 4 -> VLAN 20 pushed (PCP 0) ---
+            pkt_vmis = _build_ipv4_pkt(dmac=router_mac, dst_ip=0x0A141E28, ttl=64, payload=b'VLAN_PUSH')
             yield from send_sfp(0, pkt_vmis)
             for _ in range(150):
-                if (yield from apb_read(0x9C)) >= 4:
+                if len(tx_captured[1]) >= 3:
                     break
                 yield
 
@@ -271,7 +274,7 @@ class TestRouterPhase2(unittest.TestCase):
             self.assertEqual(len(pkt_mtu_eq) - 18, 128)
             yield from send_sfp(0, pkt_mtu_eq)
             for _ in range(200):
-                if len(tx_captured[1]) >= 3 and (yield from apb_read(0x1C)) >= drops0 + 2:
+                if len(tx_captured[1]) >= 4 and (yield from apb_read(0x1C)) >= drops0 + 2:
                     break
                 yield
 
@@ -282,7 +285,15 @@ class TestRouterPhase2(unittest.TestCase):
             pkt_v6t = router_mac + b'\x66\x77\x88\x99\xaa\xbb' + struct.pack('!HHH', 0x8100, 10, 0x86DD) + ip6 + l4
             yield from send_sfp(0, pkt_v6t)
             for _ in range(200):
-                if len(tx_captured[1]) >= 4:
+                if len(tx_captured[1]) >= 5:
+                    break
+                yield
+            # --- Case P: tagged IPv4 routed to the untagged VIF 5 -> VLAN popped ---
+            pkt_pop = _build_ipv4_pkt(dmac=router_mac, vlan=0x600A, dst_ip=0x0A141F07, ttl=64,
+                                      payload=b'VLAN_POP' * 3)
+            yield from send_sfp(0, pkt_pop)
+            for _ in range(200):
+                if len(tx_captured[1]) >= 6:
                     break
                 yield
             # --- Case J: truncated IPv4 (Total Length > received bytes, valid checksum) -> dropped ---
@@ -298,7 +309,7 @@ class TestRouterPhase2(unittest.TestCase):
             # RouterDMA stages one punt at a time (a punt arriving while one is pending is
             # counted in RX_DROPS), so let the local punt land before the next one.
             for _ in range(300):
-                if (yield from apb_read(0x9C)) >= 5:
+                if (yield from apb_read(0x9C)) >= 4:
                     break
                 yield
             # --- Case L: untagged IPv6 Hop-by-Hop Jumbo Payload (Payload Length 0, declared 65536)
@@ -309,11 +320,11 @@ class TestRouterPhase2(unittest.TestCase):
             pkt_jumbo = router_mac + b'\x66\x77\x88\x99\xaa\xbb' + b'\x86\xdd' + ip6j + hbh + b'JUMBO_HBH'
             yield from send_sfp(0, pkt_jumbo)
             for _ in range(400):
-                if (yield from apb_read(0x9C)) >= 6 and (yield from apb_read(0x1C)) >= drops0 + 3:
+                if (yield from apb_read(0x9C)) >= 5 and (yield from apb_read(0x1C)) >= drops0 + 3:
                     break
                 yield
             self.assertEqual((yield from apb_read(0x1C)), drops0 + 3)
-            self.assertEqual((yield from apb_read(0x9C)), 6)
+            self.assertEqual((yield from apb_read(0x9C)), 5)
 
             # Drain fence: pipe 0 enqueued == retired once idle, and matches its RX OK count
             fence0 = yield from apb_read(0x30)
@@ -321,14 +332,31 @@ class TestRouterPhase2(unittest.TestCase):
             self.assertEqual(fence0 & 0xFFFF, (yield from apb_read(0x10)) & 0xFFFF)
 
             # Verify routed frames on SFP1
-            self.assertEqual(len(tx_captured[1]), 4)
-            out_v6t = tx_captured[1][3]
+            self.assertEqual(len(tx_captured[1]), 6)
+            out_v6t = tx_captured[1][4]
             self.assertEqual(out_v6t[0:12], nh_dmac + nh_smac)
             self.assertEqual(struct.unpack('!H', out_v6t[14:16])[0], 20)
             self.assertEqual(out_v6t[25], 63)
             self.assertEqual(out_v6t[26:], pkt_v6t[26:])
-            self.assertEqual(len(tx_captured[1][2]), len(pkt_mtu_eq))
-            self.assertEqual(tx_captured[1][2][26], 63)
+            self.assertEqual(len(tx_captured[1][3]), len(pkt_mtu_eq))
+            self.assertEqual(tx_captured[1][3][26], 63)
+            # Case F: VLAN 20 pushed after the MACs, the rest shifted by 4 bytes
+            out_push = tx_captured[1][2]
+            self.assertEqual(len(out_push), len(pkt_vmis) + 4)
+            self.assertEqual(out_push[0:12], nh_dmac + nh_smac)
+            self.assertEqual(out_push[12:16], bytes.fromhex('81000014'))
+            self.assertEqual(out_push[16:18], b'\x08\x00')
+            self.assertEqual(out_push[26], 63)
+            self.assertEqual(_ip_checksum(out_push[18:38]), 0)
+            self.assertEqual(out_push[38:], pkt_vmis[34:])
+            # Case P: tag removed
+            out_pop = tx_captured[1][5]
+            self.assertEqual(len(out_pop), len(pkt_pop) - 4)
+            self.assertEqual(out_pop[0:12], nh2_dmac + nh2_smac)
+            self.assertEqual(out_pop[12:14], b'\x08\x00')
+            self.assertEqual(out_pop[22], 63)
+            self.assertEqual(_ip_checksum(out_pop[14:34]), 0)
+            self.assertEqual(out_pop[34:], pkt_pop[38:])
             out_v4 = tx_captured[1][0]
             self.assertEqual(out_v4[0:6], nh_dmac)
             self.assertEqual(out_v4[6:12], nh_smac)
@@ -341,13 +369,13 @@ class TestRouterPhase2(unittest.TestCase):
             self.assertEqual(out_v6[6:12], nh2_smac)
             self.assertEqual(out_v6[21], 63)  # HopLimit decremented
 
-            # Verify 3 slow-path Punts in DDR3 RX ring
+            # Verify the slow-path punts in the DDR3 RX ring
             reasons = []
-            for i in range(6):
+            for i in range(5):
                 w0 = struct.unpack('<I', ddr_get_bytes(0x102000 + 0x800 * i, 4))[0]
                 reasons.append((w0 >> 8) & 0xF)
             self.assertEqual(reasons, [PUNT_TTL_EXPIRED, PUNT_MTU_EXCEEDED, PUNT_L3_MISS, PUNT_LOCAL_CPU,
-                                       PUNT_LOCAL_CPU, PUNT_LOCAL_CPU])
+                                       PUNT_LOCAL_CPU])
 
             # --- Case M: both pipes routing concurrently through the shared LPM engine ---
             # Pipe 1 (untagged VIF, vrf 0): 10.99.0.0/16 -> NH3 (out SFP0, distinct MACs).
@@ -360,7 +388,7 @@ class TestRouterPhase2(unittest.TestCase):
             yield from tbl_write(TABLE_NEXTHOP, 3, int.from_bytes(nh3_dmac[0:4], 'little'),
                                  int.from_bytes(nh3_dmac[4:6] + nh3_smac[0:2], 'little'),
                                  int.from_bytes(nh3_smac[2:6], 'little'),
-                                 1 | (0 << 1) | (VLAN_OP_NONE << 2) | (1500 << 16))
+                                 1 | (1 << 1))   # out VIF 1: SFP0 untagged
             yield from tbl_write(TABLE_L3_V4, 2, 0x0A630000, 0xFFFF0000, 1 | (ROUTE_FWD_NH << 1) | (3 << 8))
             yield from apb_write(0x08, MODE_L3_ROUTE | (MODE_L3_ROUTE << 4))
             for _ in range(40):
