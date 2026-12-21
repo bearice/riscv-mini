@@ -59,11 +59,8 @@ from gateware.machines.mega138k_ae350.peripherals.router.layout import (
     packet_meta_layout,
     unpack_dma_header,
 )
-from gateware.machines.mega138k_ae350.peripherals.router.l3_route import (
-    L3RouteTable,
-    ROUTE_DROP,
-    ROUTE_LOCAL_CPU,
-)
+from gateware.machines.mega138k_ae350.peripherals.router.layout import ROUTE_DROP, ROUTE_LOCAL_CPU
+from gateware.machines.mega138k_ae350.peripherals.router.hash_lpm import HashLPM
 from gateware.machines.mega138k_ae350.peripherals.router.nexthop_table import NexthopTable
 from gateware.machines.mega138k_ae350.peripherals.router.parser import PacketParser
 from gateware.machines.mega138k_ae350.peripherals.router.pkt_buffer import PacketBuffer
@@ -159,7 +156,9 @@ class RouterTop(LiteXModule):
     # Caps: [7:0]=ports(2), [15:8]=pktbuf_kb(8), [23:16]=dma_hdr_bytes(16), [24]=dma_present(1)
     CAPS_VALUE = (1 << 24) | (16 << 16) | (8 << 8) | 2
     # Registered classification/lookup stages between parser meta and PacketBuffer commit
-    POLICY_STAGES = 10
+    # 10 with the old 2-cycle TCAM; the hash LPM adds HashLPM.LATENCY - 2 stages
+    LPM_EXTRA = HashLPM.LATENCY - 2
+    POLICY_STAGES = 10 + LPM_EXTRA
     # PacketBuffer commits the cycle after the last beat; the parser's meta arrives
     # PacketParser.LATENCY cycles after it, so the commit waits for both.
     COMMIT_DELAY = POLICY_STAGES + PacketParser.LATENCY - 1
@@ -250,7 +249,7 @@ class RouterTop(LiteXModule):
 
         tbl_req_cdc = ResetInserter(['sys'])(
             crossing(
-                [('op', 8), ('addr', 32), ('data0', 32), ('data1', 32), ('data2', 32), ('data3', 32)],
+                [('op', 8), ('addr', 32), ('data0', 32), ('data1', 32), ('data2', 32), ('data3', 32), ('data4', 32)],
                 'sys', 'eth_xgmac', name='rtr_tbl_req', depth=2,
             )
         )
@@ -269,9 +268,9 @@ class RouterTop(LiteXModule):
         # ------------------------------------------------------------------
         self.submodules.vif_table = vif_table = ClockDomainsRenamer('eth_xgmac')(VIFTable(n_entries=16, n_pipes=2))
         # One LPM engine shared by both pipes in alternating eth_xgmac cycles (see the
-        # per-pipe policy stages below); the TCAM compares dominate Phase 2 logic.
-        self.submodules.l3_route = l3_route = ClockDomainsRenamer('eth_xgmac')(L3RouteTable(n_v4=32, n_v6=16, n_pipes=1))
-        self.submodules.nexthop = nexthop = ClockDomainsRenamer('eth_xgmac')(NexthopTable(n_entries=64, n_ingress=1))
+        # per-pipe policy stages below): block-RAM hash classes + small TCAMs (hash_lpm.py).
+        self.submodules.l3_route = l3_route = ClockDomainsRenamer('eth_xgmac')(HashLPM())
+        self.submodules.nexthop = nexthop = ClockDomainsRenamer('eth_xgmac')(NexthopTable(n_entries=256, n_ingress=1))
         if tunnels:
             self.submodules.tun_cam = tun_cam = ClockDomainsRenamer('eth_xgmac')(TunnelCAM(n_entries=8, n_pipes=1))
 
@@ -310,23 +309,19 @@ class RouterTop(LiteXModule):
             vif_table.my_mac_wr_en.eq(req_fire & req_wr & (req_tid == TABLE_MY_MAC)),
             vif_table.my_mac_wr_lo.eq(tbl_req_cdc.source.data0),
             vif_table.my_mac_wr_hi.eq(tbl_req_cdc.source.data1[:16]),
-            l3_route.v4_wr_en.eq(req_fire & req_wr & (req_tid == TABLE_L3_V4)),
-            l3_route.v4_wr_idx.eq(tbl_req_cdc.source.addr[:5]),
-            l3_route.v4_wr_prefix.eq(tbl_req_cdc.source.data0),
-            l3_route.v4_wr_mask.eq(tbl_req_cdc.source.data1),
-            l3_route.v4_wr_meta.eq(tbl_req_cdc.source.data2),
-            l3_route.v6_wr_en.eq(req_fire & req_wr & (req_tid == TABLE_L3_V6)),
-            l3_route.v6_wr_idx.eq(tbl_req_cdc.source.addr[:4]),
-            l3_route.v6_wr_prefix_hi.eq(tbl_req_cdc.source.data0),
-            l3_route.v6_wr_prefix_lo.eq(tbl_req_cdc.source.data1),
-            l3_route.v6_wr_meta.eq(tbl_req_cdc.source.data2),
+            l3_route.wr_en.eq(req_fire & req_wr & ((req_tid == TABLE_L3_V4) | (req_tid == TABLE_L3_V6))),
+            l3_route.wr_v6.eq(req_tid == TABLE_L3_V6),
+            l3_route.wr_addr.eq(tbl_req_cdc.source.addr[:16]),
+            l3_route.wr_data.eq(Cat(tbl_req_cdc.source.data0, tbl_req_cdc.source.data1,
+                                    tbl_req_cdc.source.data2, tbl_req_cdc.source.data3,
+                                    tbl_req_cdc.source.data4)),
             *([tun_cam.wr_en.eq(req_fire & req_wr & (req_tid == TABLE_TUN)),
                tun_cam.wr_idx.eq(tbl_req_cdc.source.addr[:3]),
                tun_cam.wr_data0.eq(tbl_req_cdc.source.data0),
                tun_cam.wr_data1.eq(tbl_req_cdc.source.data1),
                tun_cam.wr_data2.eq(tbl_req_cdc.source.data2)] if tunnels else []),
             nexthop.wr_en.eq(req_fire & req_wr & (req_tid == TABLE_NEXTHOP)),
-            nexthop.wr_idx.eq(tbl_req_cdc.source.addr[:6]),
+            nexthop.wr_idx.eq(tbl_req_cdc.source.addr[:8]),
             nexthop.wr_data0.eq(tbl_req_cdc.source.data0),
             nexthop.wr_data1.eq(tbl_req_cdc.source.data1),
             nexthop.wr_data2.eq(tbl_req_cdc.source.data2),
@@ -428,7 +423,17 @@ class RouterTop(LiteXModule):
                 ),
             ]
         else:
-            self.comb += self.sfp_rx[1].connect(p1_reg.sink)
+            # Keep the frame-locked arbiter (one live source) for its 1-cycle frame gap:
+            # the hash LPM needs a port's requests >= 4 cycles apart, i.e. a gap after
+            # 3-beat frames (see the policy pipeline below).
+            p1_arb = ClockDomainsRenamer('eth_xgmac')(_FrameArbiter(2))
+            self.submodules.p1_arb = p1_arb
+            self.comb += [
+                self.sfp_rx[1].connect(p1_arb.sinks[0]),
+                p1_arb.reqs[0].eq(self.sfp_rx[1].valid),
+                p1_arb.reqs[1].eq(0),
+                p1_arb.source.connect(p1_reg.sink),
+            ]
 
         # ------------------------------------------------------------------
         # eth_xgmac domain: per-port ingress (Parser + PktBuf) and one shared policy
@@ -438,22 +443,25 @@ class RouterTop(LiteXModule):
         # the LPM needs) and metadata ring. The classification itself runs once: the
         # ports take turns in alternate cycles (slot 0 = port 0, slot 1 = port 1).
         #
-        #   a-1  parser meta_valid; S1a snapshot loads (frames of >= 2 beats only)
+        #   a-1  parser meta_valid; S1a snapshot loads (frames of >= 3 beats only)
         #   c    selection (c = a in the port's slot, else a + 1); LPM and tunnel CAM
         #        keys presented
         #   c+1  X:   selected request registered (tunnel CAM VRF)
-        #   c+3  S2:  LPM result registered; nexthop metadata BSRAM read issued
-        #   c+4  S2b: nexthop BSRAM output registered
-        #   c+5  S2c: output-VIF muxes / MTU compare
-        #   c+6  S3:  every decision input is a flop
-        #   c+7  S4:  registered decision
-        #   a+8  per-port alignment: a request selected at c = a waits one cycle, so
-        #        every result reaches meta_in at the same age (POLICY_STAGES)
+        #   c+L+1 S2: LPM result registered (L = HashLPM.LATENCY = 8); nexthop metadata
+        #             BSRAM read issued
+        #   +1   S2b: nexthop BSRAM output registered
+        #   +2   S2c: output-VIF muxes / MTU compare
+        #   +3   S3:  every decision input is a flop
+        #   +4   S4:  registered decision
+        #   a+POLICY_STAGES-2 per-port alignment: a request selected at c = a waits one
+        #        cycle, so every result reaches meta_in at the same age (POLICY_STAGES)
         #
-        # A port's requests are >= 2 cycles apart (frames of >= 2 beats), so each one is
-        # selected within one cycle and its S1a snapshot is never overwritten while it
-        # waits. 1-beat frames (<= 16 bytes: CPU TX before XGMAC padding, runts) bypass
-        # the shared pipeline with a decision that needs no lookup.
+        # A port's requests are >= 4 cycles apart (frames of >= 3 beats plus the ingress
+        # arbiter's 1-cycle frame gap), which the hash LPM's block-RAM read schedule needs
+        # (hash_lpm.py); each request is selected within one cycle and its S1a snapshot
+        # is never overwritten while it waits. Frames of <= 2 beats (<= 32 bytes: CPU TX
+        # before XGMAC padding, runts; too short for an IP header) bypass the shared
+        # pipeline with a decision that needs no lookup.
         # ------------------------------------------------------------------
         self.parsers = []
         self.pkt_bufs = []
@@ -523,7 +531,7 @@ class RouterTop(LiteXModule):
                 vif_lk.vlan_id.eq(Mux(from_recirc, parser.meta.tun_id, parser.meta.vlan_id)),
             ]
             short_frame = Signal(name=f'rtr_p{idx}_short_frame')
-            self.comb += short_frame.eq(parser.meta.pkt_len <= 16)
+            self.comb += short_frame.eq(parser.meta.pkt_len <= 32)
             bcast_arp = (parser.meta.l3_type == L3_ARP) | parser.dst_is_bcast
             mcast = parser.dst_mac[0]   # group bit of the first DMAC byte (incl. IPv6 ND 33:33:..)
             mymac = parser.dst_mac == vif_table.my_mac
@@ -550,6 +558,7 @@ class RouterTop(LiteXModule):
                 ('in_port', parser.meta.in_port),
                 ('dst_ip', parser.flow.dst_ip),
                 ('v6hi', parser.dst_ip_v6_hi64),
+                ('v6mid', parser.dst_ip_v6_mid32),
                 ('cpu_port', p0_cpu_out_port_reg if idx == 0 else Constant(0, 2)),
             ]
             if tunnels:
@@ -625,13 +634,13 @@ class RouterTop(LiteXModule):
             # address presented one cycle earlier points at the slot written
             # POLICY_STAGES - 1 cycles before now. The ring is deeper than that age so a
             # slot is never rewritten on its read edge.
-            meta_dl_depth = 16
+            meta_dl_depth = 32
             assert self.POLICY_STAGES - 1 < meta_dl_depth
             meta_dl = Memory(len(parser.meta.raw_bits()), meta_dl_depth, name=f'rtr_p{idx}_meta_dl')
             meta_dl_w = meta_dl.get_port(write_capable=True, clock_domain='eth_xgmac')
             meta_dl_r = meta_dl.get_port(async_read=False, clock_domain='eth_xgmac')
             self.specials += meta_dl, meta_dl_w, meta_dl_r
-            meta_dl_ptr = Signal(4, name=f'rtr_p{idx}_meta_dl_ptr')
+            meta_dl_ptr = Signal(5, name=f'rtr_p{idx}_meta_dl_ptr')
             self.sync.eth_xgmac += meta_dl_ptr.eq(meta_dl_ptr + 1)
             m = Record(packet_meta_layout())
             self.comb += [
@@ -650,7 +659,7 @@ class RouterTop(LiteXModule):
         take = [~slot & req_bundles[0][0], slot & req_bundles[1][0]]
         for p in range(2):
             pend, first, _ = req_bundles[p]
-            self.sync.eth_xgmac += If(port_out[p][0].meta_valid & ~(port_out[p][0].meta.pkt_len <= 16),
+            self.sync.eth_xgmac += If(port_out[p][0].meta_valid & ~(port_out[p][0].meta.pkt_len <= 32),
                 pend.eq(1),
             ).Elif(take[p],
                 pend.eq(0),
@@ -664,11 +673,16 @@ class RouterTop(LiteXModule):
             *[sel[n].eq(Mux(slot, req_bundles[1][2][n], req_bundles[0][2][n])) for n in names],
         ]
 
-        # LPM key presented at selection; result two cycles later (LATENCY 2)
-        assert l3_route.LATENCY == 2
+        # LPM key presented at selection; result HashLPM.LATENCY cycles later
         rt_lk = l3_route.lookups[0]
-        self.comb += Cat(rt_lk.l3_type, rt_lk.vrf_id, rt_lk.dst_ip_v4, rt_lk.dst_ip_v6_hi64).eq(
-            Cat(sel['l3_type'], sel['vrf'], sel['dst_ip'], sel['v6hi']))
+        self.comb += [
+            rt_lk.valid.eq(sel_valid),
+            rt_lk.l3_type.eq(sel['l3_type']),
+            rt_lk.vrf_id.eq(sel['vrf']),
+            rt_lk.dst_ip_v4.eq(sel['dst_ip']),
+            # flow.dst_ip of an IPv6 frame is DstIP[31:0]
+            rt_lk.dst_ip_v6.eq(Cat(sel['dst_ip'], sel['v6mid'], sel['v6hi'])),
+        ]
 
         # ---- X (c+1): the selected request; only what later stages use is kept ----
         carry_names = ['bcast_arp', 'mcast', 'mymac', 'hdr_ok', 'slow', 'ip_len', 'vif_hit',
@@ -682,7 +696,7 @@ class RouterTop(LiteXModule):
 
         if tunnels:
             # IPIP/GRE tunnel CAM: address/kind/key registered at selection, VRF folded in
-            # from X; result flops at c+2, delayed to S3 (c+6)
+            # from X; result flops at c+2, delayed to S3
             tcam_lk = tun_cam.lookups[0]
             self.comb += [
                 tcam_lk.src.eq(sel['tun_src']),
@@ -692,16 +706,16 @@ class RouterTop(LiteXModule):
                 tcam_lk.key.eq(sel['tun_key']),
                 tcam_lk.vrf.eq(x['vrf']),
             ]
-            s3_tcam = _sdelay(Cat(tcam_lk.hit, tcam_lk.tun_id), 'tcam', 4)
+            s3_tcam = _sdelay(Cat(tcam_lk.hit, tcam_lk.tun_id), 'tcam', 4 + self.LPM_EXTRA)
 
-        # ---- X (c+1) -> S2b (c+4) -> S2c (c+5) -> S3 (c+6): decision inputs in flops ----
-        s2b = {n: _sdelay(v, f's2_{n}', 3) for n, v in x.items()}
+        # ---- X (c+1) -> S2b -> S2c -> S3: decision inputs in flops ----
+        s2b = {n: _sdelay(v, f's2_{n}', 3 + self.LPM_EXTRA) for n, v in x.items()}
         s2c = {n: _sreg(v, f's2c_{n}') for n, v in s2b.items()}
         s3 = {n: _sreg(v, f's3_{n}') for n, v in s2c.items()}
 
-        # S2 (c+3): LPM result registered; nexthop ingress lookup (BSRAM, output at S2b)
+        # S2 (c+LATENCY+1): LPM result registered; nexthop ingress lookup (BSRAM, output at S2b)
         nh_lk = nexthop.ingress[0]
-        rt_s2 = Record([('hit', 1), ('action', 2), ('nh', 6)], name='rtr_sh_s2_rt')
+        rt_s2 = Record([('hit', 1), ('action', 2), ('nh', 8)], name='rtr_sh_s2_rt')
         self.sync.eth_xgmac += rt_s2.raw_bits().eq(Cat(rt_lk.hit, rt_lk.action, rt_lk.nexthop_id))
         self.comb += nh_lk.idx.eq(rt_s2.nh)
         rt_hit = _sdelay(rt_s2.hit, 'rt_hit', 3)
@@ -878,7 +892,7 @@ class RouterTop(LiteXModule):
             ),
         ]
 
-        # ---- S4 (c+7): registered decision ----
+        # ---- S4: registered decision ----
         dec_fields = [out_vif, out_vrf, act, preason, rw_op, vlan_op, out_vlan, nh_id]
         if tunnels:
             dec_fields += [tun_id_s3, s3['beats']]
@@ -913,7 +927,7 @@ class RouterTop(LiteXModule):
             self.comb += [
                 final_meta.raw_bits().eq(m.raw_bits()),
                 If(sh_valid,
-                    # 1-beat frame: no lookup; it reports a VIF miss
+                    # frame of <= 2 beats: no lookup; it reports a VIF miss
                     final_meta.vif.eq(0),
                     final_meta.vrf.eq(0),
                     final_meta.action.eq(sh_act),
@@ -1057,8 +1071,8 @@ class RouterTop(LiteXModule):
             self.rewriters.append(rw)
             nh_eg = nexthop.egress[idx]
             self.comb += [
-                nh_eg.idx0.eq(arb.metas[0].nexthop_id[:6]),
-                nh_eg.idx1.eq(arb.metas[1].nexthop_id[:6]),
+                nh_eg.idx0.eq(arb.metas[0].nexthop_id),
+                nh_eg.idx1.eq(arb.metas[1].nexthop_id),
                 nh_eg.sel.eq(arb.nh_sel),
                 arb.source.connect(rw.sink),
                 rw.meta.raw_bits().eq(arb.source_meta.raw_bits()),
@@ -1146,6 +1160,7 @@ class RouterTop(LiteXModule):
         cmd_data1 = Signal(32)
         cmd_data2 = Signal(32)
         cmd_data3 = Signal(32)
+        cmd_data4 = Signal(32)
         cmd_op = Signal(8)
         cmd_busy = Signal()
         cmd_done = Signal()
@@ -1162,6 +1177,7 @@ class RouterTop(LiteXModule):
             tbl_req_cdc.sink.data1.eq(cmd_data1),
             tbl_req_cdc.sink.data2.eq(cmd_data2),
             tbl_req_cdc.sink.data3.eq(cmd_data3),
+            tbl_req_cdc.sink.data4.eq(cmd_data4),
             tbl_resp_cdc.source.ready.eq(1),
         ]
         self.sync += [
@@ -1227,8 +1243,9 @@ class RouterTop(LiteXModule):
             0x60: tun_fence_sys[1],
             0x64: tun_q_drops_sys,
             0x68: tun_inner_drops_sys,
+            0x6C: cmd_data4,
         }
-        writable_offs = (0x08, 0x38, 0x40, 0x44, 0x48, 0x4C, 0x58, 0x5C)
+        writable_offs = (0x08, 0x38, 0x40, 0x44, 0x48, 0x4C, 0x58, 0x5C, 0x6C)
         core_read_hit = Signal()
         core_write_hit = Signal()
         core_ok = Signal()
@@ -1291,6 +1308,7 @@ class RouterTop(LiteXModule):
                     0x4C: cmd_data1.eq(self.wdata),
                     0x58: cmd_data2.eq(self.wdata),
                     0x5C: cmd_data3.eq(self.wdata),
+                    0x6C: cmd_data4.eq(self.wdata),
                 }),
             ),
         ]

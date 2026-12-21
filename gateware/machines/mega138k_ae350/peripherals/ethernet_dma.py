@@ -16,15 +16,15 @@ from gateware.machines.mega138k_ae350.sd_cdc import crossing
 
 
 class EthernetDDRPort(LiteXModule):
-    def __init__(self, name='eth'):
+    def __init__(self, name='eth', depth=4):
         self.ui=ui=DDR3UI()
         self.pending=Signal()
         # Named so synthesis constraints can target the 4-deep CDC queues. GW5AST
         # has no distributed RAM (SSRAM), so they stay in block RAM: as registers
         # they cost ~2.3k FFs per port.
         self.requests=q=crossing([('addr',32),('write',1),('data',256),('mask',32)],'sys','ddr',
-                                 name=f'{name}_ddr_req')
-        self.responses=r=crossing([('data',256)],'ddr','sys',name=f'{name}_ddr_resp')
+                                 name=f'{name}_ddr_req', depth=depth)
+        self.responses=r=crossing([('data',256)],'ddr','sys',name=f'{name}_ddr_resp', depth=depth)
         f=OneHotFSM(reset_state='IDLE');self.backend=ClockDomainsRenamer('ddr')(f)
         # The request stays at the CDC head (the block-RAM output register) until
         # the controller accepts it, and a registered one-shot pops it on the next

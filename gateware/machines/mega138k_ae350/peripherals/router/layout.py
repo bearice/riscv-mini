@@ -62,6 +62,11 @@ MODE_L3_ROUTE = 4      # Phase 2: VIF + IPv4/IPv6 LPM + Nexthop L3 wire-speed ro
 # APB Table Command table_id (CMD_OP[7:4])
 TABLE_SCRATCH = 0
 TABLE_VIF = 1
+# Route actions (hash LPM slot / TCAM action field)
+ROUTE_FWD_NH = 0
+ROUTE_LOCAL_CPU = 1
+ROUTE_DROP = 2
+
 TABLE_L3_V4 = 2
 TABLE_L3_V6 = 3
 TABLE_NEXTHOP = 4

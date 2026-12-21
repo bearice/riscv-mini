@@ -1,6 +1,6 @@
 """Adjacency / Nexthop Table (78.125 MHz, eth_xgmac domain).
 
-Stores up to 64 L3 adjacency entries (ARP/ND resolved next-hops):
+Stores up to 256 L3 adjacency entries (ARP/ND resolved next-hops):
   - valid (1b)
   - out_vif (4b): output interface, an entry index of the VIF table. The output
     port, tag state and VID, L3 MTU and (tunnel VIFs) encapsulation template all
@@ -11,7 +11,7 @@ Stores up to 64 L3 adjacency entries (ARP/ND resolved next-hops):
 The MACs are read at egress from two 96-bit BSRAM copies per egress rewriter;
 valid/out_vif at classification from a 32-bit BSRAM per pipe.
 
-Table Command Format (table_id = 0x4, addr = nexthop_id 0..63):
+Table Command Format (table_id = 0x4, addr = nexthop_id 0..255):
   data0 : dmac[31:0]
   data1 : dmac[47:32] | (smac[15:0] << 16)
   data2 : smac[47:16]
@@ -43,9 +43,12 @@ def nexthop_entry_layout():
 
 
 class NexthopTable(LiteXModule):
-    """64-entry adjacency table with independent ingress (meta) & egress (MAC) reads."""
+    """256-entry adjacency table with independent ingress (meta) & egress (MAC) reads.
 
-    def __init__(self, n_entries=64, n_ingress=2):
+    BSRAM contents survive reset: software clears every entry (valid = 0) before
+    enabling L3 forwarding, as it does for the hash LPM tables."""
+
+    def __init__(self, n_entries=256, n_ingress=2):
         addr_bits = (n_entries - 1).bit_length()
 
         # Write port (eth_xgmac domain, from APB table CDC)
@@ -82,16 +85,11 @@ class NexthopTable(LiteXModule):
         # Every read below therefore skips the physical read on a collision (re = 0) and
         # returns the complete word being written instead, so a lookup sees either the
         # whole old entry (write on a later edge) or the whole new one. The read index
-        # comes from registered packet-buffer metadata, so this compare is short. BSRAM contents also survive an eth_xgmac reset, so validity lives in a
-        # reset-cleared bitmap that is sampled together with the RAM word.
+        # comes from registered packet-buffer metadata, so this compare is short.
         wr_dmac = Cat(wr_data0, wr_data1[0:16])
         wr_smac = Cat(wr_data1[16:32], wr_data2)
         wr_mac_word = Cat(wr_dmac, wr_smac)
         wr_meta_word = wr_data3
-
-        valid_bits = Signal(n_entries)
-        self.sync += If(wr_en,
-            valid_bits.eq((valid_bits & ~(1 << wr_idx)) | (wr_data3[0] << wr_idx)))
 
         def bsram_read(name, width, wr_word, idx):
             mem = Memory(width, n_entries, name=name)
@@ -126,12 +124,9 @@ class NexthopTable(LiteXModule):
             ])
             self.ingress.append(lk)
             meta = bsram_read(f'rtr_nh_meta{i}', 32, wr_meta_word, lk.idx)
-            valid_q = Signal()
-            self.sync += valid_q.eq(Mux(wr_en & _eq(wr_idx, lk.idx),
-                                        wr_data3[0], (valid_bits >> lk.idx)[0]))
             self.comb += [
                 lk.out_vif.eq(meta[1:5]),
-                lk.valid.eq(valid_q),
+                lk.valid.eq(meta[0]),
             ]
 
         # 2 Egress MAC lookup ports (Rewriter 0 & Rewriter 1, 1-cycle synchronous read).

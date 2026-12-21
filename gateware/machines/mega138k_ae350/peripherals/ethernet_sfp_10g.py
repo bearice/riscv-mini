@@ -25,6 +25,7 @@ from litex.soc.interconnect import stream
 from gateware.machines.mega138k_ae350.peripherals.xgmac128 import (
     XGMAC128,
     XGMAC128RxFrameFIFO, XGMAC128TxFrameFIFO,
+    XGMAC128RxFrameFIFOAsync, XGMAC128TxFrameFIFOAsync,
     XGMIIGearbox64to128, XGMIIRxMonitor,
     mac128_layout,
 )
@@ -64,7 +65,11 @@ class EthernetSFP10G(LiteXModule):
 
     ID_VALUE = 0xAE350F02  # v2: Dual 10GBASE-R + 128-bit XGMAC128
 
-    def __init__(self, platform, sfp0_pads, sfp1_pads):
+    def __init__(self, platform, sfp0_pads, sfp1_pads, client_domain='eth_xgmac', client_locked=None):
+        """``client_domain``: clock domain of ``ext_rx`` / ``ext_tx``. When it is not
+        ``eth_xgmac``, the RX/TX frame FIFOs become dual-clock frame stores and the
+        loopback / cross-forward muxes run in the client domain; ``client_locked`` is
+        the client clock's PLL lock and holds both domains in reset with the MAC PLL."""
         # APB CSR interface (50 MHz sys domain)
         self.off = Signal(12)
         self.wdata = Signal(32)
@@ -113,7 +118,7 @@ class EthernetSFP10G(LiteXModule):
         xge_reset_async = Signal(name='xge_reset_async')
         xge_reset_async.attr.add(('syn_keep', 1))
         self.comb += [
-            xge_reset_async.eq(~xge_clk_lock),
+            xge_reset_async.eq(~xge_clk_lock | (~client_locked if client_locked is not None else 0)),
             self.cd_eth_xgmii.clk.eq(xge_clk),
             self.cd_eth_xgmac.clk.eq(xgmac_clk),
         ]
@@ -122,6 +127,8 @@ class EthernetSFP10G(LiteXModule):
             AsyncResetSynchronizer(self.cd_eth_xgmac, xge_reset_async),
         ]
         self.async_reset_nets = [xge_reset_async]
+        # Shared with the client domain's reset synchronizer (owned by the SoC).
+        self.reset_async = xge_reset_async
 
         # ---------------------------------------------------------------------
         # Per-Port Control Registers (sys domain)
@@ -227,10 +234,12 @@ class EthernetSFP10G(LiteXModule):
         # They are quasi-static, so one more register with a fanout cap lets
         # synthesis replicate them next to the muxes.
         cross_fwd_sync = Signal()
-        self.specials += MultiReg(cross_forward, cross_fwd_sync, 'eth_xgmac')
+        cd_client = client_domain
+        is_async = cd_client != 'eth_xgmac'
+        self.specials += MultiReg(cross_forward, cross_fwd_sync, cd_client)
         cross_fwd_mac = Signal()
         cross_fwd_mac.attr.add(('syn_maxfan', 16))
-        self.sync.eth_xgmac += cross_fwd_mac.eq(cross_fwd_sync)
+        getattr(self.sync, cd_client).__iadd__(cross_fwd_mac.eq(cross_fwd_sync))
 
         # External 128-bit AXI-Stream hooks for future router pipeline
         self.ext_tx = [stream.Endpoint(mac128_layout()) for _ in range(2)]
@@ -246,15 +255,22 @@ class EthernetSFP10G(LiteXModule):
             # combinational bypass) to cut the BSRAM DO path cleanly. 512 beats
             # (same 5 x 36-bit BSRAM columns as 256 at this width) absorb the
             # backlog a port builds while its pipe carries recirculated frames.
-            rx_fifo = ClockDomainsRenamer('eth_xgmac')(XGMAC128RxFrameFIFO(depth=512, reserve=128))
+            if is_async:
+                rx_fifo = XGMAC128RxFrameFIFOAsync(depth=512, reserve=128,
+                                                   wdomain='eth_xgmac', rdomain=cd_client)
+            else:
+                rx_fifo = ClockDomainsRenamer('eth_xgmac')(XGMAC128RxFrameFIFO(depth=512, reserve=128))
             # PipeValid + PipeReady: the consumer's ready (the router's ingress arbiter
             # lock) ends at a flop instead of running into the FIFO's read enable
-            rx_buf = ClockDomainsRenamer('eth_xgmac')(
+            rx_buf = ClockDomainsRenamer(cd_client)(
                 stream.Buffer(mac128_layout(), pipe_valid=True, pipe_ready=True)
             )
             # XGMII cannot pause inside a frame: every TX source (router, loopback,
             # cut-through cross_forward) goes through a frame store-and-forward FIFO
-            tx_fifo = ClockDomainsRenamer('eth_xgmac')(XGMAC128TxFrameFIFO(depth=256))
+            if is_async:
+                tx_fifo = XGMAC128TxFrameFIFOAsync(depth=256, wdomain=cd_client, rdomain='eth_xgmac')
+            else:
+                tx_fifo = ClockDomainsRenamer('eth_xgmac')(XGMAC128TxFrameFIFO(depth=256))
             # Registered stage so the FIFO's BSRAM output does not feed the MAC TX
             # keep popcount / padding decode directly
             tx_buf = ClockDomainsRenamer('eth_xgmac')(stream.PipeValid(mac128_layout()))
@@ -277,9 +293,9 @@ class EthernetSFP10G(LiteXModule):
                           mon.drop.eq(rx_fifo.dropped | rx_fifo.truncated)]
 
             loopback_sync = Signal()
-            self.specials += MultiReg(ctrl[idx][2], loopback_sync, 'eth_xgmac')
+            self.specials += MultiReg(ctrl[idx][2], loopback_sync, cd_client)
             loopback_mac[idx].attr.add(('syn_maxfan', 16))
-            self.sync.eth_xgmac += loopback_mac[idx].eq(loopback_sync)
+            getattr(self.sync, cd_client).__iadd__(loopback_mac[idx].eq(loopback_sync))
 
             self.comb += [
                 gb.rx64_d.eq(xgmii_rxd[idx]),

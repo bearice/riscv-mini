@@ -31,7 +31,8 @@ from gateware.machines.mega138k_ae350.peripherals.router.layout import (
     TABLE_ENCAP,
     TABLE_TUN,
 )
-from gateware.machines.mega138k_ae350.peripherals.router.l3_route import ROUTE_FWD_NH, ROUTE_LOCAL_CPU
+from gateware.machines.mega138k_ae350.peripherals.router.layout import ROUTE_FWD_NH, ROUTE_LOCAL_CPU
+from gateware.machines.mega138k_ae350.peripherals.router.lpm_model import RouteShadow
 from gateware.machines.mega138k_ae350.peripherals.router.router_top import RouterTop
 from tests.mega138k_ae350.test_router_phase1 import (
     _beats_to_bytes,
@@ -148,18 +149,29 @@ class TestRouterTunnel(unittest.TestCase):
             yield dut.selected.eq(0); yield
             return val
 
-        def tbl_write(table_id, idx, d0, d1=0, d2=0, d3=0):
+        def tbl_raw(table_id, idx, d0, d1=0, d2=0, d3=0, d4=0):
             yield from apb_write(0x44, idx)
             yield from apb_write(0x48, d0)
             yield from apb_write(0x4C, d1)
             yield from apb_write(0x58, d2)
             yield from apb_write(0x5C, d3)
+            yield from apb_write(0x6C, d4)
             yield from apb_write(0x40, (table_id << 4) | 1)
             for _ in range(40):
                 st = yield from apb_read(0x50)
                 if st & 2:
                     break
             self.assertTrue(st & 2, f'Table {table_id} write did not complete')
+
+        lpm_shadow = RouteShadow()
+
+        def tbl_write(table_id, idx, d0, d1=0, d2=0, d3=0):
+            # Old TCAM-style route writes go through the hash LPM route-set driver
+            if table_id in (TABLE_L3_V4, TABLE_L3_V6):
+                for sub, i, d in lpm_shadow.legacy_write(table_id == TABLE_L3_V6, idx, d0, d1, d2):
+                    yield from tbl_raw(table_id, (sub << 12) | i, *d)
+                return
+            yield from tbl_raw(table_id, idx, d0, d1, d2, d3)
 
         @passive
         def sfp_driver(port):

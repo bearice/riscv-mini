@@ -234,6 +234,41 @@ class TestRouterPhase1(unittest.TestCase):
         self.assertEqual(r3[3], L3_ARP)
         self.assertEqual(r3[12], 1)
 
+    def test_parser_ipv6_full_destination(self):
+        """hi64 + mid32 + flow.dst_ip give the whole 128-bit IPv6 destination, tagged or not."""
+        dst6 = bytes.fromhex('20010db8a1b2c3d4e5f60718293a4b5c')
+        l4 = struct.pack('!HHHH', 1000, 2000, 8 + 4, 0) + b'ABCD'
+        ip6 = struct.pack('!IHBB', 0x60000000, len(l4), 17, 64) + bytes(range(16)) + dst6
+        mac = b'\x00\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb'
+        frames = [mac + struct.pack('!H', 0x86DD) + ip6 + l4,
+                  mac + struct.pack('!HHH', 0x8100, 7, 0x86DD) + ip6 + l4]
+        want = int.from_bytes(dst6, 'big')
+        got = []
+        dut = PacketParser(port_id=0)
+
+        def gen():
+            yield dut.snoop_ready.eq(1)
+            for frame in frames:
+                for word, keep, first, last in _bytes_to_beats(frame):
+                    yield dut.snoop_valid.eq(1)
+                    yield dut.snoop_data.eq(word)
+                    yield dut.snoop_keep.eq(keep)
+                    yield dut.snoop_last.eq(int(last))
+                    yield
+                    if (yield dut.meta_valid):
+                        got.append(((yield dut.dst_ip_v6_hi64) << 64) | ((yield dut.dst_ip_v6_mid32) << 32)
+                                   | (yield dut.flow.dst_ip))
+                yield dut.snoop_valid.eq(0)
+                yield dut.snoop_last.eq(0)
+            for _ in range(PacketParser.LATENCY + 1):
+                yield
+                if (yield dut.meta_valid):
+                    got.append(((yield dut.dst_ip_v6_hi64) << 64) | ((yield dut.dst_ip_v6_mid32) << 32)
+                               | (yield dut.flow.dst_ip))
+
+        run_simulation(dut, gen())
+        self.assertEqual([hex(g) for g in got], [hex(want)] * 2)
+
     def test_pkt_buffer_abort_and_drop(self):
         dut = PacketBuffer(depth_beats=256, max_frame_beats=104, meta_depth=16)
         f_good1 = _build_ipv4_pkt(payload=b'GOOD_FRAME_ONE_1234567890')

@@ -18,6 +18,7 @@ from functools import reduce
 from operator import or_, xor
 
 from migen import *
+from migen.genlib.cdc import MultiReg
 from litex.gen import LiteXModule
 from litex.soc.interconnect import stream
 
@@ -146,19 +147,19 @@ class XGMIIGearbox64to128(LiteXModule):
         sync_fast = getattr(self.sync, xgmii_domain)
         sync_slow = getattr(self.sync, mac_domain)
 
-        slow_tog = Signal()
-        slow_tog.attr.add(("syn_preserve", 1))
-        sync_slow += slow_tog.eq(~slow_tog)
-
-        # 4 replicated REGISTERED phase detectors in the fast domain so
-        # slow_tog only drives 5 local FFs and each tx/rx bank is driven
-        # purely by a local fast-domain FF (closing 156.25 MHz with wide margin).
-        tog_d = Signal(name="gb_tog_d")
-        tog_d.attr.update({("syn_preserve", 1), ("syn_keep", 1)})
-        sync_fast += tog_d.eq(slow_tog)
-
+        # 4 replicated REGISTERED phase detectors in the fast domain, each with its
+        # own slow-domain toggle and fast-domain delayed copy, so every detector is a
+        # local 3-flop loop (the slow->fast hop is a half-period path: a shared toggle
+        # placed far from one bank failed it) and each tx/rx bank is driven purely by a
+        # local fast-domain FF. All toggles reset together, so the copies are equal.
         phase = [Signal(name=f"gb_phase_{k}", reset=1) for k in range(4)]
         for k in range(4):
+            slow_tog = Signal(name=f"gb_slow_tog_{k}")
+            slow_tog.attr.update({("syn_preserve", 1), ("syn_keep", 1)})
+            sync_slow += slow_tog.eq(~slow_tog)
+            tog_d = Signal(name=f"gb_tog_d_{k}")
+            tog_d.attr.update({("syn_preserve", 1), ("syn_keep", 1)})
+            sync_fast += tog_d.eq(slow_tog)
             phase[k].attr.update({("syn_preserve", 1), ("syn_keep", 1)})
             sync_fast += phase[k].eq(~(slow_tog ^ tog_d))
 
@@ -1098,6 +1099,175 @@ class XGMAC128TxFrameFIFO(LiteXModule):
             ),
         ]
 
+
+
+def _bin2gray(b):
+    return b ^ (b >> 1)
+
+
+def _gray2bin(module, g):
+    """Combinational Gray -> binary: bit i is the XOR of Gray bits i and above."""
+    n = len(g)
+    b = Signal(n)
+    module.comb += b.eq(Cat(*[reduce(xor, [g[j] for j in range(i, n)]) for i in range(n)]))
+    return b
+
+
+class Mac128AsyncFrameStore(LiteXModule):
+    """Dual-clock mac128 FIFO that publishes whole frames only.
+
+    The write side advances a *committed* pointer at a frame's last beat (or when
+    ``commit`` is pulsed); only the committed pointer crosses to the read side, so
+    the reader sees a frame once all of it is stored and then reads it back to back
+    at its own clock, whichever side is faster. Pointers cross as Gray codes through
+    two-flop synchronizers (one bit changes per step).
+
+    The write side has no backpressure of its own: ``sink.ready`` is 1 and the owner
+    must keep ``sink.valid`` low when ``level_w`` says the store is full. ``level_w``
+    is registered, counts every beat written up to the previous cycle, and is
+    conservative (the synchronized read pointer lags).
+
+    The read side registers nothing after the block RAM: ``source`` is the RAM output,
+    so a pipeline register follows it in this design (rx_buf / tx_buf).
+    """
+    def __init__(self, depth, wdomain, rdomain):
+        assert depth >= 8 and depth & (depth - 1) == 0
+        aw = log2_int(depth)
+        self.sink = stream.Endpoint(mac128_layout())
+        self.source = stream.Endpoint(mac128_layout())
+        self.commit = Signal()          # wdomain: publish everything written so far
+        self.level_w = Signal(aw + 1)   # wdomain
+
+        width = 128 + 4 + 1 + 1
+        mem = Memory(width, depth)
+        wp = mem.get_port(write_capable=True, clock_domain=wdomain)
+        rp = mem.get_port(has_re=True, clock_domain=rdomain)
+        self.specials += mem, wp, rp
+
+        # Write side
+        k = self.sink.keep
+        edge = [k[i] & ~k[i + 1] for i in range(15)] + [k[15]]
+        nb_m1 = Signal(4)
+        wr = Signal(aw + 1)
+        com = Signal(aw + 1)
+        com_g = Signal(aw + 1)
+        wr_next = Signal(aw + 1)
+        rd_g_w = Signal(aw + 1)
+        self.specials += MultiReg(rd_g_w_src := Signal(aw + 1), rd_g_w, wdomain)
+        rd_w = _gray2bin(self, rd_g_w)
+        self.comb += [
+            *[nb_m1[b].eq(reduce(or_, [edge[i] for i in range(16) if (i >> b) & 1])) for b in range(4)],
+            self.sink.ready.eq(1),
+            wp.adr.eq(wr[:aw]),
+            wp.dat_w.eq(Cat(self.sink.data, nb_m1, self.sink.error, self.sink.last)),
+            wp.we.eq(self.sink.valid),
+            wr_next.eq(wr + self.sink.valid),
+        ]
+        sync_w = getattr(self.sync, wdomain)
+        sync_w += [
+            wr.eq(wr_next),
+            If((self.sink.valid & self.sink.last) | self.commit, com.eq(wr_next)),
+            com_g.eq(_bin2gray(com)),
+            self.level_w.eq(wr_next - rd_w),
+        ]
+
+        # Read side
+        com_g_r = Signal(aw + 1)
+        self.specials += MultiReg(com_g, com_g_r, rdomain)
+        com_r_c = _gray2bin(self, com_g_r)
+        com_r = Signal(aw + 1)
+        rd = Signal(aw + 1)
+        ov = Signal()
+        adv = Signal()
+        sync_r = getattr(self.sync, rdomain)
+        self.comb += [
+            adv.eq((rd != com_r) & (~ov | self.source.ready)),
+            rp.adr.eq(rd[:aw]),
+            rp.re.eq(adv),
+        ]
+        sync_r += [
+            com_r.eq(com_r_c),
+            If(adv, rd.eq(rd + 1)),
+            If(adv, ov.eq(1)).Elif(self.source.ready, ov.eq(0)),
+            rd_g_w_src.eq(_bin2gray(Mux(adv, rd + 1, rd))),
+        ]
+        o_nb_m1 = rp.dat_r[128:132]
+        keep = Signal(16)
+        self.comb += [
+            Case(o_nb_m1, {n: keep.eq((1 << (n + 1)) - 1) for n in range(16)}),
+            self.source.valid.eq(ov),
+            self.source.data.eq(rp.dat_r[:128]),
+            self.source.error.eq(rp.dat_r[132]),
+            self.source.last.eq(rp.dat_r[133]),
+            self.source.keep.eq(Mux(self.source.last, keep, 0xFFFF)),
+        ]
+
+
+class XGMAC128RxFrameFIFOAsync(LiteXModule):
+    """XGMAC128RxFrameFIFO across clocks: written by the MAC in ``wdomain``, read by the
+    forwarding engine in ``rdomain``. Same per-frame admission and truncation rules;
+    frames are handed over store-and-forward (see Mac128AsyncFrameStore)."""
+    def __init__(self, depth=512, reserve=128, wdomain='eth_xgmac', rdomain='rtr'):
+        assert 2 < reserve < depth - 4
+        self.sink = stream.Endpoint(mac128_layout())
+        self.source = stream.Endpoint(mac128_layout())
+        self.dropped = Signal()
+        self.truncated = Signal()
+
+        self.submodules.store = store = Mac128AsyncFrameStore(depth, wdomain, rdomain)
+        in_frame = Signal()
+        dropping = Signal()
+        start = Signal()
+        admit = Signal()
+        accept = Signal()
+        truncate = Signal()
+        self.comb += [
+            self.sink.ready.eq(1),
+            start.eq(~in_frame),
+            admit.eq(store.level_w <= depth - 2 - reserve),
+            accept.eq(Mux(start, admit, ~dropping)),
+            truncate.eq(accept & ~self.sink.last & (store.level_w >= depth - 2)),
+            store.sink.valid.eq(self.sink.valid & accept),
+            store.sink.data.eq(self.sink.data),
+            store.sink.keep.eq(self.sink.keep),
+            store.sink.last.eq(self.sink.last | truncate),
+            store.sink.error.eq(self.sink.error | truncate),
+            store.source.connect(self.source),
+            self.dropped.eq(self.sink.valid & start & ~admit),
+            self.truncated.eq(self.sink.valid & truncate),
+        ]
+        getattr(self.sync, wdomain).__iadd__(If(self.sink.valid,
+            in_frame.eq(~self.sink.last),
+            If(start, dropping.eq(~admit)),
+            If(truncate, dropping.eq(1)),
+        ))
+
+
+class XGMAC128TxFrameFIFOAsync(LiteXModule):
+    """XGMAC128TxFrameFIFO across clocks: written by the forwarding engine in ``wdomain``,
+    read by the MAC in ``rdomain``. A frame is released only once its last beat is
+    stored (Mac128AsyncFrameStore), so the MAC reads it back to back. Frames longer
+    than ``depth - 8`` beats (never produced by this design) are published early,
+    i.e. cut through, instead of deadlocking."""
+    def __init__(self, depth=256, wdomain='rtr', rdomain='eth_xgmac'):
+        self.sink = stream.Endpoint(mac128_layout())
+        self.source = stream.Endpoint(mac128_layout())
+        self.submodules.store = store = Mac128AsyncFrameStore(depth, wdomain, rdomain)
+        # Registered write-ready, as in XGMAC128TxFrameFIFO: level_w (writes up to the
+        # previous cycle) <= depth - 3 leaves room for the write ready_r admits now.
+        ready_r = Signal()
+        near_full = Signal()
+        getattr(self.sync, wdomain).__iadd__([
+            ready_r.eq(store.level_w < depth - 2),
+            near_full.eq(store.level_w >= depth - 8),
+        ])
+        self.comb += [
+            self.sink.connect(store.sink, omit={'valid', 'ready'}),
+            store.sink.valid.eq(self.sink.valid & ready_r),
+            self.sink.ready.eq(ready_r),
+            store.commit.eq(near_full),
+            store.source.connect(self.source),
+        ]
 
 class XGMAC128(LiteXModule):
     """Complete 128-bit 10GBASE-R MAC (TX + RX) running in a single 78.125 MHz domain."""

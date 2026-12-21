@@ -37,7 +37,8 @@ from gateware.machines.mega138k_ae350.peripherals.router.layout import (
     TABLE_NEXTHOP,
     TABLE_VIF,
 )
-from gateware.machines.mega138k_ae350.peripherals.router.l3_route import ROUTE_FWD_NH, ROUTE_LOCAL_CPU
+from gateware.machines.mega138k_ae350.peripherals.router.layout import ROUTE_FWD_NH, ROUTE_LOCAL_CPU
+from gateware.machines.mega138k_ae350.peripherals.router.lpm_model import RouteShadow
 from gateware.machines.mega138k_ae350.peripherals.router.router_top import RouterTop
 from tests.mega138k_ae350.test_router_phase1 import (
     _beats_to_bytes,
@@ -85,12 +86,13 @@ class TestRouterPhase2(unittest.TestCase):
             yield dut.selected.eq(0); yield
             return val
 
-        def tbl_write(table_id, idx, d0, d1=0, d2=0, d3=0):
+        def tbl_raw(table_id, idx, d0, d1=0, d2=0, d3=0, d4=0):
             yield from apb_write(0x44, idx)
             yield from apb_write(0x48, d0)
             yield from apb_write(0x4C, d1)
             yield from apb_write(0x58, d2)
             yield from apb_write(0x5C, d3)
+            yield from apb_write(0x6C, d4)
             yield from apb_write(0x40, (table_id << 4) | 1)
             for _ in range(40):
                 st = yield from apb_read(0x50)
@@ -98,6 +100,16 @@ class TestRouterPhase2(unittest.TestCase):
                     break
             self.assertTrue(st & 2, f'Table {table_id} write did not complete')
             self.assertEqual((st >> 8) & 0xFF, 0)
+
+        lpm_shadow = RouteShadow()
+
+        def tbl_write(table_id, idx, d0, d1=0, d2=0, d3=0):
+            # Old TCAM-style route writes go through the hash LPM route-set driver
+            if table_id in (TABLE_L3_V4, TABLE_L3_V6):
+                for sub, i, d in lpm_shadow.legacy_write(table_id == TABLE_L3_V6, idx, d0, d1, d2):
+                    yield from tbl_raw(table_id, (sub << 12) | i, *d)
+                return
+            yield from tbl_raw(table_id, idx, d0, d1, d2, d3)
 
         done = [False]
         tx_queues = [[], []]
@@ -434,85 +446,84 @@ class TestRouterPhase2(unittest.TestCase):
         )
 
 
-class TestL3RouteTable(unittest.TestCase):
+class TestLPMTcam(unittest.TestCase):
+    """The hash LPM's small TCAM (routes the hash classes cannot hold) keeps the old
+    TCAM's write rule: a row rewritten on the match edge answers with its old content."""
+
+    @staticmethod
+    def _dut():
+        from gateware.machines.mega138k_ae350.peripherals.router.hash_lpm import HashLPM
+        return HashLPM()
+
+    @staticmethod
+    def _cmd(dut, sub, idx, data):
+        yield dut.wr_en.eq(1)
+        yield dut.wr_v6.eq(0)
+        yield dut.wr_addr.eq((sub << 12) | idx)
+        yield dut.wr_data.eq(sum(w << (32 * k) for k, w in enumerate(data)))
+        yield
+        yield dut.wr_en.eq(0)
+
+    def _tcam(self, dut, idx, pfx, plen, meta):
+        from gateware.machines.mega138k_ae350.peripherals.router.lpm_model import SUB_TCAM, prefix_mask
+        yield from self._cmd(dut, SUB_TCAM, idx, [pfx, 0, meta | (plen << 16), prefix_mask(32, plen)])
+
+    def _enable(self, dut):
+        from gateware.machines.mega138k_ae350.peripherals.router.lpm_model import SUB_CONFIG, config_data0
+        yield from self._cmd(dut, SUB_CONFIG, 0, [config_data0(1, 32, 24)])
+
     def test_write_coincident_with_lookup_never_tears(self):
         """A row rewritten on the match-capture edge must not pair its old match with
-        its new action/nexthop: the lookup sees the row as invalid for that cycle."""
-        from gateware.machines.mega138k_ae350.peripherals.router.l3_route import L3RouteTable, ROUTE_DROP
-        from gateware.machines.mega138k_ae350.peripherals.router.layout import L3_IPV4
-        dut = L3RouteTable(n_v4=4, n_v6=2, n_pipes=1)
+        its new action/nexthop."""
+        from gateware.machines.mega138k_ae350.peripherals.router.layout import L3_IPV4, ROUTE_DROP
+        dut = self._dut()
         lk = dut.lookups[0]
         seen = []
 
         def gen():
-            # Row 0: 10.0.0.0/8 -> DROP
-            yield dut.v4_wr_idx.eq(0)
-            yield dut.v4_wr_prefix.eq(0x0A000000)
-            yield dut.v4_wr_mask.eq(0xFF000000)
-            yield dut.v4_wr_meta.eq(1 | (ROUTE_DROP << 1))
-            yield dut.v4_wr_en.eq(1)
-            yield
-            yield dut.v4_wr_en.eq(0)
+            yield from self._enable(dut)
+            yield from self._tcam(dut, 0, 0x0A000000, 8, 1 | (ROUTE_DROP << 1))     # 10/8 -> DROP
             yield lk.l3_type.eq(L3_IPV4)
             yield lk.vrf_id.eq(0)
             yield lk.dst_ip_v4.eq(0x0A010101)
-            yield
-            yield
-            yield   # LATENCY == 2: request register, match vectors, select
+            for _ in range(dut.LATENCY + 2):
+                yield
             seen.append(((yield lk.hit), (yield lk.action), (yield lk.nexthop_id)))
-            # Rewrite row 0 to 192.168.0.0/16 -> FWD NH9 on the same edge a lookup of
-            # 10.1.1.1 is captured
-            yield dut.v4_wr_prefix.eq(0xC0A80000)
-            yield dut.v4_wr_mask.eq(0xFFFF0000)
-            yield dut.v4_wr_meta.eq(1 | (ROUTE_FWD_NH << 1) | (9 << 8))
-            yield dut.v4_wr_en.eq(1)
-            yield
-            yield dut.v4_wr_en.eq(0)
-            for _ in range(3 + dut.WR_LATENCY):
+            # Rewrite row 0 to 192.168.0.0/16 -> FWD NH9 while 10.1.1.1 keeps being looked up
+            yield from self._tcam(dut, 0, 0xC0A80000, 16, 1 | (ROUTE_FWD_NH << 1) | (9 << 8))
+            for _ in range(dut.LATENCY + dut.WR_LATENCY + 4):
                 seen.append(((yield lk.hit), (yield lk.action), (yield lk.nexthop_id)))
                 yield
 
         run_simulation(dut, gen())
         self.assertEqual(seen[0], (1, ROUTE_DROP, 0))
-        # Every sample is the old row (DROP) or the new state (miss); the torn mix
-        # (old 10/8 match + new FWD NH9) must never appear.
         for sample in seen[1:]:
             self.assertTrue(sample == (1, ROUTE_DROP, 0) or sample[0] == 0, sample)
         self.assertEqual(seen[-1][0], 0)   # 10.1.1.1 no longer matches the new row
 
     def test_rewrite_of_winning_row_never_exposes_lower_priority_route(self):
-        """Rewriting a specific DROP row (identically, or to a new prefix) on the capture
-        edge must not let a lower-priority default FWD route answer for one lookup."""
-        from gateware.machines.mega138k_ae350.peripherals.router.l3_route import L3RouteTable, ROUTE_DROP
-        from gateware.machines.mega138k_ae350.peripherals.router.layout import L3_IPV4
-        dut = L3RouteTable(n_v4=4, n_v6=2, n_pipes=1)
+        """Rewriting a specific DROP row identically must not let a lower-priority
+        default FWD route answer for one lookup."""
+        from gateware.machines.mega138k_ae350.peripherals.router.layout import L3_IPV4, ROUTE_DROP
+        dut = self._dut()
         lk = dut.lookups[0]
         seen = []
 
-        def write(idx, pfx, mask, meta):
-            yield dut.v4_wr_idx.eq(idx)
-            yield dut.v4_wr_prefix.eq(pfx)
-            yield dut.v4_wr_mask.eq(mask)
-            yield dut.v4_wr_meta.eq(meta)
-            yield dut.v4_wr_en.eq(1)
-            yield
-            yield dut.v4_wr_en.eq(0)
-
         def gen():
-            yield from write(1, 0, 0, 1 | (ROUTE_FWD_NH << 1) | (7 << 8))            # default -> NH7
-            yield from write(0, 0x0A000000, 0xFF000000, 1 | (ROUTE_DROP << 1))       # 10/8 -> DROP
+            yield from self._enable(dut)
+            yield from self._tcam(dut, 1, 0, 0, 1 | (ROUTE_FWD_NH << 1) | (7 << 8))           # default -> NH7
+            yield from self._tcam(dut, 0, 0x0A000000, 8, 1 | (ROUTE_DROP << 1))               # 10/8 -> DROP
             yield lk.l3_type.eq(L3_IPV4)
             yield lk.dst_ip_v4.eq(0x0A010101)
-            yield
-            yield   # LATENCY == 2: let the steady-state result reach the outputs
-            # Identical rewrite of the DROP row while lookups keep flowing
-            yield from write(0, 0x0A000000, 0xFF000000, 1 | (ROUTE_DROP << 1))
-            for _ in range(4 + dut.WR_LATENCY):
+            for _ in range(dut.LATENCY + 2):
+                yield
+            yield from self._tcam(dut, 0, 0x0A000000, 8, 1 | (ROUTE_DROP << 1))
+            for _ in range(dut.LATENCY + dut.WR_LATENCY + 4):
                 seen.append(((yield lk.hit), (yield lk.action), (yield lk.nexthop_id)))
                 yield
 
         run_simulation(dut, gen())
-        self.assertEqual(seen, [(1, ROUTE_DROP, 0)] * (4 + dut.WR_LATENCY))
+        self.assertEqual(seen, [(1, ROUTE_DROP, 0)] * len(seen))
 
 
 if __name__ == '__main__':

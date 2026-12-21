@@ -38,6 +38,10 @@ from gateware.gowin_platform import create_platform
 from gateware.machines.mega138k_ae350.ports import bind_ports
 from gateware.machines.mega138k_ae350.address_map import AddressMap
 from gateware.machines.mega138k_ae350.clock import ClockReset, PLLStatusSynchronizer
+
+# Forwarding-engine clock (``rtr``). 85 MHz gives ingress line rate for every frame
+# length >= 60 B with the arbiter's 1-cycle frame gap (6 / 5.5625 * 78.125 MHz).
+ROUTER_HZ = 85_000_000
 from gateware.machines.mega138k_ae350.ddr3_ahb import DDR3UI, DDR3AHB, SameClockFIFO, REQ_WIDTH, RESP_WIDTH
 from gateware.machines.mega138k_ae350.video_memory import DDRMemoryArbiter
 from gateware.machines.mega138k_ae350.peripherals.video import FabricVideo
@@ -197,7 +201,8 @@ class DDRSoC(LiteXModule):
 
         self.crg = ClockReset(platform, fabric_hz=ae350_map.FABRIC_HZ,
             input_hz=board.input_clock_hz, cpu_hz=config.clocks.cpu,
-            pixel_hz=config.clocks.video, reset_active_low=resources['core_reset'].signals['reset'].active_low)
+            pixel_hz=config.clocks.video, reset_active_low=resources['core_reset'].signals['reset'].active_low,
+            router_hz=ROUTER_HZ if ae350_map.SFP_PRESENT else None)
         self.cpu = NativeAE350(wrapper=True, data_domain='mem', vendor_flash=True, module=config.artifacts['cpu']['module'])
         self.cpu.connect_boot_flash(platform.request('boot_flash'))
         self.ddr = GowinDDR3(platform, pads, controller_module=config.artifacts['ddr3']['module'],
@@ -386,9 +391,13 @@ class DDRSoC(LiteXModule):
         if ae350_map.SFP_PRESENT:
             from gateware.machines.mega138k_ae350.peripherals.ethernet_sfp_10g import EthernetSFP10G
             from gateware.machines.mega138k_ae350.peripherals.router.router_top import RouterTop
-            self.sfp = EthernetSFP10G(platform, platform.request('sfp0'), platform.request('sfp1'))
+            # The forwarding engine runs in its own ``rtr`` clock, decoupled from the
+            # 78.125 MHz MAC by the SFP subsystem's dual-clock frame FIFOs.
+            self.sfp = EthernetSFP10G(platform, platform.request('sfp0'), platform.request('sfp1'),
+                                      client_domain='rtr', client_locked=self.crg.router_pll.locked)
             self.async_reset_nets.extend(self.sfp.async_reset_nets)
-            self.router = RouterTop(ram_bytes=ae350_map.DDR_SIZE)
+            self.specials += AsyncResetSynchronizer(self.crg.cd_rtr, self.sfp.reset_async)
+            self.router = ClockDomainsRenamer({'eth_xgmac': 'rtr'})(RouterTop(ram_bytes=ae350_map.DDR_SIZE))
         self.gfx2d = None
         if ae350_map.GFX2D_PRESENT:
             from gateware.machines.mega138k_ae350.peripherals.gfx2d import Gfx2D
@@ -543,7 +552,15 @@ class DDRSoC(LiteXModule):
             # of the congested fabric
             *([
                 'puts $syn_constraints {INS "%s" syn_ramstyle=block_ram}' % name
-                for name in ('rtr_p0_meta_dl', 'rtr_p1_meta_dl', 'rtr_nh_meta0')
+                for name in ('rtr_p0_meta_dl', 'rtr_p1_meta_dl', 'rtr_nh_meta0',
+                             # hash LPM banks (one per family and cuckoo way)
+                             'rtr_lpm_v4_w0', 'rtr_lpm_v4_w1', 'rtr_lpm_v6_w0', 'rtr_lpm_v6_w1')
+            ] if self.router is not None else []),
+            # Router DMA DDR queues hold one transaction: two-entry register files
+            # instead of 32 block-RAM sites for 4-deep, 321/256-bit queues.
+            *([
+                'puts $syn_constraints {INS "%s" syn_ramstyle=registers}' % name
+                for name in ('rtr_ddr_req', 'rtr_ddr_resp')
             ] if self.router is not None else []),
             # The 64-entry SD read FIFO: one block RAM instead of ~900 flip-flops
             # plus a 64:1 read multiplexer (GW5AST has no distributed RAM).
@@ -558,7 +575,8 @@ class DDRSoC(LiteXModule):
             ]
         # Attach dual-10G hardware router pipeline to SFP0/SFP1 XGMAC128 streams.
         if self.sfp is not None and self.router is not None:
-            self.comb += self.router.xgmac_locked.eq(self.sfp.pll_lock)
+            # The engine (rtr) is reset with either PLL unlocked (see EthernetSFP10G).
+            self.comb += self.router.xgmac_locked.eq(self.sfp.pll_lock & self.crg.router_pll.locked)
             for idx in range(2):
                 self.comb += [
                     self.sfp.ext_rx[idx].connect(self.router.sfp_rx[idx]),
@@ -614,6 +632,7 @@ class DDRSoC(LiteXModule):
                 *self.crg.hdmi_clock_constraints,
                 *(self.ethernet_phy.constraints if self.ethernet_phy is not None else []),
                 *(self.sfp.constraints if self.sfp is not None else []),
+                *(self.crg.router_pll.constraints if self.crg.router_pll is not None else []),
                 # SDK example/Flash defines the slave/input/pad clocks
                 # separately. Bound them by the fastest source (AHB/APB sys)
                 # rather than reusing its example's 50-MHz period. Only these
@@ -638,7 +657,7 @@ class DDRSoC(LiteXModule):
                 (('-group [get_clocks {%s}] ' % self.crg.hdmi_pll.clock_names) if self.crg.hdmi_pll is not None else '') +
                 '-group [get_clocks {ddr_ui_clk}] -group [get_clocks {ddr_memory_clk}] '
                 '-group [get_clocks {ddr_clk_ref}]' +
-                (' -group [get_clocks {xgmii_clk xgmac_clk}] -group [get_clocks {serdes0_tx_clk}] -group [get_clocks {serdes0_rx_clk}] -group [get_clocks {serdes1_tx_clk}] -group [get_clocks {serdes1_rx_clk}]'
+                (' -group [get_clocks {xgmii_clk xgmac_clk}] -group [get_clocks {rtr_clk}] -group [get_clocks {serdes0_tx_clk}] -group [get_clocks {serdes0_rx_clk}] -group [get_clocks {serdes1_tx_clk}] -group [get_clocks {serdes1_rx_clk}]'
                  if self.sfp is not None else ''),
                 # The global top-100 list is dominated by ddr_ui_clk; keep the
                 # APB/fabric domain's worst paths visible as well.

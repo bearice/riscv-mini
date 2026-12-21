@@ -84,6 +84,9 @@ class PacketParser(LiteXModule):
         # - dst_ip_v6_hi64: upper 64-bit IPv6 destination prefix (for /0../64 LPM)
         self.dst_mac = Signal(48)
         self.dst_ip_v6_hi64 = Signal(64)
+        # - dst_ip_v6_mid32: IPv6 DstIP[63:32]; with flow.dst_ip (DstIP[31:0]) completes the
+        #   128-bit destination for the /128 hash LPM class
+        self.dst_ip_v6_mid32 = Signal(32)
         # - l3_hdr_ok: IPv4 version==4, IHL>=5 and (when IHL==5) a valid header checksum;
         #   IPv6 version==6; 1 for non-IP. A malformed header is never routed.
         # - ipv4_opts: IPv4 with options (IHL>5); checksum not verified here, slow path only.
@@ -308,6 +311,8 @@ class PacketParser(LiteXModule):
         r_dmac = Signal(48)
         r_v6_dst_hi64 = Signal(64)
         r_v6_tmp48 = Signal(48)
+        r_v6_mid32 = Signal(32)
+        r_v6_mid_tmp16 = Signal(16)
         # One-hot frame class, latched at beat 0 (untagged) or beat 1 (tagged)
         r_v4_untag = Signal()
         r_v4_tag = Signal()
@@ -388,6 +393,7 @@ class PacketParser(LiteXModule):
             self.dst_is_bcast.eq(r_bcast),
             self.dst_mac.eq(r_dmac),
             self.dst_ip_v6_hi64.eq(r_v6_dst_hi64),
+            self.dst_ip_v6_mid32.eq(r_v6_mid32),
             # IPIP/GRE inner frames are IP datagrams: padding of a minimum-size outer frame
             # only trails the inner datagram (l3_hdr_ok already rejects truncation)
             self.l3tun_ok.eq(((r_tunnel_type == TUN_IPIP) | ((r_tunnel_type == TUN_GRE) & r_gre_ok))
@@ -477,6 +483,7 @@ class PacketParser(LiteXModule):
                     r_dmac.eq(a[0:48]),
                     r_v6_dst_hi64.eq(0),
                     r_v6_tmp48.eq(0),
+                    r_v6_mid32.eq(0),
                     r_has_vlan.eq(q_b0_vlan),
                     r_v4_untag.eq(q_b0_v4u),
                     r_v6_untag.eq(q_b0_v6u),
@@ -602,6 +609,8 @@ class PacketParser(LiteXModule):
                         # word 2 [15:0] @ 32..33
                         r_src_fold.eq(r_src_fold ^ Cat(_be16(a, 0), Constant(0, 16))),
                         r_v6_dst_hi64.eq(Cat(_be32(a, 10), _be32(a, 6))),
+                        # DstIP[63:48] @ 46..47 (off 14..15)
+                        r_v6_mid_tmp16.eq(_be16(a, 14)),
                     ),
                     If(r_v6_tag,
                         # Tagged IPv6: SrcIP[79:0] @ 32..41 (off 0..9), DstIP[127:80] @ 42..47 (off 10..15)
@@ -621,6 +630,7 @@ class PacketParser(LiteXModule):
                     If(r_v6_untag,
                         # Untagged IPv6: DstIP[47:0] @ 48..53 (off 0..5), L4 @ 54..57 (off 6..9)
                         r_dst_ip.eq(_be32(a, 2)),
+                        r_v6_mid32.eq(Cat(_be16(a, 0), r_v6_mid_tmp16)),
                         If(r_tcp | r_udp,
                             r_src_port.eq(_be16(a, 6)),
                             r_dst_port.eq(_be16(a, 8)),
@@ -631,6 +641,7 @@ class PacketParser(LiteXModule):
                     If(r_v6_tag,
                         # Tagged IPv6: DstIP[79:64] @ 48..49 (off 0..1), DstIP[63:0] @ 50..57, L4 @ 58..61
                         r_v6_dst_hi64.eq(Cat(_be16(a, 0), r_v6_tmp48)),
+                        r_v6_mid32.eq(_be32(a, 2)),
                         r_dst_ip.eq(_be32(a, 6)),
                         If(r_tcp | r_udp,
                             r_src_port.eq(_be16(a, 10)),

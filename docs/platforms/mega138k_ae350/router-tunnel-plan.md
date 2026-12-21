@@ -162,6 +162,8 @@ arb_tun ─► 改写器（封装时内层 TTL/Hop Limit 减一）─► 隧道�
 
 ## 控制面（Linux，待做）
 
+完整设计见 [Linux 控制面](router-linux-control-plane.md) 第 6 节。
+
 - 内核 ipip / ip6tnl / gre / ip6gre 设备对应硬件状态：
   - 解封装：隧道 CAM 项，加（PORT_RECIRC, tun_id）VIF。
   - 封装：模板，加隧道 VIF（端口 PORT_RECIRC、模板号、隧道 MTU）和指向它的 nexthop，加底层 VIF（PORT_RECIRC, 底层 tun_id）和底层路由。一个双向隧道的解封装（tun_id 键）和封装（模板号）可以共用同一个隧道 VIF。

@@ -46,7 +46,11 @@ class RouterDMA(LiteXModule):
         self.xgmac_lock_sys = Signal(reset=1)
 
         # DDR3 arbiter port (ddr domain)
-        self.memory = EthernetDDRPort(name='rtr')
+        # Every request waits for its response before the next one is issued, so at
+        # most one transaction is in flight and two entries suffice. At depth 4 each
+        # 321/256-bit queue took 8 block RAMs (16 PnR sites); at depth 2 they are
+        # flip-flops (~1.15k in total).
+        self.memory = EthernetDDRPort(name='rtr', depth=2)
         q = self.memory.requests.sink
         r = self.memory.responses.source
 
