@@ -27,6 +27,7 @@
     "fan": "fan",
     "cpu_jtag": "cpu_jtag",
     "sd": "sdcard",
+    "ethernet": "ethernet_management",
     "flash": "user_flash",
     "i2c": "system_i2c",
     "twi_mux": "twi_mux",

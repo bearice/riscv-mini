@@ -93,6 +93,12 @@ class EthernetSFP10G(LiteXModule):
             'create_clock -name serdes0_rx_clk -period 6.173 -waveform {0 3.087} [get_nets {u_sfp_serdes/q1_lane0_fabric_rx_clk}]',
             'create_clock -name serdes1_tx_clk -period 6.173 -waveform {0 3.087} [get_nets {u_sfp_serdes/q1_lane1_fabric_tx_clk}]',
             'create_clock -name serdes1_rx_clk -period 6.173 -waveform {0 3.087} [get_nets {u_sfp_serdes/q1_lane1_fabric_rx_clk}]',
+            # XGMIIGearbox64to128 loads rx_pair_lo/hi only on the xgmii edges that
+            # coincide with an xgmac edge, so rx128 samples them a full xgmac period
+            # (2 xgmii periods) later. STA ignores the load enable and checks the
+            # in-between xgmii edge (6.4 ns); move the launch back one xgmii period.
+            'set_multicycle_path -from [get_regs {sfp_gb*_rx_pair_*}] -to [get_regs {sfp_gb*_rx128_*}] -setup -start 2',
+            'set_multicycle_path -from [get_regs {sfp_gb*_rx_pair_*}] -to [get_regs {sfp_gb*_rx128_*}] -hold -start 1',
         ]
 
         # ---------------------------------------------------------------------
