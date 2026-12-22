@@ -23,3 +23,8 @@ void ethernet_dma_tx_cancel(void);
 int ethernet_dma_rx_acquire(const uint8_t **buffer,unsigned *bytes);
 int ethernet_dma_rx_release(void);
 uint32_t ethernet_packet_reg(unsigned offset);
+/* Select the backend: 0 = RGMII EthernetDMA, 1 = SFP+ RouterDMA, -1 = none. */
+int ethernet_dma_routed(void);
+/* Switch to the SFP+ router when the RGMII port is present but unusable
+ * (no PHY or no link). Returns 1 on success, -1 without a usable router. */
+int ethernet_dma_use_router(void);

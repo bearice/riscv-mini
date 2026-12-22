@@ -45,7 +45,7 @@ L3 模式下流水线对帧的判定（与控制面相关的部分）：
 | 模块 | 职责 |
 |---|---|
 | `hw` | CSR 访问；表命令（加锁，轮询 busy/done）；fence |
-| `nic` | 两个 netdev `sfp0`、`sfp1`；RouterDMA 环；NAPI；链路状态 |
+| `nic` | 两个 netdev `xe-0_0_0`、`xe-0_0_1`；RouterDMA 环；NAPI；链路状态 |
 | `vif` | netdev → VIF 的映射和生命周期（第 5 节） |
 | `fib` | IPv4/IPv6 FIB notifier；LPM 模型（展开、cuckoo、stash/TCAM 兜底）；陷阱；abort（第 8 节） |
 | `nh` | nexthop 表；邻居事件；邻居保活（第 9 节） |
@@ -63,7 +63,7 @@ L3 模式下流水线对帧的判定（与控制面相关的部分）：
 
 ### 端口 netdev
 
-- `sfp0`、`sfp1` 是普通以太网 netdev。两者使用同一个 MAC，即硬件的 MY_MAC。MAC 来自设备树，没有就随机生成。
+- `xe-0_0_0`、`xe-0_0_1` 是普通以太网 netdev。接口按 Junos 风格命名（xe-FPC/PIC/端口，板载 RGMII 管理口为 `fxp0`）；Linux 接口名不允许 `/`，按 Junos Evolved 的做法写成 `_`，VLAN 子接口即 `xe-0_0_1.30`，对应 Junos 的 unit。两者使用同一个 MAC，即硬件的 MY_MAC。MAC 来自设备树，没有就随机生成。
 - 改任何一个端口的 MAC，都会同时改另一个端口和 MY_MAC。原因：硬件只认一个本机 MAC。
 - 不声明 VLAN 硬件卸载（`NETIF_F_HW_VLAN_CTAG_RX/TX` 都关）。VLAN 的收发由内核 8021q 在软件里处理，上送帧本来就带着标签。
 - `max_mtu` = 1584 − 14 − 4 = 1566。实现时核对 1584 是否包含 FCS。
@@ -86,7 +86,7 @@ NAPI 从收环取帧，按 16 字节头分发：
 
 | in_port | 送到 | 处理 |
 |---|---|---|
-| 0、1 | `sfp0`、`sfp1` | 帧原样交给协议栈。带标签的帧由 8021q 交给对应的 VLAN 子接口 |
+| 0、1 | `xe-0_0_0`、`xe-0_0_1` | 帧原样交给协议栈。带标签的帧由 8021q 交给对应的 VLAN 子接口 |
 | 3（回注） | tun_id 对应的隧道 netdev | 去掉解封装合成的 14 字节以太网头，按其 EtherType 设 `skb->protocol`，作为隧道口收到的 L3 报文交给协议栈 |
 | 3，tun_id 是底层 tun_id | 丢弃并计数 | 这是硬件封装后外层包在底层查表失败。驱动应保证不发生，见第 6 节 |
 
@@ -107,8 +107,8 @@ VIF 不是一个独立的 Linux 对象，而是"一个 L3 netdev 的硬件映像
 
 | Linux 对象 | VIF 键 | 出口属性 |
 |---|---|---|
-| 端口 netdev `sfp0`/`sfp1` | （端口，不带 VLAN） | 端口，不带标签 |
-| 8021q 子接口 `sfp1.30`（协议 802.1Q） | （端口，带 VLAN，VID 30） | 端口，带 VID 30 |
+| 端口 netdev `xe-0_0_0`/`xe-0_0_1` | （端口，不带 VLAN） | 端口，不带标签 |
+| 8021q 子接口 `xe-0_0_1.30`（协议 802.1Q） | （端口，带 VLAN，VID 30） | 端口，带 VID 30 |
 | 可 offload 的 ipip/gre/ip6tnl/ip6gre netdev | （隧道口，该隧道的 tun_id） | 隧道口，模板号（第 6 节） |
 | 每个承载隧道外层的底层 VRF | （隧道口，底层 tun_id） | 只用于入口，不被 nexthop 引用 |
 | （驱动保留）CPU 陷阱 | 端口 2，键永不命中 | 端口 2：任何指向它的路由都上送 |

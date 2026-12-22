@@ -10,6 +10,29 @@
 #include "ae350_dts.h"
 
 #define PLIC_EXT(n) (AE350_PLIC_EXT_INT_SOURCE_BASE + (n))
+
+/* Optional peripherals: a build without one leaves its CSR page unmapped, and a
+ * driver probing it faults. Enable each node only when the build has it. */
+#if AE350_ETH_PRESENT
+#define ETH_STATUS "okay"
+#else
+#define ETH_STATUS "disabled"
+#endif
+#if AE350_VIDEO_PRESENT
+#define VIDEO_STATUS "okay"
+#else
+#define VIDEO_STATUS "disabled"
+#endif
+#if AE350_AUDIO_PRESENT
+#define AUDIO_STATUS "okay"
+#else
+#define AUDIO_STATUS "disabled"
+#endif
+#if AE350_USB_PRESENT
+#define USB_STATUS "okay"
+#else
+#define USB_STATUS "disabled"
+#endif
 #define IRQ_TYPE_EDGE_RISING 1
 #define IRQ_TYPE_LEVEL_HIGH 4
 
@@ -126,9 +149,25 @@
 			interrupt-parent = <&plic0>;
 			interrupts = <PLIC_EXT(AE350_EXT_INT_ETHERNET) IRQ_TYPE_LEVEL_HIGH>;
 			dma-noncoherent;
-			status = "okay";
+			status = ETH_STATUS;
 			local-mac-address = [20 12 03 14 05 06];
 		};
+
+#if AE350_SFP_PRESENT
+		/* Dual SFP+ 10G router: control-plane NIC xe-0_0_0/xe-0_0_1 over RouterDMA. */
+		router0: router@f80d0000 {
+			compatible = "riscv-mini,ae350-router";
+			reg = <AE350_ROUTER_BASE AE350_CSR_PAGE_BYTES>,
+			      <AE350_SFP_BASE AE350_CSR_PAGE_BYTES>;
+			reg-names = "router", "sfp";
+			interrupt-parent = <&plic0>;
+			interrupts = <PLIC_EXT(AE350_EXT_INT_ROUTER) IRQ_TYPE_LEVEL_HIGH>;
+			dma-noncoherent;
+			status = "okay";
+			/* Station MAC shared by every L3 interface (one MY_MAC in hardware). */
+			local-mac-address = [02 ae 35 0d 00 01];
+		};
+#endif
 
 		mmc0: mmc@f8040000 {
 			compatible = "riscv-mini,ae350-sd";
@@ -156,13 +195,13 @@
 			 * present: width, height, h_front, h_sync, h_back, v_front,
 			 * v_sync, v_back, refresh_millihz, h_positive, v_positive. */
 			/* riscv-mini,custom-mode = <800 600 40 128 88 1 4 23 60000 1 1>; */
-			status = "okay";
+			status = VIDEO_STATUS;
 		};
 
 		audio0: audio@f8010000 {
 			compatible = "riscv-mini,ae350-dual-playback";
 			reg = <AE350_AUDIO_BASE AE350_CSR_PAGE_BYTES>, <AE350_AUDIO_DATA 4>;
-			status = "okay";
+			status = AUDIO_STATUS;
 		};
 
 		board_io0: board_io@f8080000 {
@@ -180,7 +219,7 @@
 			interrupts = <PLIC_EXT(4) IRQ_TYPE_LEVEL_HIGH>;
 			reg = <AE350_USB_BASE AE350_CSR_PAGE_BYTES>;
 			dma-noncoherent;
-			status = "okay";
+			status = USB_STATUS;
 		};
 	};
 };

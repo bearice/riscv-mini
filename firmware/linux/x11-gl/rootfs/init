@@ -18,13 +18,17 @@ chmod 1777 /tmp/.X11-unix
 hostname ae350 2>/dev/null || true
 
 ifconfig lo 127.0.0.1 up 2>/dev/null || true
-if [ -d /sys/class/net/eth0 ]; then
-    ifconfig eth0 up 2>/dev/null || true
+# The onboard RGMII management port is fxp0 (Junos-style naming); older
+# kernels called it eth0.
+for netif in fxp0 eth0; do
+    [ -d /sys/class/net/$netif ] || continue
+    ifconfig $netif up 2>/dev/null || true
     if [ -x /sbin/udhcpc ] && [ -x /usr/share/udhcpc/default.script ]; then
-        ( /sbin/udhcpc -i eth0 -s /usr/share/udhcpc/default.script \
-            -b -t 3 -T 2 -A 15 -p /var/run/udhcpc.eth0.pid ) >/tmp/udhcpc.log 2>&1 &
+        ( /sbin/udhcpc -i $netif -s /usr/share/udhcpc/default.script \
+            -b -t 3 -T 2 -A 15 -p /var/run/udhcpc.$netif.pid ) >/tmp/udhcpc.log 2>&1 &
     fi
-fi
+    break
+done
 if [ -x /usr/sbin/dropbear ]; then
     mkdir -p /etc/dropbear
     /usr/sbin/dropbear -R -p 22 -P /var/run/dropbear.pid >/tmp/dropbear.log 2>&1 || true

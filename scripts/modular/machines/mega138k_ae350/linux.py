@@ -47,7 +47,8 @@ def build(store, run, args, dry):
     check_config(config)
     recipe = {str(p.relative_to(store.root)):file_hash(p) for p in
               [port/'init.c', port/'riscv_mini_ae350_audio.c', port/'riscv_mini_ae350_sd.c',
-               port/'riscv_mini_ae350_eth.c', port/'riscv_mini_ae350_fb.c',
+               port/'riscv_mini_ae350_eth.c', port/'riscv_mini_ae350_router.c',
+               port/'riscv_mini_ae350_fb.c',
                port/'riscv_mini_ae350_regs.h', port/'ae350_gfx3d_uapi.h',
                port/'ae350/linux.config', port/'ae350/source.json',
                port/'install.py', *sorted((port/'ae350/patches').glob('*.patch'))]}

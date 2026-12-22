@@ -159,10 +159,20 @@ int ae350_net_init(const uint8_t *mac, const uint8_t *ip) {
     if (ip) memcpy(my_ip, ip, 4);
     if (net_initialized) return 0;
 
-    unsigned phy = 0;
-    uint32_t id = 0;
-    if (ethernet_phy_init(&phy, &id)) return -1;
-    if (ethernet_phy_gigabit(phy)) return -2;
+    /* The SFP+ router needs no PHY management; its links are 10GBASE-R PCS. */
+    int routed = ethernet_dma_routed();
+    if (routed < 0) return -1;
+    if (!routed) {
+        /* With both ports built, the RGMII port is preferred; without a PHY
+         * or a link on it, fall back to the SFP+ router. */
+        unsigned phy = 0;
+        uint32_t id = 0;
+        int error = ethernet_phy_init(&phy, &id) ? -1 : ethernet_phy_gigabit(phy) ? -2 : 0;
+        if (error) {
+            if (ethernet_dma_use_router() < 0) return error;
+            bios_puts("NET RGMII unavailable, using SFP+ router\r\n");
+        }
+    }
 
     struct net_area *area = (struct net_area *)(uintptr_t)AE350_BIOS_NET_BASE;
     const struct ethernet_ring_config ring = {

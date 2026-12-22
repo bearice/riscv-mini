@@ -34,6 +34,8 @@ ae350_sd_driver = ('mmc/host', 'riscv_mini_ae350_sd',
                    'MMC_AE350_SD', 'MMC && RISCV && OF')
 ae350_eth_driver = ('net/ethernet', 'riscv_mini_ae350_eth',
                     'NET_AE350_ETH', 'NETDEVICES && ETHERNET && RISCV && OF')
+ae350_router_driver = ('net/ethernet', 'riscv_mini_ae350_router',
+                       'NET_AE350_ROUTER', 'NETDEVICES && ETHERNET && RISCV && OF')
 
 
 def install_drivers(src, selection):
@@ -73,7 +75,7 @@ def refresh_overlays(src, machine):
     still pick up edited drivers and shared headers. Files are rewritten only
     when their contents differ, so unchanged objects are not rebuilt.
     """
-    install_drivers(src, drivers + ([ae350_audio_driver, ae350_sd_driver, ae350_eth_driver]
+    install_drivers(src, drivers + ([ae350_audio_driver, ae350_sd_driver, ae350_eth_driver, ae350_router_driver]
                                     if machine == 'mega138k_ae350' else []))
     _sync(src / 'drivers/usb/host/riscv_mini_usb_port.h', port / 'riscv_mini_usb_port.h')
     fb = src / 'drivers/video/fbdev'
@@ -86,7 +88,7 @@ def refresh_overlays(src, machine):
 
 
 def install(src, machine):
-    selection = drivers + ([ae350_audio_driver, ae350_sd_driver, ae350_eth_driver]
+    selection = drivers + ([ae350_audio_driver, ae350_sd_driver, ae350_eth_driver, ae350_router_driver]
                            if machine == 'mega138k_ae350' else [])
     install_drivers(src, selection)
     usb_make = src / 'drivers/usb/Makefile'
