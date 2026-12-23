@@ -574,5 +574,6 @@ r70 位流从 SRAM 运行，内核内嵌 BusyBox initramfs。`ip6tnl`、`ip6gre`
 ### 已知限制
 
 - OpenSBI 没有复位设备（`Platform Reboot Device: ---`，DTS 里没有看门狗和 SMU 节点），软件不能重启，也没有看门狗兜底。
-- 独立上电启动用的是 U7 Flash 里的 BIOS 和 U4 的位流。Flash 里现在是 r65，它的 BIOS 不认识 `boot.bin` 和 `os.initrd`。上面的测试都用 `board run` 把 r70 位流和新 BIOS 放进 SRAM。要脱离主机启动，需要把新 BIOS 和 r70 位流写进 Flash。
+- 2026-12-23 已把 r70 位流写进 U4（`20261223T052050294503Z-board-ae350-update`，bootloader 与已装的 bootrom 相同，0x600000 区未改），把提交 5584270 的 BIOS 写进 U7（`20261223T052513276004Z-board-ae350-bios-install`）。
+- 从持久 Flash 无人干预启动已验证：`board verify --suite autoboot --reload-from-flash --router-test` 通过（`20261223T052603135362Z-board-ae350-autoboot`）。启动链是 ROM → U7 BIOS → `LOAD OK boot.bin` → OpenSBI → U-Boot → slot-b → CLI。这次用 JTAG RELOAD 重载，没有做断电冷启动。
 - 试启动回退时（`try` 指向不存在的槽），有一次串口控制台在 `uname` 之后不再有输出，但系统已经起来（ssh 可以连接）。重复两次没能复现。

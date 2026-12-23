@@ -234,6 +234,7 @@ def parser():
                             help='20K: auto uses DDR SPI, programmer uses direct op8/op31. AE350: programmer writes bounded configuration blocks with readback after a verified bootrom install')
         if name=='verify':
             op.add_argument('--desktop-test', action='store_true', help='AE350 autoboot: verify the Tiny Core graphical session')
+            op.add_argument('--router-test', action='store_true', help='AE350 autoboot: the SD card holds the router (BOOT:/boot.bin and A/B slots); check its cli')
             op.add_argument('--reload-from-flash', action='store_true', help='AE350 autoboot: reload persistent FPGA configuration instead of loading SRAM')
             op.add_argument('--suite',choices=('firmware','boot','loader','flash','spi','cold','autoboot'),default='firmware')
             op.add_argument('--cable-serial',help='AE350 autoboot: FPGA FT2232 serial for SRAM programming')

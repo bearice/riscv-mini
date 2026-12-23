@@ -92,13 +92,13 @@ FatFs、BIOS 与应用验收使用 `board p7-suite`，见 [运行环境](runtime
 
 ## 持久启动
 
-启动链：U4 ROM →（3 秒无输入）U7 启动槽中的 BIOS →（3 秒无按键）`boot sd` 把 SD 根目录的 `fw_payload.bin` 装入 os.sbi/os.uboot → OpenSBI → U-Boot（S 模式，3 秒无按键后 `run sdboot`）从同一 SD 卷 `fatload` `Image` 与 `mega138k_ae350.dtb`、各自打印 `CRC32`，再 `booti` → Linux。U-Boot 与 FatFs 选卷规则一致：LBA 0 是 FAT 引导扇区时用整盘（`mmc 0:0`），否则按分区表。机制见 [bootloader](bootloader.md#用户-flash-自动启动) 与 [运行环境](runtime.md#持久启动)。三处写入各有独立入口，均需用户明确授权：
+启动链：U4 ROM →（3 秒无输入）U7 启动槽中的 BIOS →（3 秒无按键）`boot sd` 把 SD 根目录的 `boot.bin`（没有时用旧名 `fw_payload.bin`）装入 os.sbi/os.uboot → OpenSBI → U-Boot（S 模式，3 秒无按键后 `run sdboot`）从同一 SD 卷 `fatload` `Image` 与 `mega138k_ae350.dtb`、各自打印 `CRC32`，再 `booti` → Linux。U-Boot 与 FatFs 选卷规则一致：LBA 0 是 FAT 引导扇区时用整盘（`mmc 0:0`），否则按分区表。机制见 [bootloader](bootloader.md#用户-flash-自动启动) 与 [运行环境](runtime.md#持久启动)。U-Boot `sdboot` 先按 `bootslot.env` 启动 A/B 槽（`slot-X/kernel.img`、`slot-X/ae350-router.dtb`）；没有槽时才读根目录的 `Image` 和 DTB。三处写入各有独立入口，均需用户明确授权：
 
 1. U4 ROM：`board bootrom --install`（见 [bootloader](bootloader.md#安装与更新)），只写 `0x600000` 起的固件区。
 2. U7 BIOS：先用 `ae350-upload` 让任一兼容 BIOS 停在提示符，再运行 `board bios-install --build <gateware回执> --payload <bios回执> --port <UART> --host-ip <enp4s0地址>`。主机按所选 gateware 的硬件 ABI 打包镜像，入口先用 `flash` 和 `flash crc` 记录槽位原状态：头为空但待擦除范围不全为 `0xFF`，或头不是镜像时视为外来数据，没有 `--replace-other` 就拒绝。之后 TFTP 到 bios.staging、核对 CRC、执行 `flash install`，并要求读回后的头与镜像一致。
 3. SD 文件：`board linux ... --os-image <fw_payload.bin> --sd-install`。对 `Image`、`fw_payload.bin`、DTB，已存在的先 `rm`（原大小记入回执），再 `fetch` 写入 SD，然后 `boot sd`；BIOS 的 `LOAD OK` 与 U-Boot 的 `CRC32 for` 给出的长度和 CRC 须与主机输入一致。卡的文件系统需健康：长文件名要占用多个连续目录项；不要留下与整盘 FAT 重叠的旧分区表项，否则主机 OS 挂载到的分区与 BIOS 写入的卷不是同一个。
 
-`board verify --machine mega138k_ae350 --suite autoboot --build <gateware回执> --port <UART> --cable-serial <FPGA序列号> [--sd-install-result <回执>]` 默认 SRAM 配置 FPGA；加 `--reload-from-flash` 时通过 JTAG RELOAD 从持久 Flash 加载配置。两种方式均在 Linux 启动前保持 UART 无输入。加 `--desktop-test` 可检查 Tiny Core 图形会话。它要求按顺序出现以下证据，再执行与 `board linux` 相同的用户态检查：ROM banner（build id 须等于所选 gateware 的 bootloader）、`USER FLASH BOOT`、`SYSTEM READY`、`AE350 BIOS READY`、`AUTOBOOT SD`、`LOAD OK fw_payload.bin`、OpenSBI banner、`U-Boot <source.json 版本>`、`Hit any key to stop autoboot`、`CRC32 for`、`Starting kernel`。给出 `--sd-install-result` 时，装载文件的长度/CRC 须与该回执一致。
+`board verify --machine mega138k_ae350 --suite autoboot --build <gateware回执> --port <UART> --cable-serial <FPGA序列号> [--sd-install-result <回执>]` 默认 SRAM 配置 FPGA；加 `--reload-from-flash` 时通过 JTAG RELOAD 从持久 Flash 加载配置。两种方式均在 Linux 启动前保持 UART 无输入。加 `--desktop-test` 可检查 Tiny Core 图形会话。它要求按顺序出现以下证据，再执行与 `board linux` 相同的用户态检查：ROM banner（build id 须等于所选 gateware 的 bootloader）、`USER FLASH BOOT`、`SYSTEM READY`、`AE350 BIOS READY`、`AUTOBOOT SD`、`LOAD OK boot.bin` 或 `LOAD OK fw_payload.bin`、OpenSBI banner、`U-Boot <source.json 版本>`、`Hit any key to stop autoboot`、`CRC32 for`、`Starting kernel`。SD 卡装的是路由器系统（BOOT 分区和 A/B 槽，见[路由器控制面](router-linux-control-plane.md#18-存储启动与软件更新)）时，加 `--router-test`：等待 CLI 提示符，再执行与 `board linux --router-test` 相同的检查。给出 `--sd-install-result` 时，装载文件的长度/CRC 须与该回执一致。
 
 gateware 写入 U4 位流区仍使用 `board update`，需另行明确授权。
 

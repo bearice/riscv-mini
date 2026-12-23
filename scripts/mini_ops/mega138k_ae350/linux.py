@@ -119,6 +119,21 @@ def check_loaded(text, layout, files):
     return expected
 
 
+def router_check(op, console, boot):
+    """Router rootfs: boot-time commit applied, then a few cli commands answer."""
+    if b'ae350-router init' not in boot or b'cli: configuration applied' not in boot:
+        raise RuntimeError('Router init or boot-time configuration commit missing; see the UART log')
+    replies = {}
+    for command, marker in (('show version', 'Router CLI'), ('show interfaces terse', 'xe1'),
+                            ('show pfe statistics traffic', 'Packet Forwarding Engine'),
+                            ('file show /usr/share/iproute2/rt_tables', 'main')):
+        console.send(command)
+        replies[command] = console.until(ROUTER_PROMPT, echo=command.encode()).decode(errors='replace')
+        if marker not in replies[command]:
+            raise RuntimeError('Router cli: %r lacks %r' % (command, marker))
+    op.record('linux_router_cli', passed=True, boot=boot.decode(errors='replace'), commands=replies)
+
+
 def check_banner(text, layout, uboot=False):
     """The running OpenSBI must report the addresses of the address contract."""
     fields = {}
@@ -324,17 +339,7 @@ def perform(args):
                 return
             if getattr(args, 'router_test', False):
                 op.record('opensbi_layout', **check_banner(boot.decode(errors='replace'), layout, uboot))
-                if b'ae350-router init' not in boot or b'cli: configuration applied' not in boot:
-                    raise RuntimeError('Router init or boot-time configuration commit missing; see linux-uart.log')
-                replies = {}
-                for command, marker in (('show version', 'Router CLI'), ('show interfaces terse', 'xe1'),
-                                        ('show pfe statistics traffic', 'Packet Forwarding Engine'),
-                                        ('file show /usr/share/iproute2/rt_tables', 'main')):
-                    console.send(command)
-                    replies[command] = console.until(ROUTER_PROMPT, echo=command.encode()).decode(errors='replace')
-                    if marker not in replies[command]:
-                        raise RuntimeError('Router cli: %r lacks %r' % (command, marker))
-                op.record('linux_router_cli', passed=True, boot=boot.decode(errors='replace'), commands=replies)
+                router_check(op, console, boot)
                 op.report['passed'] = True
                 return
             if getattr(args, 'x11_test', False):
