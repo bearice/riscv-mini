@@ -1,0 +1,13 @@
+#!/bin/sh
+# BusyBox ntpd -S hook: $1 is step, stratum, unsync or periodic; ntpd exports
+# offset, stratum, freq_drift_ppm and poll_interval. "show ntp status" reads the file.
+f=/var/run/ntp.status
+{
+    echo "event=$1"
+    echo "time=$(date +%s)"
+    echo "stratum=$stratum"
+    echo "offset=$offset"
+    echo "freq_drift_ppm=$freq_drift_ppm"
+    echo "poll_interval=$poll_interval"
+} > "$f.tmp" && mv "$f.tmp" "$f"
+exit 0

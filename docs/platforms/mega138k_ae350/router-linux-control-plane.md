@@ -1,6 +1,6 @@
 # 路由器 Linux 控制面设计
 
-状态：设计稿（2026-12-21），驱动尚未实现。路由部分已按哈希 LPM 更新（硬件 `c66242f`，见 [查表移入 BSRAM](router-lookup-bsram.md)）。硬件侧另见 [VIF 与 VLAN](router-vif-vlan.md)、[隧道](router-tunnel-plan.md)、[共享流水线](router-shared-pipeline-plan.md)。
+状态：C1–C5 已实现（`firmware/linux/riscv_mini_ae350_router.c`、`riscv_mini_ae350_router_lpm.h`），2026-12-22 在 r70 上板验证，实现与本文的差异见第 16 节。路由部分按哈希 LPM 设计（硬件 `c66242f`，见 [查表移入 BSRAM](router-lookup-bsram.md)）。硬件侧另见 [VIF 与 VLAN](router-vif-vlan.md)、[隧道](router-tunnel-plan.md)、[共享流水线](router-shared-pipeline-plan.md)。
 
 ## 1. 目标与范围
 
@@ -45,7 +45,7 @@ L3 模式下流水线对帧的判定（与控制面相关的部分）：
 | 模块 | 职责 |
 |---|---|
 | `hw` | CSR 访问；表命令（加锁，轮询 busy/done）；fence |
-| `nic` | 两个 netdev `xe-0_0_0`、`xe-0_0_1`；RouterDMA 环；NAPI；链路状态 |
+| `nic` | 两个 netdev `xe0`、`xe1`；RouterDMA 环；NAPI；链路状态 |
 | `vif` | netdev → VIF 的映射和生命周期（第 5 节） |
 | `fib` | IPv4/IPv6 FIB notifier；LPM 模型（展开、cuckoo、stash/TCAM 兜底）；陷阱；abort（第 8 节） |
 | `nh` | nexthop 表；邻居事件；邻居保活（第 9 节） |
@@ -63,7 +63,7 @@ L3 模式下流水线对帧的判定（与控制面相关的部分）：
 
 ### 端口 netdev
 
-- `xe-0_0_0`、`xe-0_0_1` 是普通以太网 netdev。接口按 Junos 风格命名（xe-FPC/PIC/端口，板载 RGMII 管理口为 `fxp0`）；Linux 接口名不允许 `/`，按 Junos Evolved 的做法写成 `_`，VLAN 子接口即 `xe-0_0_1.30`，对应 Junos 的 unit。两者使用同一个 MAC，即硬件的 MY_MAC。MAC 来自设备树，没有就随机生成。
+- `xe0`、`xe1` 是普通以太网 netdev（板载 RGMII 管理口为 `fxp0`），VLAN 子接口即 `xe1.30`。两者使用同一个 MAC，即硬件的 MY_MAC。MAC 来自设备树，没有就随机生成。
 - 改任何一个端口的 MAC，都会同时改另一个端口和 MY_MAC。原因：硬件只认一个本机 MAC。
 - 不声明 VLAN 硬件卸载（`NETIF_F_HW_VLAN_CTAG_RX/TX` 都关）。VLAN 的收发由内核 8021q 在软件里处理，上送帧本来就带着标签。
 - `max_mtu` = 1584 − 14 − 4 = 1566。实现时核对 1584 是否包含 FCS。
@@ -86,7 +86,7 @@ NAPI 从收环取帧，按 16 字节头分发：
 
 | in_port | 送到 | 处理 |
 |---|---|---|
-| 0、1 | `xe-0_0_0`、`xe-0_0_1` | 帧原样交给协议栈。带标签的帧由 8021q 交给对应的 VLAN 子接口 |
+| 0、1 | `xe0`、`xe1` | 帧原样交给协议栈。带标签的帧由 8021q 交给对应的 VLAN 子接口 |
 | 3（回注） | tun_id 对应的隧道 netdev | 去掉解封装合成的 14 字节以太网头，按其 EtherType 设 `skb->protocol`，作为隧道口收到的 L3 报文交给协议栈 |
 | 3，tun_id 是底层 tun_id | 丢弃并计数 | 这是硬件封装后外层包在底层查表失败。驱动应保证不发生，见第 6 节 |
 
@@ -107,8 +107,8 @@ VIF 不是一个独立的 Linux 对象，而是"一个 L3 netdev 的硬件映像
 
 | Linux 对象 | VIF 键 | 出口属性 |
 |---|---|---|
-| 端口 netdev `xe-0_0_0`/`xe-0_0_1` | （端口，不带 VLAN） | 端口，不带标签 |
-| 8021q 子接口 `xe-0_0_1.30`（协议 802.1Q） | （端口，带 VLAN，VID 30） | 端口，带 VID 30 |
+| 端口 netdev `xe0`/`xe1` | （端口，不带 VLAN） | 端口，不带标签 |
+| 8021q 子接口 `xe1.30`（协议 802.1Q） | （端口，带 VLAN，VID 30） | 端口，带 VID 30 |
 | 可 offload 的 ipip/gre/ip6tnl/ip6gre netdev | （隧道口，该隧道的 tun_id） | 隧道口，模板号（第 6 节） |
 | 每个承载隧道外层的底层 VRF | （隧道口，底层 tun_id） | 只用于入口，不被 nexthop 引用 |
 | （驱动保留）CPU 陷阱 | 端口 2，键永不命中 | 端口 2：任何指向它的路由都上送 |
@@ -369,8 +369,8 @@ C 驱动使用同一份常量，并用这个模型做交叉测试：随机路由
 | 手段 | 内容 |
 |---|---|
 | `ip route` / `ip -6 route` | 每条路由的 `offload`/`trap` 标志 |
-| `ethtool -S sfpN` | 端口计数（收帧、缓冲丢弃、错误丢弃、策略丢弃）、按原因分类的上送计数、隧道队列/引擎丢弃、RouterDMA 计数 |
-| debugfs `router/` | VIF、LPM、nexthop、隧道 CAM、模板的影子表；LPM 各级装载率、stash/TCAM 占用、cuckoo 搬移和插入失败计数；长度级；abort 状态与原因；重新全量装载的触发项 |
+| `ethtool -S xe0` / `xe1` | 端口计数（收帧、缓冲丢弃、错误丢弃、策略丢弃）、按原因分类的上送计数、隧道队列/引擎丢弃、RouterDMA 计数 |
+| debugfs `ae350-router/` | `state`：VIF、LPM、nexthop、隧道、路由记录的影子表；LPM 各级装载率、stash/TCAM 占用、cuckoo 搬移和插入失败计数；长度级；abort 状态与原因；硬件端口模式、隧道丢弃计数、fence 计数、按原因分类的上送计数。`control`：写 `reload` 触发重新全量装载 |
 | `dmesg` | 资源用尽、abort、不可 offload 的隧道和接口 |
 
 硬件没有按 VIF 或按路由的计数器，硬件转发的包不计入 VLAN 子接口和隧道 netdev 的统计。
@@ -400,3 +400,179 @@ C 驱动使用同一份常量，并用这个模型做交叉测试：随机路由
 
 - 每个阶段的板测都用现有主机侧 netns 拓扑，把表编程从 JTAG 写寄存器改为在板上 Linux 里执行 `ip` 命令。
 - 现有 `tun_interop_vif.py` 的 18 个用例在 C4 完成时应全部通过，且转发全部在硬件中完成：上送计数不增长，邻居解析和首包除外。
+
+## 16. 实现状态（2026-12-22）
+
+### 实现与设计的差异
+
+| 设计 | 实现 | 影响 |
+|---|---|---|
+| abort 时重建该族的表，只保留 LOCAL 项和 0/0 陷阱 | 清空该族的表并写 `fam_en = 0`，所有查找未命中，按 `L3_MISS` 上送 | 转发结果相同。该族的隧道解封装也回到软件 |
+| 封装前提不满足时，路由改指陷阱 | 路由仍指向隧道 nexthop，只把它的 `valid` 写 0；硬件对无效 nexthop 按 `L3_MISS` 上送 | 结果相同，前提变化时不必重写路由 |
+| `l3_en` 跟随转发开关 | 转发 sysctl 没有通知事件，由保活定时器每 5 秒检查一次 | 改 sysctl 后最多 5 秒生效 |
+| 长度级可以经 debugfs 修改 | 只能在加载时用模块参数 `v6_len_b` 设置 | — |
+| 直连邻居都可以装主机路由 | IPv6 链路本地邻居（fe80::/10）不装 | 同一个链路本地地址可以出现在多条链路上，主机路由的键里没有接口；链路本地目的地址本来就不转发 |
+
+模块参数：`recirc_rate`（回注令牌速率，默认 51/256 拍每周期）、`v6_len_b`（IPv6 级 B 长度，默认 64）。
+
+### 板上验证
+
+r70 位流从 SRAM 运行，内核内嵌 BusyBox initramfs。`ip6tnl`、`ip6gre` 隧道用一个小的 netlink 工具建立，因为 BusyBox `ip` 不支持这两种类型。主机侧拓扑与 `tun_interop_vif.py` 相同，每个 netns 占用一个 SFP 口。
+
+- **LPM 交叉测试：** `tests/mega138k_ae350/test_router_lpm_driver.py` 把驱动的 LPM 代码编译成用户态程序，用 `lpm_model.py` 的哈希按命令流模拟硬件。随机增删重叠路由、填满再删空，检查三件事：每次写入后，抽样地址的查找结果等于旧表或新表；每步操作后逐地址正确；失败的操作不写硬件。
+- **C2：**
+  - IPv4/IPv6 的直连主机路由、网关路由都由硬件转发，转发期间端口收包计数不增长。测试过的前缀长度：/20 展开、/25 和 /16 和 /12 进 TCAM、IPv6 /48 和 /40 进 TCAM、直连 /16 下的主机路由。
+  - 在持续 ping（每 2 ms 一个，IPv4、IPv6 各 20000 个）期间增删约 1250 条路由，其中包括覆盖被 ping 前缀的更长路由，没有丢包。
+  - 删除路由后回 ICMP 网络不可达；TTL 超时、超过 MTU（需要分片）由内核回 ICMP。
+  - 邻居 MAC 改变后，nexthop 原地更新。
+  - abort：
+    - 在 default 表加路由会触发 abort，之后流量走软件；写 `reload` 后回到硬件。
+    - 连续添加 /24 路由，约 1530 条（哈希 75%，cuckoo 搬移 483 次）时，有两条装不进哈希，TCAM 也满，触发 abort。切换瞬间 40000 个 ping 丢了 2 个。删除这些路由后 `reload` 没有丢包。
+    - 实测容量低于第 8 节估计的约 1700 条。
+- **C3：**
+  - VLAN 的 push、pop、swap 由硬件转发。
+  - 两个 VRF 的地址空间完全重叠时，VRF 之间互相隔离，VRF 内由硬件转发。
+  - 删除 VLAN 子接口、VRF 后，影子表一致，`dmesg` 没有警告。
+- **C4：**
+  - ipip、gre（带 key）、ip6tnl、ip6gre 四种隧道都 offload 成功。
+  - IPv4 内层经四种隧道、IPv6 内层经两种 IPv6 隧道，封装和解封装都在硬件中完成，共 1800 个 ping，没有上送。
+  - 发往本机隧道地址的流量由硬件解封装，再交给隧道 netdev。
+  - `tun_interop_vif.py` 的 18 个用例改成在 Linux 上配置后全部通过。期间 `l3_miss`、`ttl_expired`、`mtu_exceeded` 上送计数不变，没有隧道队列丢弃或引擎丢弃；只有 ARP/ND 保活造成的少量上送。
+- **C5：** debugfs、`ethtool -i/-S`、`ethtool xe0`（10000baseSR、FIBRE）在板上可用。关闭 `l3-offload` 后，该端口的 VIF 在 debugfs 中显示 `l3=0`，ping 改走软件（端口收包计数随之增长，RTT 约 163 ms）；重新打开后回到硬件（收包计数不变，RTT 0.12 ms）。
+
+## 17. 路由器 rootfs 与 Junos 风格 CLI
+
+`mini.py build busybox --router` 生成两样东西：系统镜像 `rootfs.squashfs`（zstd）和加载器 `loader.cpio`。`mini.py build linux --initramfs loader.cpio` 把加载器内嵌进内核（Image 约 8.4 MB）。系统镜像不在内核里，所以不受 os.kernel 12 MiB 的限制；第 18 节说明它怎么加载。系统镜像的内容：
+
+- 静态 musl、BusyBox，以及完整 iproute2 6.18（`ip`、`tc`、`bridge`、`ss` 等，覆盖 BusyBox 同名小工具）、libmnl、ethtool 6.15、dropbear 2026.95（只有服务端和 dropbearkey）、e2fsprogs 1.47.4（mke2fs、e2fsck、tune2fs）。
+- `/usr/sbin/cli`：Junos 风格 CLI，源码在 `firmware/linux/router/cli/`，开机由 `/init` 在串口上启动。退出后会重新拉起；`start shell` 进入 sh。
+- root 的登录 shell 是 cli：`ssh root@<fxp0 地址>` 直接进入 `root@ae350>`；`ssh root@<地址> 'show route'` 执行一条操作命令后退出。
+
+### 配置模型
+
+- `configure` 进入配置模式。支持 `set`/`delete`/`edit`/`up`/`top`/`show`、`commit [check | and-quit | comment]`、`rollback N`、`load (merge|override|replace|set) (FILE|terminal)`、`save`、`run`、`status`；`show | compare [rollback N]`、`| display set`。
+- 层级：`system`（host-name、domain-name、name-server、root-authentication、services ssh）、`interfaces`、`routing-options`（static route，`rib inet6.0`）、`routing-instances`（instance-type virtual-router 或 vrf）。
+- 管道：`match`、`except`、`find`、`count`、`last`、`no-more`、`save`。
+- 编辑：Tab 补全，`?` 列出候选，上下键翻历史。
+- 配置保存在 SD 卡的 CONFIG 分区（`/config`）：`router.conf`、`rollback/1.conf`–`9.conf`、`commit.log`。commit 先把当前配置复制成 `rollback/1.conf`，再原子替换 `router.conf`；文件和目录都 fsync。CONFIG 不存在时 `/config` 在 RAM 里，开机会提示。第一次开机从 `/etc/router-factory.conf` 复制出 `router.conf`；开机由 `cli --boot` 应用。
+- `system ntp { server ...; }`：commit 时启动 BusyBox ntpd。不写 server 时用 fxp0 DHCP 租约里的 NTP 服务器（option 42）。`show ntp status|associations`，`set date ntp [server]` 立即对时。板上没有 RTC，开机时间从 1970 年开始，对上时以前的日志和 commit 时间是 1970 年。
+
+### ssh 与 root 认证
+
+- `set system root-authentication plain-text-password` 提示输入两次密码，配置里只保存 SHA-512 crypt 串（`encrypted-password`）。`ssh-ed25519`、`ssh-rsa`、`ssh-ecdsa` 填公钥整行（加引号）。
+- commit 时写 `/etc/shadow`（没有密码时为 `*`）和 `/root/.ssh/authorized_keys`。
+- `system services ssh { port N; root-login allow|deny|deny-password; }`：commit 时启动、重启或停止 dropbear。只停监听进程，已建立的会话保留。主机密钥是 Ed25519，第一次启动时生成，存在 `/config/ssh/host_ed25519_key`，开机之间不变（CONFIG 不存在时每次开机重新生成）。
+- 默认配置打开了 `services ssh`，但设置 root-authentication 之前无法登录。
+- 串口和 ssh 可以同时开 CLI。commit 串行执行；另一会话先 commit 后，本会话没有未提交的修改时自动跟上，有修改时 commit 报 `configuration database modified`，用 `rollback 0` 丢弃修改并载入当前配置。
+
+### 名字映射
+
+| Junos | Linux |
+|---|---|
+| 未打 tag 端口的 `xe0 unit 0` | `xe0` |
+| `vlan-tagging` 端口的 `unit N vlan-id V` | `xe0.N`（VLAN V） |
+| `native-vlan-id V` 对应的 unit | 端口本身（不带 tag） |
+| `gr<N> unit U` | `gr<N>.U`（gre 或 ip6gre，按 `tunnel source` 的族） |
+| `ip<N> unit U` | `ip<N>.U`（ipip 或 ip6tnl `mode any`） |
+| `lo0.0` | `lo` |
+| routing-instance `X` | VRF 设备 `X`，表号 = 1000 + 名字哈希，冲突时顺延 |
+
+- 物理口的 `mtu` 是介质 MTU：Linux MTU = 值 − 14，打 tag 再 − 4。`family inet mtu` 直接设置三层 MTU。
+- IPv6 隧道设 `encaplimit none`，ttl 默认 64。
+- 一条 route 写多个 `next-hop` 就是 ECMP。
+
+### commit
+
+- 配置先编译成一组对象。每个对象有一条幂等的 `ip` 命令和对应的撤销命令。
+- 新旧配置比较后：
+  1. 先按相反阶段顺序撤销删掉的对象（`ip -force -batch`）。
+  2. 再应用新对象，以及受影响设备（重建、移入 VRF、状态改变）上的依赖对象（`ip -batch`，出错即失败）。
+  3. 最后单独装路由。装不进的路由只给警告（`not installed`），与 Junos 中不活跃的路由类似。
+- 第 2 步失败时，用旧配置恢复，commit 报错。
+- `CLI_DRY_RUN=1` 只打印要执行的 `ip` 命令，主机单元测试 `tests/mega138k_ae350/test_router_cli.py` 用它检查编译结果。
+
+### 操作命令
+
+`show version`（含正在运行的软件版本和槽）、`show interfaces [名字] [terse|brief|detail|extensive|descriptions]`、`show route [前缀] [table X] [exact]`、`show route summary|instance|forwarding-table`（Hardware 列显示 offload/trap）、`show arp`、`show ipv6 neighbors`、`show system commit|memory|processes|storage|uptime`、`show log messages`、`show chassis hardware`、`show pfe state|statistics traffic`、`clear arp`、`clear ipv6 neighbors`、`ping`/`traceroute [routing-instance X]`、`file list|show`、`request pfe reload`、`start shell`。软件和存储命令见第 18 节。
+
+### 板上验证（2026-12-23，r70）
+
+- `board linux --router-test` 通过：开机进入 CLI，默认配置已应用，并执行几条操作命令。
+- 用 CLI 以 set 形式输入第 16 节的整个测试拓扑（VLAN、native VLAN、四种隧道、静态路由、VRF `red`），一次 commit。四条隧道都 offload，`tun_interop_vif.py` 的 18 个用例全部通过，转发都在硬件中完成。
+- ssh（2026-12-23）：经串口用 `plain-text-password` 设置密码并加入 Ed25519 公钥后，从主机通过 fxp0 用公钥和密码都能登录，交互会话（Tab 补全、配置模式）和单条命令都正常。改成 `root-login deny-password` 后密码登录被拒，公钥仍可登录。
+- 已知限制：板上没有 RTC，没对上 NTP 前 commit 时间从 1970 年开始；通过串口连续输入整段配置时，曾有一次一行丢了字符（`next-hop` 缺失，commit check 报错），重新输入那一行后正常；原因未查明。
+
+## 18. 存储、启动与软件更新
+
+### SD 卡分区
+
+`request system storage initialize` 把卡重新分区（MBR，至少 8 GiB 的卡），剩余空间不分配：
+
+| 分区 | 文件系统 | 大小 | 卷标 | 挂载点 | 内容 |
+|---|---|---|---|---|---|
+| p1 | FAT32，可启动标志 | 2 GiB | BOOT | `/boot`，只读；更新软件时临时可写 | `boot.bin`、`bootslot.env`、`slot-a/`、`slot-b/` |
+| p2 | ext4 | 2 GiB | CONFIG | `/config` | 配置、rollback、commit.log、ssh 主机密钥 |
+| p3 | ext4 | 4 GiB | VAR | `/var` | `log/messages`（syslogd）、`tmp/`（软件包暂存）；`/var/run` 链接到 `/run` |
+
+- 命令会先把 `/config` 和日志复制到 RAM，分区格式化后再搬回去。
+- 从 SD 卡启动的系统正在使用这张卡，不能初始化。要先用开发启动（下文）。
+- 每次开机，CONFIG 和 VAR 先跑 `e2fsck -p` 再挂载。修不好的分区不挂载，相应目录留在 RAM 里。
+
+### 槽与 boot.bin
+
+- `boot.bin` 是 OpenSBI + U-Boot（`mini.py build uboot` 的输出，和 fw_payload.bin 是同一个文件）。BIOS 的 `boot sd` 先找 `boot.bin`，没有时再找旧名字 `fw_payload.bin`。
+- 每个槽目录：`kernel.img`（内嵌加载器的 Image）、`ae350-router.dtb`、`rootfs.squashfs`、`manifest.txt`（`name=ae350-router`、`version`、`hardware`、三个文件的 `<文件>.sha256`）。
+- `bootslot.env` 只有两行：`active=slot-a|slot-b` 和 `try=`。
+
+### 启动流程
+
+1. BIOS `boot sd` 加载 `boot.bin`。
+2. U-Boot `sdboot` 读 `bootslot.env`。
+   - 如果 `try` 非空：先把它清掉写回卡上（`fatwrite`），再启动 `try` 指定的槽。
+   - 否则启动 `active`。
+   - 槽的文件读不出来时改用 `active`。两个槽都不行时，最后尝试卡根目录的旧文件 `Image` 和 `mega138k_ae350.dtb`。
+3. U-Boot 加载 `slot-X/kernel.img` 和 DTB，各打印 CRC32，命令行加 `ae350.slot=slot-X`。
+4. 加载器（`firmware/linux/router/loader/init`）找到卷标 BOOT 的分区，只读挂上，把 `slot-X/rootfs.squashfs` 通过 loop 设备挂成下层，tmpfs 作上层，组成 overlayfs，然后 `switch_root`。根目录可写，但写入的内容重启后丢失（与 RouterOS 相同），持久数据只在 `/config` 和 `/var`。
+5. `/init` 挂上 CONFIG 和 VAR，启动 syslogd 和 fxp0 的 DHCP，运行 `cli --boot`。配置应用成功后，`ae350-software confirm` 把正在运行的槽写成 `active`。
+
+因此新槽只试一次：它没能起来时 `try` 已经清掉，下次开机回到原来的槽。U-Boot 只能发现加载失败；内核或系统在启动途中挂死时，要断电重启才会回到原来的槽（没有看门狗，见下文）。
+
+### 开发启动
+
+`board linux --initrd rootfs.squashfs` 不经过 SD 卡。BIOS 通过 TFTP 把 squashfs 放进 `os.initrd`（0x10000000，64 MiB），并在 DTB 副本的 `/chosen` 里写入 `linux,initrd-start/end`。内核把这个非 cpio 的 initrd 存成 `/initrd.image`（`CONFIG_BLK_DEV_RAM`），加载器用它代替槽里的镜像。`show version` 显示 `development image (loaded as the initrd)`。
+
+为此 fw_jump 不再内嵌 DTB（`FW_FDT_PATH` 只用于 fw_payload）。否则 OpenSBI 会把内嵌的副本搬到 os.dtb 上，覆盖 BIOS 加载的 DTB，`/chosen` 的修改就丢了。
+
+### 软件包与命令
+
+- `mini.py build router-package --machine mega138k_ae350 --kernel <linux result> --dtb <opensbi result> --rootfs <busybox result> --hardware-revision r70` 生成 `ae350-router-<版本>.tar`，内容就是一个槽目录的四个文件。默认版本是 `<UTC 日期>-<git sha>`；工作区有未提交修改时再加 `-dirty.HHMM`。
+- `request system software add <http://…|tftp://host/文件|路径>`：
+  1. 下载到 `/var/tmp/software`，核对 manifest 里的 sha256；
+  2. 写进没有在运行的那个槽：先写 `slot-X.new`，再核对一次，然后换名；
+  3. 设置 `try=`。如果 `active` 槽是空的，新槽直接成为 `active`。
+- `request system software rollback`：把另一个槽设为 `active`，下次开机生效。
+- `show system software`：显示启动的槽、`active`/`try` 和两个槽的版本。
+- `request system boot-loader install <url>`：原子替换 `boot.bin`。
+- `show system storage`：显示分区和挂载情况。
+- `request system storage initialize`：初始化存储，见上文。
+- `request system reboot`：只有内核检测到 SBI SRST 时才执行，否则提示断电重启。
+
+### 板上验证（2026-12-23，r70，SRAM 加载的 BIOS）
+
+依次验证了：
+
+1. 开发启动（squashfs initrd），`--router-test` 通过。
+2. `storage initialize` 分区、格式化，并接管 `/config`。
+3. `boot-loader install` 和 `software add` 装入 slot-a。
+4. commit 一条 NTP 配置后从 SD 启动：BIOS 加载 boot.bin，U-Boot 启动 slot-a，CRC 与主机文件一致，配置还在。
+5. `software add` 新版本到 slot-b：下次开机 U-Boot 清掉 `try`，启动 slot-b，Linux 确认后 `active=slot-b`。
+6. 把 `try` 改成不存在的 `slot-c`：U-Boot 加载失败后启动 slot-b。
+7. `software rollback` 后启动 slot-a。
+
+从 SD 开机到进入 CLI 约 25 秒，其中加载器挂 squashfs 约 8 秒，两个 ext4 分区的 e2fsck 和挂载约 11 秒。
+
+### 已知限制
+
+- OpenSBI 没有复位设备（`Platform Reboot Device: ---`，DTS 里没有看门狗和 SMU 节点），软件不能重启，也没有看门狗兜底。
+- 独立上电启动用的是 U7 Flash 里的 BIOS 和 U4 的位流。Flash 里现在是 r65，它的 BIOS 不认识 `boot.bin` 和 `os.initrd`。上面的测试都用 `board run` 把 r70 位流和新 BIOS 放进 SRAM。要脱离主机启动，需要把新 BIOS 和 r70 位流写进 Flash。
+- 试启动回退时（`try` 指向不存在的槽），有一次串口控制台在 `uname` 之后不再有输出，但系统已经起来（ssh 可以连接）。重复两次没能复现。

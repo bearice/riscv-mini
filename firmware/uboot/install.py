@@ -112,5 +112,23 @@ def install(src, machine):
     vendor_install.apply_patches(src, spec['patches'])
 
 
+def refresh_overlays(src, machine):
+    """Re-copy the repository-owned board, config and driver files into an
+    already prepared tree: install() runs only when the managed tree is
+    extracted. Files are rewritten only when their contents differ, so
+    unchanged objects are not rebuilt. Kconfig wiring and patches are not
+    replayed; changing those still needs a fresh tree."""
+    spec = MACHINES[machine]
+    board = port/'board'/spec['board']
+    pairs = [(path, src/'board'/spec['board']/path.relative_to(board))
+             for path in sorted(board.rglob('*')) if path.is_file()]
+    pairs += [(port/name, src/name) for name in spec.get('files', [])]
+    pairs += [(port/'drivers'/directory/(name+'.c'), src/'drivers'/directory/(name+'.c'))
+              for directory, name, *_ in spec.get('drivers', [])]
+    for source, destination in pairs:
+        if not destination.exists() or destination.read_bytes() != source.read_bytes().replace(b'\r\n', b'\n'):
+            vendor_install.copy(source, destination)
+
+
 if __name__ == '__main__':
     vendor_install.main(__doc__, MACHINES, install, inputs)

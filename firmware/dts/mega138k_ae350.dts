@@ -55,7 +55,8 @@
 	cpus {
 		#address-cells = <1>;
 		#size-cells = <0>;
-		timebase-frequency = <80000000>;
+		/* PLMT mtime counts the sys clock (RTC_CLK = sys in the CPU wrapper). */
+		timebase-frequency = <AE350_FABRIC_HZ>;
 
 		cpu0: cpu@0 {
 			device_type = "cpu";
@@ -68,7 +69,7 @@
 			riscv,priv-major = <1>;
 			riscv,priv-minor = <10>;
 			mmu-type = "riscv,sv32";
-			clock-frequency = <80000000>;
+			clock-frequency = <AE350_CPU_HZ>;
 			i-cache-size = <0x8000>;
 			i-cache-line-size = <64>;
 			d-cache-size = <0x8000>;
@@ -154,7 +155,7 @@
 		};
 
 #if AE350_SFP_PRESENT
-		/* Dual SFP+ 10G router: control-plane NIC xe-0_0_0/xe-0_0_1 over RouterDMA. */
+		/* Dual SFP+ 10G router: control-plane NIC xe0/xe1 over RouterDMA. */
 		router0: router@f80d0000 {
 			compatible = "riscv-mini,ae350-router";
 			reg = <AE350_ROUTER_BASE AE350_CSR_PAGE_BYTES>,

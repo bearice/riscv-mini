@@ -624,6 +624,10 @@ OS_DTB_BYTES = 0x00010000
 # reserved-memory nodes into the Linux tree loaded at os.dtb.
 OS_FIRMWARE_FDT_BASE = OS_DTB_BASE + OS_DTB_BYTES
 OS_FIRMWARE_FDT_BYTES = 0x00010000
+# Initrd the BIOS loads for a development boot (the router's rootfs.squashfs);
+# Linux keeps it reserved until the loader has copied it out.
+OS_INITRD_BASE = 0x10000000
+OS_INITRD_BYTES = 0x04000000
 OS_KERNEL_ALIGN = 0x00400000  # Sv32 Linux maps the kernel with 4 MiB pages
 OS_PAGE_OFFSET = 0xc0000000   # must equal CONFIG_PAGE_OFFSET
 OS_VMALLOC_BYTES = 0x20000000  # Linux Sv32: half of the 1 GiB kernel VA space
@@ -656,6 +660,7 @@ DDR_LAYOUT = (
     ('os.uboot', OS_UBOOT_BASE, OS_UBOOT_BYTES, ('bios', 'os')),
     ('os.dtb', OS_DTB_BASE, OS_DTB_BYTES, ('bios', 'os')),
     ('os.firmware-fdt', OS_FIRMWARE_FDT_BASE, OS_FIRMWARE_FDT_BYTES, ('os',)),
+    ('os.initrd', OS_INITRD_BASE, OS_INITRD_BYTES, ('bios', 'os')),
 )
 
 class AddressMap:
@@ -1137,6 +1142,7 @@ class AddressMap:
                 dtb=self.OS_DTB_BASE,
                 uboot=[self.OS_UBOOT_BASE, self.OS_UBOOT_BYTES],
                 firmware_fdt=[self.OS_FIRMWARE_FDT_BASE, self.OS_FIRMWARE_FDT_BYTES],
+                initrd=[self.OS_INITRD_BASE, self.OS_INITRD_BYTES],
                 page_offset=self.OS_PAGE_OFFSET,
                 vmalloc=[
                     self.OS_PAGE_OFFSET - self.OS_VMALLOC_BYTES,

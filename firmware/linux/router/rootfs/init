@@ -1,0 +1,73 @@
+#!/bin/sh
+# AE350 router system init. The loader mounted this image (rootfs.squashfs)
+# read-only under a tmpfs overlay: changes outside /config and /var last until
+# the next start. Persistent state lives on the SD card:
+#   CONFIG (ext4) -> /config   router.conf, rollback/, commit.log, ssh/
+#   VAR    (ext4) -> /var      log/, tmp/
+# Without the card both stay in RAM and the factory configuration applies.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export HOME=/root
+
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+[ -c /dev/null ] || mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mkdir -p /dev/pts /dev/shm /tmp /root /config /var /boot /run
+mount -t devpts devpts /dev/pts 2>/dev/null
+mount -t tmpfs -o mode=1777 tmpfs /tmp 2>/dev/null
+mount -t tmpfs -o mode=1777 tmpfs /dev/shm 2>/dev/null
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
+
+echo "ae350-router init ($(cat /run/system/slot 2>/dev/null || echo unknown) image)"
+hostname ae350
+ip link set lo up
+# Configured addresses survive admin down/up and VRF moves, as on Junos.
+sysctl -qw net.ipv6.conf.all.keep_addr_on_down=1 net.ipv6.conf.default.keep_addr_on_down=1 2>/dev/null
+sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 2>/dev/null
+
+# The SD card appears a few seconds into the boot.
+for i in 1 2 3 4 5; do
+    [ -b /dev/mmcblk0 ] && break
+    sleep 1
+done
+
+# Check, then mount an ext4 partition by label; returns non-zero when it is not there.
+persistent() {
+    dev=$(findfs LABEL=$1 2>/dev/null) || return 1
+    e2fsck -p "$dev" >/dev/null 2>&1
+    [ $? -ge 4 ] && { echo "storage: $1 ($dev) has errors e2fsck -p cannot fix; not mounted"; return 1; }
+    mount -t ext4 -o noatime "$dev" "$2" || { echo "storage: cannot mount $1 ($dev)"; return 1; }
+    echo "storage: $1 ($dev) on $2"
+}
+persistent CONFIG /config || echo "storage: no CONFIG partition; /config is RAM and is lost at power-off"
+persistent VAR /var || echo "storage: no VAR partition; /var is RAM"
+mkdir -p /var/log /var/tmp /config/rollback /config/ssh
+chmod 700 /config/ssh
+# pid files and sockets are per boot: /var/run is /run
+[ -L /var/run ] || { rm -rf /var/run; ln -s /run /var/run; }
+# BOOT: already mounted by the loader for an SD boot; read-only except while software changes it.
+if ! mountpoint -q /boot && dev=$(findfs LABEL=BOOT 2>/dev/null); then
+    mount -t vfat -o ro,noatime "$dev" /boot 2>/dev/null
+fi
+
+[ -f /config/router.conf ] || cp /etc/router-factory.conf /config/router.conf
+syslogd -O /var/log/messages -s 1024 -b 4
+
+# Management port: DHCP unless the configuration owns fxp0.
+if [ -d /sys/class/net/fxp0 ] && ! grep -q '^ *fxp0 ' /config/router.conf; then
+    ip link set fxp0 up
+    ( udhcpc -i fxp0 -s /usr/share/udhcpc/default.script -b -t 3 -T 2 -A 15 -O ntpsrv \
+        -p /var/run/udhcpc.fxp0.pid ) >/tmp/udhcpc.log 2>&1 &
+fi
+
+# Kernel info messages go to "show log messages", not over the cli.
+dmesg -n 4
+
+uname -a
+# A slot that came up and applied its configuration becomes the active one.
+cli --boot && ae350-software confirm
+
+# The console runs the cli; "start shell" opens /bin/sh, "exit" logs out and a new session starts.
+while true; do
+    setsid cttyhack /usr/sbin/cli
+    sleep 1
+done

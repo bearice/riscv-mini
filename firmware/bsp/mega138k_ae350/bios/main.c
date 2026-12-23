@@ -11,9 +11,11 @@ extern int payload_main(const struct bios_info *info);
 /* Loader image (48-byte little-endian header + payload): the format the ROM
  * accepts over UART and from the user-flash boot slot. */
 enum { IMAGE_MAGIC = 0x354d5652u, IMAGE_VERSION = 1, IMAGE_HEADER = 48, IMAGE_HEADER_CRC = 44 };
-/* `boot sd` loads OpenSBI+U-Boot (with its embedded FDT) from the SD root;
- * U-Boot then loads the Image and the Linux DTB itself. */
-static const char sd_payload[] = "fw_payload.bin";
+/* `boot sd` loads OpenSBI+U-Boot (with its embedded FDT) from the SD root:
+ * boot.bin, or fw_payload.bin on cards prepared before the rename. U-Boot then
+ * loads the Image and the Linux DTB itself. */
+static const char sd_payload[] = "boot.bin";
+static const char sd_payload_legacy[] = "fw_payload.bin";
 enum { AUTOBOOT_MS = 3000 };
 
 static uint8_t server_ip[4] = {169, 254, 25, 153};
@@ -83,6 +85,7 @@ static unsigned load_capacity(uint32_t addr) {
         /* os.uboot directly follows os.sbi: a FW_PAYLOAD image spans both. */
         {AE350_OS_SBI_BASE, AE350_OS_SBI_BYTES + AE350_OS_UBOOT_BYTES},
         {AE350_OS_DTB_BASE, AE350_OS_DTB_BYTES},
+        {AE350_OS_INITRD_BASE, AE350_OS_INITRD_BYTES},
         {AE350_BIOS_STAGING_BASE, AE350_BIOS_STAGING_BYTES},
         {AE350_BIOS_APP_BASE, AE350_BIOS_APP_LIMIT - AE350_BIOS_APP_BASE},
     };
@@ -127,7 +130,8 @@ static int load_file(const char *name, uint32_t addr) {
 
 static int boot_sd(void) {
     if (bios_mount()) { bios_puts("SD unavailable\r\n"); return -1; }
-    if (load_file(sd_payload, AE350_OS_SBI_BASE)) { bios_puts("BOOT SD FAIL\r\n"); return -1; }
+    const char *payload = bios_file_size(sd_payload) > 0 ? sd_payload : sd_payload_legacy;
+    if (load_file(payload, AE350_OS_SBI_BASE)) { bios_puts("BOOT SD FAIL\r\n"); return -1; }
     boot_opensbi();
     return -1;
 }

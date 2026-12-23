@@ -86,6 +86,10 @@ def build(store, run, args, dry):
         return
     key = hashlib.sha256(str((recipe, layout.software_layout())).encode()).hexdigest()
     with working(store, run, 'mega138k_ae350', 'uboot', key) as workspace:
+        # The managed vendor tree may have been prepared by an older build.
+        if args.source == LEGACY_SOURCE and source.exists():
+            from firmware.uboot.install import refresh_overlays
+            refresh_overlays(source, 'mega138k_ae350')
         prepare(store, run, 'uboot', source)
         run.result['uboot_source'] = run.result.pop('upstream_source')
         prepare(store, run, 'opensbi', opensbi)
@@ -120,7 +124,8 @@ def build(store, run, args, dry):
         if binary.stat().st_size > layout.OS_SBI_BYTES + layout.OS_UBOOT_BYTES:
             raise ValueError('fw_payload.bin exceeds the os.sbi + os.uboot load range')
         artifact, delivery = archive(store, run, args, workspace, {
-            'fw_payload.bin': binary, 'u-boot.bin': output/'u-boot.bin',
+            'fw_payload.bin': binary, 'boot.bin': binary,  # boot.bin: its name on the SD BOOT partition
+            'u-boot.bin': output/'u-boot.bin',
             'mega138k_ae350-u-boot.dtb': control, 'mega138k_ae350.dtb': linux_dtb,
             'u-boot.config': config})
         run.finish(artifact=artifact, binary=str(delivery/'fw_payload.bin'), sha256=file_hash(binary),

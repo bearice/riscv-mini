@@ -510,7 +510,7 @@ static void network_test(const char *host)
 {
     long fd=call(198,2,2,0,0,0,0); if(fd<0) die("IPv4 socket");
     /* "network HOST [PORT [IFACE]]": IFACE defaults to the RGMII port, fxp0 on
-     * AE350 (Junos-style names; the SFP+ router ports are xe-0_0_0/xe-0_0_1)
+     * AE350 (the SFP+ router ports are xe0/xe1)
      * and eth0 elsewhere. */
     char req[40]={0},name[16]="eth0",path[48];
     { long probe=open_file("/sys/class/net/fxp0",0);

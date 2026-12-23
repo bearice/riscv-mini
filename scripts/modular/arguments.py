@@ -10,6 +10,7 @@ from scripts.modular.storage import ROOT
 
 def busybox(parser):
     parser.add_argument("--tinycore", action="store_true", help="Build the AE350 Tiny Core desktop rootfs")
+    parser.add_argument("--router", action="store_true", help="Build the AE350 router rootfs: iproute2, ethtool and the Junos-style cli, no X11")
 
     parser.add_argument('--rootfs-only', action='store_true', help='Require an existing build with unchanged BusyBox config')
 
@@ -68,6 +69,13 @@ def matrix(parser):
     parser.add_argument('--configuration-only',action='store_true',help='CPU x SD profiles plus audio clock combinations')
 
 def nyancat(parser):    pass
+
+def router_package(parser):
+    parser.add_argument('--kernel', type=Path, help='AE350 (required): Linux Image with the router loader initramfs, or its build result.json')
+    parser.add_argument('--dtb', type=Path, help='(required) Linux DTB, or the OpenSBI/U-Boot build result.json')
+    parser.add_argument('--rootfs', type=Path, help='(required) Router rootfs.squashfs, or the busybox --router build result.json')
+    parser.add_argument('--hardware-revision', help='(required) Bitstream revision the image needs, recorded in manifest.txt (e.g. r70)')
+    parser.add_argument('--version', help='Package version; default <UTC date>-<git sha>[-dirty.HHMM]')
 
 def opensbi(parser):
 

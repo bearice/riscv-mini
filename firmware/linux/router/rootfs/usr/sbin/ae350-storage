@@ -1,0 +1,92 @@
+#!/bin/sh
+# AE350 router SD card layout (MBR):
+#   p1 BOOT    FAT32 2 GiB  boot.bin, bootslot.env, slot-a/, slot-b/   (U-Boot reads it)
+#   p2 CONFIG  ext4  2 GiB  /config: router.conf, rollback/, commit.log, ssh/
+#   p3 VAR     ext4  4 GiB  /var: log/, tmp/ (package downloads)
+#
+#   ae350-storage show
+#   ae350-storage initialize --yes    erase the card and create the layout
+set -u
+DISK=/dev/mmcblk0
+
+show() {
+    [ -b "$DISK" ] || { echo "no SD card"; return 1; }
+    echo "SD card: $DISK, $(($(cat /sys/block/mmcblk0/size) / 2048)) MiB"
+    for label in BOOT CONFIG VAR; do
+        dev=$(findfs LABEL=$label 2>/dev/null) || dev=
+        if [ -z "$dev" ]; then
+            printf '  %-7s missing\n' "$label"
+            continue
+        fi
+        part=${dev#/dev/}
+        mnt=$(awk -v d="$dev" '$1 == d { print $2 " (" $4 ")"; exit }' /proc/mounts)
+        printf '  %-7s %-16s %6s MiB  %s\n' "$label" "$dev" "$(($(cat /sys/class/block/$part/size) / 2048))" \
+            "${mnt:-not mounted}"
+    done
+}
+
+initialize() {
+    [ "${1:-}" = --yes ] || { echo "ae350-storage: initialize erases the SD card; pass --yes" >&2; return 2; }
+    [ -b "$DISK" ] || { echo "ae350-storage: no SD card" >&2; return 1; }
+    size=$(cat /sys/block/mmcblk0/size)
+    [ "$size" -ge $(((1 + 2048 + 2048 + 4096) * 2048)) ] || { echo "ae350-storage: card smaller than 8 GiB" >&2; return 1; }
+    # The configuration and the logs move to the new partitions.
+    save=/tmp/storage-save
+    rm -rf $save && mkdir -p $save/config $save/log
+    cp -a /config/. $save/config/ 2>/dev/null
+    cp -a /var/log/. $save/log/ 2>/dev/null
+    # Nothing on the card may stay mounted. A system started from an SD slot runs from
+    # BOOT itself: initialize the card from a development (initrd) boot instead.
+    for m in $(awk -v d="$DISK" 'index($1, d) == 1 { print $2 }' /proc/mounts | sort -r); do
+        umount "$m" || { echo "ae350-storage: $m is busy (a system started from the SD card cannot erase it)" >&2; return 1; }
+    done
+    losetup -a 2>/dev/null | grep -q "$DISK" && { echo "ae350-storage: a loop device uses the card" >&2; return 1; }
+    echo "erasing the partition table and the old boot sector"
+    # The first MiB holds the MBR, a whole-card FAT boot sector and its backup: clear them all.
+    dd if=/dev/zero of="$DISK" bs=1M count=1 conv=fsync 2>/dev/null || return 1
+    echo "partitioning: BOOT 2 GiB, CONFIG 2 GiB, VAR 4 GiB"
+    # BusyBox fdisk defaults every first sector to 63: give each range explicitly (512-byte sectors).
+    g=4194304
+    printf '%s\n' o \
+        n p 1 2048 $((2048 + g - 1)) \
+        n p 2 $((2048 + g)) $((2048 + 2 * g - 1)) \
+        n p 3 $((2048 + 2 * g)) $((2048 + 4 * g - 1)) \
+        t 1 c a 1 w | fdisk "$DISK" >/dev/null 2>&1
+    blockdev --rereadpt "$DISK" 2>/dev/null
+    for i in 1 2 3 4 5; do
+        [ -b ${DISK}p3 ] && break
+        sleep 1
+    done
+    [ -b ${DISK}p3 ] || { echo "ae350-storage: the kernel did not pick up the new partitions" >&2; return 1; }
+    echo "formatting BOOT (FAT32)"
+    mkfs.vfat -F 32 -n BOOT ${DISK}p1 >/dev/null || return 1
+    echo "formatting CONFIG (ext4)"
+    mke2fs -q -F -t ext4 -L CONFIG -E lazy_itable_init=1,lazy_journal_init=1,nodiscard ${DISK}p2 || return 1
+    echo "formatting VAR (ext4)"
+    mke2fs -q -F -t ext4 -L VAR -E lazy_itable_init=1,lazy_journal_init=1,nodiscard ${DISK}p3 || return 1
+    sync
+    adopt CONFIG /config $save/config
+    adopt VAR /var ""
+    mkdir -p /var/log /var/tmp && cp -a $save/log/. /var/log/ 2>/dev/null
+    [ -L /var/run ] || { rm -rf /var/run; ln -s /run /var/run; }
+    mount -t vfat -o ro,noatime ${DISK}p1 /boot
+    # syslogd kept the old /var/log/messages open
+    killall syslogd 2>/dev/null; syslogd -O /var/log/messages -s 1024 -b 4
+    rm -rf $save
+    echo "storage initialized: /config and /var are on the SD card now"
+}
+
+# Mount a new ext4 partition over a directory, carrying over what the RAM copy held.
+adopt() {
+    label=$1 dir=$2 from=$3
+    dev=$(findfs LABEL=$label) || { echo "ae350-storage: $label not found" >&2; return 1; }
+    mount -t ext4 -o noatime "$dev" "$dir" || { echo "ae350-storage: cannot mount $label" >&2; return 1; }
+    [ -n "$from" ] && cp -a "$from/." "$dir/"
+    sync
+}
+
+case "${1:-show}" in
+    show) show ;;
+    initialize) shift; initialize "$@" ;;
+    *) echo "usage: ae350-storage show | initialize --yes" >&2; exit 2 ;;
+esac

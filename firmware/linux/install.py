@@ -50,7 +50,9 @@ def install_drivers(src, selection):
             destination.write_bytes(contents)
         kconfig = folder / 'Kconfig'
         extra = {'SND_AE350_PLAYBACK': '\tselect SND_PCM\n', 'SND_RISCV_MINI': '\tselect SND_PCM\n',
-                 'MINI_IRQ': '\tselect LITEX\n'}.get(config, '')
+                 'MINI_IRQ': '\tselect LITEX\n',
+                 # the router driver offloads IPv4/IPv6 routes, 802.1Q and IP tunnels
+                 'NET_AE350_ROUTER': '\tdepends on INET && IPV6=y && VLAN_8021Q\n'}.get(config, '')
         config_text = kconfig.read_text()
         if f'config {config}\n' not in config_text:
             with kconfig.open('a') as f:
@@ -78,6 +80,8 @@ def refresh_overlays(src, machine):
     install_drivers(src, drivers + ([ae350_audio_driver, ae350_sd_driver, ae350_eth_driver, ae350_router_driver]
                                     if machine == 'mega138k_ae350' else []))
     _sync(src / 'drivers/usb/host/riscv_mini_usb_port.h', port / 'riscv_mini_usb_port.h')
+    if machine == 'mega138k_ae350':
+        _sync(src / 'drivers/net/ethernet/riscv_mini_ae350_router_lpm.h', port / 'riscv_mini_ae350_router_lpm.h')
     fb = src / 'drivers/video/fbdev'
     for name in ('riscv_mini_fb.c', 'riscv_mini_ae350_regs.h', 'ae350_gfx3d_uapi.h',
                  'riscv_mini_ae350_fb.c'):
@@ -91,6 +95,8 @@ def install(src, machine):
     selection = drivers + ([ae350_audio_driver, ae350_sd_driver, ae350_eth_driver, ae350_router_driver]
                            if machine == 'mega138k_ae350' else [])
     install_drivers(src, selection)
+    if machine == 'mega138k_ae350':
+        _sync(src / 'drivers/net/ethernet/riscv_mini_ae350_router_lpm.h', port / 'riscv_mini_ae350_router_lpm.h')
     usb_make = src / 'drivers/usb/Makefile'
     (src / 'drivers/usb/host/riscv_mini_usb_port.h').write_bytes(
         (port / 'riscv_mini_usb_port.h').read_bytes().replace(b'\r\n', b'\n'))

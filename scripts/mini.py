@@ -208,7 +208,7 @@ def parser():
             op.add_argument('--dtb',type=Path,help='AE350 flattened device tree')
             op.add_argument('--os-image',type=Path,required=True,help='20K: matching OpenSBI/U-Boot OSB1 image. AE350: OpenSBI fw_jump.bin (BIOS loads Image and DTB) or OpenSBI+U-Boot fw_payload.bin (U-Boot loads them); --sd-install needs fw_payload.bin')
             op.add_argument('--kernel',type=Path,required=True,help='Uncompressed RV32 Linux Image with embedded /init')
-            op.add_argument('--initrd',type=Path,help='External BusyBox initrd.cpio.gz; verifies the shell instead of embedded selftests')
+            op.add_argument('--initrd',type=Path,help='External initrd: 20K BusyBox initrd.cpio.gz (verifies the shell); AE350 router rootfs.squashfs')
             op.add_argument('--host-ip',default='169.254.25.153')
             op.add_argument('--board-ip',help='AE350 BIOS address; default .20 (or .21) of the subnet --host-ip has on its NIC')
             op.add_argument('--tftp-python',default=sys.executable,help='Firewall-allowed Python to run the existing read-only TFTP server')
@@ -216,11 +216,13 @@ def parser():
             op.add_argument('--devices',action='store_true',help='Also verify native Linux device drivers. 20K: SD/Flash reads and UDP echo. AE350: USB disk reads plus a saved/rewritten/restored 256 KiB tail')
             op.add_argument('--usb-readonly',action='store_true',help='AE350: read USB disk first MiB twice and collect driver/IRQ evidence; no media writes')
             op.add_argument('--sd-install',action='store_true',help='AE350: replace Image/fw_payload.bin/mega138k_ae350.dtb in the SD root, then `boot sd`: the BIOS starts fw_payload.bin and U-Boot loads Image and the DTB')
+            op.add_argument('--sd-boot',action='store_true',help='AE350: transfer nothing, BIOS `boot sd`: BOOT:/boot.bin (--os-image) starts and U-Boot boots the active A/B slot; the loaded boot.bin, kernel.img and DTB must match --os-image/--kernel/--dtb')
             op.add_argument('--uboot-load',choices=('sd','net'),default='sd',help='AE350 with fw_payload.bin: U-Boot loads Image and the DTB from the SD card (`run sdboot`) or over TFTP from --host-ip')
             op.add_argument('--uboot-command',action='append',default=[],metavar='COMMAND',help='AE350 with fw_payload.bin: stop autoboot and run this U-Boot command before loading; repeatable, output kept in the receipt')
             graphics = op.add_mutually_exclusive_group()
             graphics.add_argument('--desktop-test', action='store_true', help='AE350: verify Tiny Core, desktop extension, JWM and terminal PTY')
             graphics.add_argument('--x11-test',action='store_true',help='AE350: boot graphical BusyBox/Xfbdev rootfs and run automated X11 + OpenGL SW/HW verification')
+            graphics.add_argument('--router-test', action='store_true', help='AE350: boot the router rootfs (build busybox --router) and check the Junos-style cli, iproute2 and the PFE state')
         if name == 'build' and 'gateware' in (getattr(op, 'choices', {}) or {}):
             pass
         if name in ('run','update','verify'):
