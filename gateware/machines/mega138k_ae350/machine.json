@@ -62,7 +62,9 @@
     "route_option": 0,
     "replicate_resources": true,
     "gfx2d": false,
-    "ethernet_rx_delay_ps": 2500
+    "ethernet_rx_delay_ps": 2500,
+    "loopback_depth": 4,
+    "sfp_rx_monitor": false
   },
   "ip": {
     "cpu": {

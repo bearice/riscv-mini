@@ -17,7 +17,7 @@
 | AE350/A25 | CPU、MMU、32KiB I/D cache、64KiB ILM/DLM、调试 | 首版直接使用，替代Vex与旧L2启动结构；地址/初始化/cache维护单独验收 |
 | AE350 PLIC/PLMT | 中断和机器timer；16个用户中断入口 | 替代Vex私有IRQ CSR和旧机器timer适配；统一由BSP提供 |
 | AE350 UART1/2 | UART，兼容16550类寄存器，FIFO与DMA握手 | 主控台优先UART2，接BL616 N16/P15；无需再实例化LiteX UART，注意厂商示例和LiteX默认实现并不自动相同 |
-| AE350 PIT/RTC/WDT/SMU | 定时、PWM相关功能、看门狗、时钟/电源管理 | timebase/周期中断直接复用；风扇PWM可评估PIT，tach计数和引脚驱动仍需实现；WDT在故障恢复可诊断后启用 |
+| AE350 PIT/RTC/WDT/SMU | 定时、PWM相关功能、看门狗、时钟/电源管理 | timebase/周期中断直接复用；风扇PWM可评估PIT，tach计数和引脚驱动仍需实现；硬核 WDT（ATCWDT200）不用：它只复位 CPU，fabric DMA 与 DDR 继续运行；整机看门狗与软件复位用 fabric 系统控制页（0xf8001000，见 [地址图](address-map.md)） |
 | AE350 GPIO | 32路GPIO、方向和中断等 | 本机使用硬GPIO输入；LED输出和去抖/事件聚合由板级fabric逻辑提供，见板级I/O合同 |
 | AE350 SPI/I2C | 硬外围控制器、FIFO/DMA相关能力 | 用于板级管理及适用的SPI设备；专用Flash boot路径与普通SPI外设要分别确认引脚所有权/模式，不能直接当成同一个接口 |
 | AE350 DMAC | 多通道、硬件握手、链式传输 | 优先memcpy与audio/mic FIFO；导出DMA_REQ/ACK需显式启用，通道/请求路由及cache ownership仍需driver；不等于自动snoop |

@@ -29,6 +29,21 @@ from mini_ops.mega138k_ae350.ae350_payload import resolve_payload, payload_file
 BANNER = rb'(?:^|\n)(riscv-mini AE350 ROM [0-9a-f]+\r\nPOST [0-9a-f]+\r\n(?:DDR INIT OK|ERR DDR INIT; DLM/JTAG only)\r\nBL> )$'
 
 
+def rom_copies(map_path, rom):
+    """The sections the ROM copies out of its image and runs from (its hard-ILM
+    loader), as (run address, bytes), from the bootloader's link map."""
+    import re
+    symbols = {name: int(value, 16) for value, name in
+               re.findall(r'^\s+(0x[0-9a-f]+)\s+(__ilm_start|__ilm_end|__ilm_load) = ', map_path.read_text(), re.M)}
+    if set(symbols) != {'__ilm_start', '__ilm_end', '__ilm_load'}:
+        raise ValueError('Bootloader link map lacks the ILM copy symbols: %s' % map_path)
+    offset = symbols['__ilm_load'] - amap.ROM_BASE
+    size = symbols['__ilm_end'] - symbols['__ilm_start']
+    if offset < 0 or offset + size > len(rom):
+        raise ValueError('Bootloader ILM copy lies outside boot.bin: %s' % map_path)
+    return [(symbols['__ilm_start'], rom[offset:offset + size])]
+
+
 def wait_loader(session, build_id, timeout):
     text = session.fresh_banner(timeout, pattern=BANNER).decode('ascii', 'replace')
     if 'POST 600d0000' not in text or 'BL> ' not in text:
@@ -105,6 +120,12 @@ def perform_upload(args, selected=None):
                          payload_bytes=len(payload), image_bytes=len(image),
                          image_sha256=file_hash(op.path / 'image.bin'),
                          abi=hex(abi), flash_written=False)
+        keep = getattr(args, 'keep_configuration', False)
+        op.report['configuration_kept'] = bool(keep)
+        if keep:
+            # Nothing reads the running bitstream back: only its ROM is compared.
+            op.report['running_configuration'] = ('kept: not reprogrammed or read back; the selected '
+                                                  'gateware is assumed, only its ROM is verified')
         if args.dry_run:
             op.report.update(passed=True, dry_run=True)
             op.save()
@@ -114,11 +135,20 @@ def perform_upload(args, selected=None):
         hardware.open_serial()
         log = hardware.open_log('uart.log')
         session = BootSession(hardware.port, log)
-        hardware.program(root / 'gateware/impl/pnr/project.fs', cable_serial=getattr(args, 'cable_serial', None))
+        # --keep-configuration: the FPGA keeps running its configuration (for example
+        # after a sysctl watchdog/software reset, whose state a reprogram would erase).
+        # The hart must sit in the ROM; it is restarted by CPU JTAG after the ROM
+        # readback matches the selected bootloader, and the ROM's own ABI check
+        # refuses an image for other hardware. A different bitstream with the same
+        # ROM and ABI is not detected (running_configuration in the receipt).
+        if not keep:
+            hardware.program(root / 'gateware/impl/pnr/project.fs', cable_serial=getattr(args, 'cable_serial', None))
 
-        def restart():
-            boot = store.get(ref)['dependencies']['bootloader']
-            hardware.restart_rom(expected_rom=(store.path(boot) / 'outputs/boot.bin').read_bytes())
+        def restart(require_rom_idle=False):
+            outputs = store.path(store.get(ref)['dependencies']['bootloader']) / 'outputs'
+            rom = (outputs / 'boot.bin').read_bytes()
+            hardware.restart_rom(expected_rom=rom, require_rom_idle=require_rom_idle,
+                                 rom_copies=rom_copies(outputs / 'boot.map', rom) if require_rom_idle else ())
 
         def wait_banner():
             return wait_loader(session, build_id, args.timeout)
@@ -128,9 +158,11 @@ def perform_upload(args, selected=None):
             # own reset banner is captured directly. If the banner was missed during
             # programmer disconnect, restart via JTAG when available.
             try:
+                if keep:
+                    restart(require_rom_idle=True)
                 op.record('banner', text=wait_loader(session, build_id, args.timeout))
             except (TimeoutError, RuntimeError):
-                if args.cpu_jtag_location:
+                if args.cpu_jtag_location and not keep:
                     restart()
                     op.record('banner', text=wait_banner())
                 else:

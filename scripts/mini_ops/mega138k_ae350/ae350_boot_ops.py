@@ -27,6 +27,7 @@ class RunRequest:
     timeout: float | None = None
     suite: str | None = None
     dry_run: bool = False
+    keep_configuration: bool = False
 
     def __post_init__(self):
         # The shared board CLI uses strings (including "auto") for locations.
@@ -47,7 +48,10 @@ class RunRequest:
             problems.append('--timeout must be positive')
         if self.suite is not None and self.suite not in SUITES:
             problems.append('unsupported suite %r (choose from %s)' % (self.suite, ', '.join(SUITES)))
-        needs_cpu = (self.operation in ('recover', 'verify')) or bool(self.self_test) or (self.repeat or 1) > 1
+        needs_cpu = ((self.operation in ('recover', 'verify')) or bool(self.self_test) or (self.repeat or 1) > 1
+                     or self.keep_configuration)
+        if self.keep_configuration and (self.operation != 'run' or self.self_test or (self.repeat or 1) > 1):
+            problems.append('--keep-configuration is a single plain run upload')
         if needs_cpu and not self.cpu_jtag_location:
             problems.append('this request needs --cpu-jtag-location')
         if self.port is not None and not (re.fullmatch(r'COM[1-9][0-9]*', str(self.port).upper())
@@ -81,7 +85,8 @@ def perform(args, root, ref, build_id):
         payload=getattr(args, 'payload', None), repeat=getattr(args, 'repeat', None),
         location=getattr(args, 'location', None),
         self_test=getattr(args, 'self_test', False), timeout=getattr(args, 'timeout', None),
-        suite=getattr(args, 'suite', None), dry_run=getattr(args, 'dry_run', False)).validate()
+        suite=getattr(args, 'suite', None), dry_run=getattr(args, 'dry_run', False),
+        keep_configuration=getattr(args, 'keep_configuration', False)).validate()
     if request.suite and request.suite not in ('firmware', 'boot', 'loader'):
         raise ValueError('unsupported suite')
     if request.operation == 'recover':
@@ -102,7 +107,8 @@ def _engine_args(request, self_test=False, repeat=1):
         payload=request.payload, port=request.port or 'COM9',
         cpu_jtag_location=request.cpu_jtag_location, location=request.location,
         timeout=request.timeout or 30, repeat=repeat, self_test=self_test,
-        dry_run=request.dry_run, operation=request.operation, suite=request.suite)
+        dry_run=request.dry_run, operation=request.operation, suite=request.suite,
+        keep_configuration=request.keep_configuration)
     return ns
 
 

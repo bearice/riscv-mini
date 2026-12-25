@@ -204,8 +204,11 @@ def main():
         check('ethernet dma id', err == 0 and value == 0xae350e03, hex(value))
         err, value, _ = yield from apb(cpu, False, amap.ETH_BASE + 0x14)
         check('ethernet mtu', err == 0 and value == 1530, hex(value))
-        err, _, _ = yield from apb(cpu, False, amap.SYSINFO_BASE + 0x1000)
+        err, _, _ = yield from apb(cpu, False, amap.SYSINFO_BASE + 0x6000)
         check('unmapped apb errors', err == 1, err)
+        if not amap.USB_PRESENT:
+            err, value, _ = yield from apb(cpu, False, amap.USB_BASE)
+            check('absent usb page errors', err == 1 and value == 0, (err, hex(value)))
         err, _, _ = yield from apb(cpu, False, amap.DDR_CSR_BASE + 1)
         check('unaligned apb errors', err == 1, err)
         err, value, _ = yield from apb(cpu, False, amap.DDR_CSR_BASE)

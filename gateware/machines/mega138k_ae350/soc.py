@@ -37,7 +37,7 @@ gowin_special_overrides[TempAdc] = GowinTempAdc
 from gateware.gowin_platform import create_platform
 from gateware.machines.mega138k_ae350.ports import bind_ports
 from gateware.machines.mega138k_ae350.address_map import AddressMap
-from gateware.machines.mega138k_ae350.clock import ClockReset, PLLStatusSynchronizer
+from gateware.machines.mega138k_ae350.clock import ClockReset, DDRRelease, PLLStatusSynchronizer
 
 # Forwarding-engine clock (``rtr``). 85 MHz gives ingress line rate for every frame
 # length >= 60 B with the arbiter's 1-cycle frame gap (6 / 5.5625 * 78.125 MHz).
@@ -57,7 +57,7 @@ DDR3_CTRL = ('cs_n','ras_n','cas_n','we_n','cke','odt','reset_n')
 
 class GowinDDR3(LiteXModule):
     """Gowin_PLL_DDR3 + DDR3_Memory_Interface_Top with an ``ddr`` clock domain."""
-    def __init__(self, platform, pads, *, controller_module, pll_module, pll_initialization=False):
+    def __init__(self, platform, pads, *, controller_module, pll_module, pll_initialization=False, pll_reset=0):
         ui = DDR3UI()
         self.ui = ui
         self.clk_out = Signal()
@@ -73,9 +73,16 @@ class GowinDDR3(LiteXModule):
         memory_clk = Signal(name_override='ddr3_memory_clk')
         pll_stop = Signal()
         # Vendor Gowin_PLL_DDR3: 50 MHz in, CLKOUT0 50 MHz (IP reference clock),
-        # CLKOUT2 = the DDR clock of the selected IP point.
+        # CLKOUT2 = the DDR clock of the selected IP point. ``pll_reset`` is the
+        # board reset hold: a watchdog/software/key reset stops the DDR clocks
+        # and restarts the PLL_INIT search. The controller (synchronous reset,
+        # rst_n low only while its clocks are stopped) freezes and resumes with
+        # its previous calibration when the PLL relocks; clock.DDRRelease holds
+        # the CPU until then. The controller's rst_n with the memory clock
+        # running instead did not reliably recover from a reset taken during
+        # DDR traffic (about half failed).
         self.specials += Instance(pll_module, name='ddr3_pll',
-            i_clkin=clk50, i_reset=0,
+            i_clkin=clk50, i_reset=pll_reset,
             i_enclk0=1, i_enclk2=pll_stop,
             o_clkout0=clk_ref, o_clkout2=memory_clk, o_lock=self.pll_lock,
             **({'i_init_clk': clk50} if pll_initialization else {}))
@@ -208,7 +215,8 @@ class DDRSoC(LiteXModule):
         self.ddr = GowinDDR3(platform, pads, controller_module=config.artifacts['ddr3']['module'],
                              pll_module=config.artifacts['ddr_pll']['module'],
                              pll_initialization=any(Path(name).name.lower() == 'pll_init.v'
-                                 for name in config.artifacts['ddr_pll']['files']))
+                                 for name in config.artifacts['ddr_pll']['files']),
+                             pll_reset=self.crg.system_reset.hold)
 
         # DDR UI clock domain and its asynchronous reset.
         self.cd_ddr = ClockDomain('ddr')
@@ -233,30 +241,14 @@ class DDRSoC(LiteXModule):
         calib_mem = Signal()
         self.specials += MultiReg(self.ddr.init_calib_complete, calib_mem, 'mem')
 
-        # Calibration watchdog and CPU release in the always-running sys domain.
-        self.calib_timeout = calib_timeout = Signal()
-        self.calib_cycles = calib_cycles = Signal(32)
-        cpu_hold = Signal(reset=1)
-        wait = Signal(28)
-        cycles_latched = Signal()
+        # Calibration watchdog and CPU release in the always-running sys domain:
+        # the DDR interface must have been seen down since this sys reset and
+        # be back (lock and calibration) for a settle time.
+        self.ddr_release = DDRRelease(calib_sys, lock_sys, ae350_map.FABRIC_HZ // 4)
+        self.calib_timeout = calib_timeout = self.ddr_release.timeout
+        self.calib_cycles = calib_cycles = self.ddr_release.cycles
+        cpu_hold = self.ddr_release.cpu_hold
         self.comb += self.cpu.reset.eq(cpu_hold)
-        self.sync += [
-            If(~calib_sys,
-                If(wait != ae350_map.FABRIC_HZ // 4,
-                    wait.eq(wait + 1),
-                ).Else(
-                    calib_timeout.eq(1),
-                ),
-            ).Else(
-                If(~cycles_latched,
-                    calib_cycles.eq(wait),
-                    cycles_latched.eq(1),
-                ),
-            ),
-            If(calib_sys | calib_timeout,
-                cpu_hold.eq(0),
-            ),
-        ]
 
         # Liveness of the DDR UI clock, sampled from the ddr domain.
         alive = Signal(16)
@@ -394,7 +386,8 @@ class DDRSoC(LiteXModule):
             # The forwarding engine runs in its own ``rtr`` clock, decoupled from the
             # 78.125 MHz MAC by the SFP subsystem's dual-clock frame FIFOs.
             self.sfp = EthernetSFP10G(platform, platform.request('sfp0'), platform.request('sfp1'),
-                                      client_domain='rtr', client_locked=self.crg.router_pll.locked)
+                                      client_domain='rtr', client_locked=self.crg.router_pll.locked,
+                                      rx_monitor=config.rtl.sfp_rx_monitor)
             self.async_reset_nets.extend(self.sfp.async_reset_nets)
             self.specials += AsyncResetSynchronizer(self.crg.cd_rtr, self.sfp.reset_async)
             self.router = ClockDomainsRenamer({'eth_xgmac': 'rtr'})(RouterTop(ram_bytes=ae350_map.DDR_SIZE))
@@ -448,7 +441,7 @@ class DDRSoC(LiteXModule):
                           video.max_wait.eq(arbiter.max_video_wait),
                           video.memory_fault.eq(arbiter.unexpected_response),
                           video.reset.eq(ResetSignal('sys') | ~self.ddr.init_calib_complete |
-                                         ~self.crg.hdmi_pll.locked)]
+                                         ~self.ddr.pll_lock | ~self.crg.hdmi_pll.locked)]
             hdmi_audio_if = self.ext.audio.hdmi if self.ext.audio is not None else None
             self.submodules.hdmi_audio = HDMIAudio(hdmi_audio_if, video.pixels) if hdmi_audio_if is not None else None
             self.hdmi_phy = phy = GowinHDMIPHY(
@@ -609,6 +602,11 @@ class DDRSoC(LiteXModule):
         platform.add_period_constraint(platform.lookup_request('cpu_jtag').tck, 10000)
         self.specials += Tristate(platform.request('fan_pwm'), 0, self.ext.sense.pull)
         self.comb += self.ext.sense.tach.eq(platform.request('fan_tach'))
+        # Watchdog and software reset hold the board reset; the cause comes back.
+        reset_request = self.crg.system_reset
+        self.comb += [reset_request.cause.eq(self.ext.sysctl.cause),
+                      reset_request.request.eq(self.ext.sysctl.request),
+                      self.ext.sysctl.cause_in.eq(reset_request.last_sys)]
 
         # Extra timing constraints the LiteX backend cannot express:
         # the DDR user clock and memory clock are unrelated to the fabric clocks.
@@ -624,6 +622,10 @@ class DDRSoC(LiteXModule):
                 # uses clk50. Only the metastability catcher is exempt; the
                 # second stage and every status consumer remain timed.
                 'set_false_path -to [get_pins {%s}]' % self.lock_status.first_stage_pin,
+                # System reset request/cause between sys and the resetless clk50
+                # input domain: only the catcher stage is exempt.
+                *['set_false_path -to [get_pins {%s}]' % pin
+                  for pin in self.crg.system_reset.first_stage_pins],
                 # Asynchronous reset assertion into 2-FF synchronizers; their
                 # synchronous release (D chain) remains timed.
                 'set_false_path -through [get_nets {%s}]' % ' '.join(

@@ -249,7 +249,7 @@ int main(void) {
     for(unsigned direction=0;direction<2;direction++)for(unsigned selector=0;selector<16;selector++) {
         for(unsigned enabled=0;enabled<2;enabled++) {
             W(AE350_DMA_SVC_BASE+0xc)=1;
-            if(direction)for(unsigned word=0;word<16;word++)W(AE350_LOOPBACK_DATA)=0x13572468u;
+            if(direction)for(unsigned word=0;word<AE350_LOOPBACK_DEPTH;word++)W(AE350_LOOPBACK_DATA)=0x13572468u;
             W(AE350_DMA_SVC_BASE+0xc)=enabled?2u:0u;
             W(AE350_DMAC_BASE+0x30)=0x00010101u;
             W(AE350_DMAC_BASE+0x44)=1;

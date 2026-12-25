@@ -65,11 +65,14 @@ class EthernetSFP10G(LiteXModule):
 
     ID_VALUE = 0xAE350F02  # v2: Dual 10GBASE-R + 128-bit XGMAC128
 
-    def __init__(self, platform, sfp0_pads, sfp1_pads, client_domain='eth_xgmac', client_locked=None):
+    def __init__(self, platform, sfp0_pads, sfp1_pads, client_domain='eth_xgmac', client_locked=None,
+                 rx_monitor=True):
         """``client_domain``: clock domain of ``ext_rx`` / ``ext_tx``. When it is not
         ``eth_xgmac``, the RX/TX frame FIFOs become dual-clock frame stores and the
         loopback / cross-forward muxes run in the client domain; ``client_locked`` is
-        the client clock's PLL lock and holds both domains in reset with the MAC PLL."""
+        the client clock's PLL lock and holds both domains in reset with the MAC PLL.
+        ``rx_monitor`` builds the XGMII character counters (+0x40/+0x80); without
+        them those words read as zero and global status bit 8 is clear."""
         # APB CSR interface (50 MHz sys domain)
         self.off = Signal(12)
         self.wdata = Signal(32)
@@ -291,12 +294,13 @@ class EthernetSFP10G(LiteXModule):
             self.macs.append(mac)
             self.rx_fifos.append(rx_buf)
             # Character-level counters between the gearbox and the MAC: a frame whose
-            # /S/ is lost never reaches the MAC's own counters.
-            mon = ClockDomainsRenamer('eth_xgmac')(XGMIIRxMonitor())
-            setattr(self.submodules, f'rx_mon{idx}', mon)
-            self.rx_monitors.append(mon)
-            self.comb += [mon.rxd.eq(gb.rx128_d), mon.rxc.eq(gb.rx128_c),
-                          mon.drop.eq(rx_fifo.dropped | rx_fifo.truncated)]
+            # /S/ is lost never reaches the MAC's own counters. Debug only.
+            if rx_monitor:
+                mon = ClockDomainsRenamer('eth_xgmac')(XGMIIRxMonitor())
+                setattr(self.submodules, f'rx_mon{idx}', mon)
+                self.rx_monitors.append(mon)
+                self.comb += [mon.rxd.eq(gb.rx128_d), mon.rxc.eq(gb.rx128_c),
+                              mon.drop.eq(rx_fifo.dropped | rx_fifo.truncated)]
 
             loopback_sync = Signal()
             self.specials += MultiReg(ctrl[idx][2], loopback_sync, cd_client)
@@ -395,11 +399,15 @@ class EthernetSFP10G(LiteXModule):
 
         # MAC statistics: one shared snapshot instead of a 2-stage MultiReg per
         # counter; each value read is a value the counter really held.
+        # Without the RX monitors their words read as constant zero (no mirror slots).
         mon_sys = [[Signal(32) for _ in range(2)] for _ in range(5)]
-        stat_sys = [rx_frames_sys, rx_bytes_sys, rx_crc_err_sys, tx_frames_sys, tx_bytes_sys, *mon_sys]
-        stat_src = [[m.rx.rx_frames, m.rx.rx_bytes, m.rx.rx_crc_errors, m.tx.tx_frames, m.tx.tx_bytes,
-                     mon.starts, mon.terms, mon.err_beats, mon.seq_beats, mon.fifo_drops]
-                    for m, mon in zip(self.macs, self.rx_monitors)]
+        stat_sys = [rx_frames_sys, rx_bytes_sys, rx_crc_err_sys, tx_frames_sys, tx_bytes_sys]
+        stat_src = [[m.rx.rx_frames, m.rx.rx_bytes, m.rx.rx_crc_errors, m.tx.tx_frames, m.tx.tx_bytes]
+                    for m in self.macs]
+        if rx_monitor:
+            stat_sys += mon_sys
+            for src, mon in zip(stat_src, self.rx_monitors):
+                src += [mon.starts, mon.terms, mon.err_beats, mon.seq_beats, mon.fifo_drops]
         n_stat = len(stat_sys)
         self.submodules.stat_mirror = stat_mirror = CounterMirror(
             [stat_src[idx][k] for idx in range(2) for k in range(n_stat)], 'eth_xgmac')
@@ -410,7 +418,7 @@ class EthernetSFP10G(LiteXModule):
         # ---------------------------------------------------------------------
         # APB Register Map (0xF80B0000)
         #   0x00: ID (0xAE350F02)
-        #   0x04: Global status [0]=pll_lock
+        #   0x04: Global status [0]=pll_lock, [8]=RX character counters built
         #   0x08: Global control [0]=cross_forward
         #   Port 0 base = 0x20, Port 1 base = 0x60:
         #     +0x00: port_ctrl [0]=tx_disable, [1]=sig_det_ovr, [2]=loopback, [3]=clear_ber
@@ -421,14 +429,15 @@ class EthernetSFP10G(LiteXModule):
         #     +0x14: rx_crc_errors
         #     +0x18: tx_frames
         #     +0x1C: tx_bytes
-        #   RX character counters (XGMIIRxMonitor), port 0 at 0x40, port 1 at 0x80:
+        #   RX character counters (XGMIIRxMonitor, only with rx_monitor; zero
+        #   otherwise), port 0 at 0x40, port 1 at 0x80:
         #     +0x00: /S/ starts   +0x04: /T/ terms   +0x08: beats with /E/
         #     +0x0C: beats with a sequence ordered set (link fault)
         #     +0x10: frames dropped or truncated by the RX frame FIFO
         # ---------------------------------------------------------------------
         read_map = {
             0x00: Constant(self.ID_VALUE, 32),
-            0x04: pll_lock_sys,
+            0x04: Cat(pll_lock_sys, Constant(0, 7), Constant(int(rx_monitor), 1)),
             0x08: Cat(cross_forward, pcs_rst),
         }
         for idx, base in ((0, 0x20), (1, 0x60)):
@@ -442,7 +451,7 @@ class EthernetSFP10G(LiteXModule):
             read_map[base + 0x1C] = tx_bytes_sys[idx]
         for idx, base in ((0, 0x40), (1, 0x80)):
             for k in range(5):
-                read_map[base + 4 * k] = mon_sys[k][idx]
+                read_map[base + 4 * k] = mon_sys[k][idx] if rx_monitor else Constant(0, 32)
 
         writable_offs = (0x08, 0x20, 0x60)
         read_hit = Signal()

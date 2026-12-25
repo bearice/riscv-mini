@@ -306,6 +306,10 @@ class RTLDescription:
     l2_size_bytes: Optional[int] = None
     rtl_hierarchy: Optional[str] = None
     replicate_resources: bool = False
+    # AE350: depth of the extended-AHB DMA loopback FIFO (diagnostic endpoint).
+    loopback_depth: int = 16
+    # AE350: XGMII character counters ahead of each 10G MAC (debug only).
+    sfp_rx_monitor: bool = True
 
     def implementation_options(self):
         options = dict(place_option=self.place_option, route_option=self.route_option)

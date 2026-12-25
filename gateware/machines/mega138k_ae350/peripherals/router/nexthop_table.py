@@ -91,15 +91,13 @@ class NexthopTable(LiteXModule):
         wr_mac_word = Cat(wr_dmac, wr_smac)
         wr_meta_word = wr_data3
 
-        def bsram_read(name, width, wr_word, idx):
+        def bsram_port(name, width, wr_word, idx):
+            # one BSRAM copy; returns its raw read data and this cycle's collision
             mem = Memory(width, n_entries, name=name)
             wr = mem.get_port(write_capable=True)
             rd = mem.get_port(has_re=True)
             self.specials += mem, wr, rd
             collide = Signal()
-            bypass = Signal()
-            wr_word_q = Signal(width)
-            out = Signal(width)
             self.comb += [
                 wr.adr.eq(wr_idx),
                 wr.dat_w.eq(wr_word),
@@ -107,8 +105,15 @@ class NexthopTable(LiteXModule):
                 collide.eq(wr_en & _eq(wr_idx, idx)),
                 rd.adr.eq(idx),
                 rd.re.eq(~collide),
-                out.eq(Mux(bypass, wr_word_q, rd.dat_r)),
             ]
+            return rd.dat_r, collide
+
+        def bsram_read(name, width, wr_word, idx):
+            dat_r, collide = bsram_port(name, width, wr_word, idx)
+            bypass = Signal()
+            wr_word_q = Signal(width)
+            out = Signal(width)
+            self.comb += out.eq(Mux(bypass, wr_word_q, dat_r))
             self.sync += [bypass.eq(collide), wr_word_q.eq(wr_word)]
             return out
 
@@ -135,6 +140,16 @@ class NexthopTable(LiteXModule):
         # buffer meta), and the arbiter's choice for this read (sel, the grant or the
         # round-robin lookahead) is registered and picks the copy after the BSRAM. The
         # arbitration decision thus never reaches a BSRAM address/enable pin.
+        #
+        # The collision bypass is folded into that registered choice: use_wq is the
+        # selected copy's collision, registered on the same edge as sel_q, so
+        #   Mux(use_wq, wr_word_q, Mux(sel_q, dat_r1, dat_r0))
+        # equals Mux(sel_q, Mux(bypass1, wq, dat_r1), Mux(bypass0, wq, dat_r0)) on every
+        # cycle (both copies latch the same wr_word_q). Each output bit is then one
+        # 5-input mux of flops and BSRAM outputs, with no shared select decode LUT in
+        # front of all 96 bits. sel_q/use_wq are kept as preserved copies, one pair per
+        # 24 output bits, so each select net reaches only its own group of muxes.
+        self.EGRESS_SEL_GROUP = 24
         self.egress = []
         for i in range(2):
             eg = Record([
@@ -145,13 +160,25 @@ class NexthopTable(LiteXModule):
                 ('smac', 48),
             ])
             self.egress.append(eg)
-            macs = [bsram_read(f'rtr_nh_mac{i}_{src}', 96, wr_mac_word, idx)
-                    for src, idx in enumerate((eg.idx0, eg.idx1))]
-            sel_q = Signal()
+            (dat_r0, collide0), (dat_r1, collide1) = [
+                bsram_port(f'rtr_nh_mac{i}_{src}', 96, wr_mac_word, idx)
+                for src, idx in enumerate((eg.idx0, eg.idx1))]
+            wr_word_q = Signal(96)
             mac = Signal(96)
-            self.sync += sel_q.eq(eg.sel)
+            self.sync += wr_word_q.eq(wr_mac_word)
+            for lo in range(0, 96, self.EGRESS_SEL_GROUP):
+                hi = lo + self.EGRESS_SEL_GROUP
+                sel_q = Signal(name=f'eg{i}_sel_q_{lo}')
+                use_wq = Signal(name=f'eg{i}_use_wq_{lo}')
+                for r in (sel_q, use_wq):
+                    r.attr.add(('syn_preserve', 1))
+                self.sync += [
+                    sel_q.eq(eg.sel),
+                    use_wq.eq(Mux(eg.sel, collide1, collide0)),
+                ]
+                self.comb += mac[lo:hi].eq(Mux(use_wq, wr_word_q[lo:hi],
+                                               Mux(sel_q, dat_r1[lo:hi], dat_r0[lo:hi])))
             self.comb += [
-                mac.eq(Mux(sel_q, macs[1], macs[0])),
                 eg.dmac.eq(mac[0:48]),
                 eg.smac.eq(mac[48:96]),
             ]

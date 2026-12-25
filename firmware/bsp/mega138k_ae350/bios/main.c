@@ -43,6 +43,23 @@ static void hex32(uint32_t val) {
     for (int i = 28; i >= 0; i -= 4) bios_putc(h[(val >> i) & 15]);
 }
 
+/* A failed mount keeps the SD driver's evidence (failure code, last command
+ * and response; the next init attempt clears them), the FatFs result and the
+ * DDR adapter status, so a card that does not come back after a warm reset
+ * can be told apart from a filesystem or DMA/DDR fault. */
+static void sd_report(const char *what) {
+    struct ae350_sd_info sd;
+    ae350_sd_info(&sd);
+    int fr = bios_mount_result();
+    bios_puts(what); bios_puts(" err="); hex32(sd.error);
+    bios_puts(" cmd="); decimal(sd.command);
+    bios_puts(" rsp="); hex32(sd.response);
+    bios_puts(" fr="); if (fr < 0) { bios_putc('-'); fr = -fr; } decimal((unsigned)fr);
+    bios_puts(" ddr="); hex32(*(volatile uint32_t *)(uintptr_t)AE350_STATUS_ADDR);
+    bios_puts("\r\n");
+}
+static void sd_unavailable(void) { sd_report("SD unavailable"); }
+
 static int parse_ip(const char *s, uint8_t out[4]) {
     for (int i = 0; i < 4; i++) {
         unsigned val = 0;
@@ -129,7 +146,7 @@ static int load_file(const char *name, uint32_t addr) {
 }
 
 static int boot_sd(void) {
-    if (bios_mount()) { bios_puts("SD unavailable\r\n"); return -1; }
+    if (bios_mount()) { sd_unavailable(); return -1; }
     const char *payload = bios_file_size(sd_payload) > 0 ? sd_payload : sd_payload_legacy;
     if (load_file(payload, AE350_OS_SBI_BASE)) { bios_puts("BOOT SD FAIL\r\n"); return -1; }
     boot_opensbi();
@@ -262,7 +279,7 @@ void bios_command(char *line) {
         uint32_t base = 0;
         if (!addr || !parse_hex(addr, &base)) { bios_puts("ERR ARGS\r\n"); return; }
         *addr = 0;
-        if (bios_mount()) { bios_puts("SD unavailable\r\n"); return; }
+        if (bios_mount()) { sd_unavailable(); return; }
         load_file(line + 5, base);
         return;
     }
@@ -355,7 +372,7 @@ void bios_command(char *line) {
         unsigned len = 0;
         int rc = ae350_tftp_get(server_ip, file, (void *)(uintptr_t)staging, AE350_BIOS_STAGING_BYTES, &len);
         if (rc != 0 || !len) { bios_puts("FETCH FAIL\r\n"); return; }
-        if (bios_mount()) { bios_puts("SD unavailable\r\n"); return; }
+        if (bios_mount()) { sd_unavailable(); return; }
         int h = bios_fs_open(file, BIOS_FS_O_WRITE | BIOS_FS_O_CREATE);
         if (h < 0) { bios_puts("SD CREATE FAIL\r\n"); return; }
         int written = bios_fs_write(h, (const void *)(uintptr_t)staging, len);
@@ -395,7 +412,7 @@ void bios_command(char *line) {
         bios_puts(bios_unmount() ? "UNMOUNT FAIL\r\n" : "UNMOUNT OK\r\n");
         return;
     }
-    if (bios_mount()) { bios_puts("SD unavailable\r\n"); return; }
+    if (bios_mount()) { sd_unavailable(); return; }
     if (!strcmp(line, "ls") || !strncmp(line, "ls ", 3)) {
         DIR dir; FILINFO entry;
         FRESULT r = f_opendir(&dir, line[2] ? line + 3 : "/");
@@ -453,6 +470,8 @@ void bios_command(char *line) {
  * from user flash boots the SD system unattended. */
 void main(uint32_t source) {
     bios_runtime_init();
+    /* The first mount after a reset; a later retry clears the driver's evidence. */
+    if (!(ae350_bios_info.features & 1u)) sd_report("SD init failed");
     ae350_net_init(0, board_ip);
     bios_puts("AE350 BIOS READY\r\n");
     if (source == AE350_BOOT_SOURCE_USER_FLASH) {

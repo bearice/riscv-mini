@@ -154,6 +154,13 @@
 			local-mac-address = [20 12 03 14 05 06];
 		};
 
+		/* Watchdog and system restart: both reset the board like the RESET key. */
+		sysctl: watchdog@f8001000 {
+			compatible = "riscv-mini,ae350-sysctl";
+			reg = <AE350_SYSCTL_BASE AE350_CSR_PAGE_BYTES>;
+			timeout-sec = <30>;
+		};
+
 #if AE350_SFP_PRESENT
 		/* Dual SFP+ 10G router: control-plane NIC xe0/xe1 over RouterDMA. */
 		router0: router@f80d0000 {

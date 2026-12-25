@@ -10,6 +10,7 @@ Features:
   (0 BSRAM, cuts BSRAM DO & downstream ``source.ready`` timing cleanly).
 """
 from migen import *
+from migen.genlib.fifo import _inc
 from litex.gen import LiteXModule
 from litex.soc.interconnect import stream
 
@@ -27,6 +28,118 @@ def _desc_layout(addr_bits=10, beat_bits=8):
         ('last_keep', 16),
         ('meta_raw', sum(w for _, w in packet_meta_layout())),
     ]
+
+
+class _DescFIFO(LiteXModule):
+    """``stream.SyncFIFO(layout, depth, buffered=True)``, cycle-exact at its ports
+    (``sink``, ``source``, ``level``) and with the same storage, built inline so the
+    storage FIFO's empty and full decodes of its level are flops updated with the
+    level. The pop enable (which also enables the level, the read pointer and the
+    read port) is then one LUT from flops instead of a decode of the 6-bit level.
+
+    ``peek`` (optional) maps the sink endpoint to a 1-bit property of an entry. It is
+    kept in a 1-bit shadow of the storage (written with it, read asynchronously at the
+    read pointer), so the flop ``peek_q`` equals it for the source entry whenever
+    ``source.valid``, and ``peek_next`` is the value ``peek_q`` takes next cycle.
+    """
+
+    def __init__(self, layout, depth, peek=None):
+        assert depth >= 2
+        self.sink = sink = stream.Endpoint(layout)
+        self.source = source = stream.Endpoint(layout)
+        self.depth = depth
+        self.level = Signal(max=depth + 2)
+
+        # # #
+
+        # Same packing as stream._FIFOWrapper
+        description = sink.description
+        fifo_layout = [
+            ('payload', description.payload_layout),
+            ('param', description.param_layout),
+            ('first', 1),
+            ('last', 1),
+        ]
+        fifo_in = Record(fifo_layout)
+        fifo_out = Record(fifo_layout)
+        self.comb += [
+            fifo_in.first.eq(sink.first),
+            fifo_in.last.eq(sink.last),
+            fifo_in.payload.eq(sink.payload),
+            fifo_in.param.eq(sink.param),
+            source.first.eq(fifo_out.first),
+            source.last.eq(fifo_out.last),
+            source.payload.eq(fifo_out.payload),
+            source.param.eq(fifo_out.param),
+        ]
+
+        # Storage FIFO (as migen SyncFIFO, fwft=False) holding q_level entries
+        storage = Memory(layout_len(fifo_layout), depth)
+        wrport = storage.get_port(write_capable=True, read_capable=False, mode=READ_FIRST)
+        rdport = storage.get_port(async_read=False, has_re=True, mode=READ_FIRST)
+        self.specials += storage, wrport, rdport
+        produce = Signal(max=depth)
+        consume = Signal(max=depth)
+        q_level = Signal(max=depth + 1)
+        q_ne = Signal()      # == (q_level != 0), updated with q_level
+        q_full = Signal()    # == (q_level == depth), updated with q_level
+        q_we = Signal()
+        q_re = Signal()
+        # Output register valid (SyncFIFOBuffered.readable)
+        out_valid = Signal()
+        self.comb += [
+            sink.ready.eq(~q_full),
+            q_we.eq(sink.valid & ~q_full),
+            q_re.eq(q_ne & (~out_valid | source.ready)),
+            wrport.adr.eq(produce),
+            wrport.dat_w.eq(fifo_in.raw_bits()),
+            wrport.we.eq(q_we),
+            rdport.adr.eq(consume),
+            rdport.re.eq(q_re),
+            fifo_out.raw_bits().eq(rdport.dat_r),
+            source.valid.eq(out_valid),
+            self.level.eq(q_level + out_valid),
+        ]
+        self.sync += [
+            If(q_we, _inc(produce, depth)),
+            If(q_re, _inc(consume, depth)),
+            If(q_we & ~q_re,
+                q_level.eq(q_level + 1),
+                q_ne.eq(1),
+                q_full.eq(q_level == depth - 1),
+            ).Elif(q_re & ~q_we,
+                q_level.eq(q_level - 1),
+                q_ne.eq(q_level != 1),
+                q_full.eq(0),
+            ),
+            If(q_re,
+                out_valid.eq(1),
+            ).Elif(source.ready,
+                out_valid.eq(0),
+            ),
+        ]
+        # The storage holds an entry (a pop refills source within a cycle)
+        self.q_ne = q_ne
+
+        if peek is not None:
+            # The read port only loads on q_re and otherwise holds its data (the source
+            # entry), so peek_q follows it exactly. A read and a write never share an
+            # address in one cycle (produce == consume only when empty, with no read, or
+            # full, with no write).
+            self.peek_q = Signal()
+            self.peek_next = Signal()
+            shadow = Memory(1, depth)
+            swr = shadow.get_port(write_capable=True, read_capable=False)
+            srd = shadow.get_port(async_read=True)
+            self.specials += shadow, swr, srd
+            self.comb += [
+                swr.adr.eq(produce),
+                swr.dat_w.eq(peek(sink)),
+                swr.we.eq(q_we),
+                srd.adr.eq(consume),
+                self.peek_next.eq(Mux(q_re, srd.dat_r, self.peek_q)),
+            ]
+            self.sync += self.peek_q.eq(self.peek_next)
 
 
 class PacketBuffer(LiteXModule):
@@ -70,8 +183,16 @@ class PacketBuffer(LiteXModule):
         rd_port = mem.get_port(has_re=True, async_read=False)
         self.specials += wr_port, rd_port
 
-        # Descriptor / Metadata FIFO
-        meta_fifo = stream.SyncFIFO(_desc_layout(addr_bits, beat_bits), depth=meta_depth, buffered=True)
+        # Descriptor / Metadata FIFO (stream.SyncFIFO(buffered=True) behaviour), with the
+        # head's "action != ACT_DROP" also kept as a flop (peek_q / peek_next)
+        act_lo = 0
+        for fname, fwidth in packet_meta_layout():
+            if fname == 'action':
+                break
+            act_lo += fwidth
+        act_hi = act_lo + dict(packet_meta_layout())['action']
+        meta_fifo = _DescFIFO(_desc_layout(addr_bits, beat_bits), depth=meta_depth,
+                              peek=lambda s: s.meta_raw[act_lo:act_hi] != ACT_DROP)
         self.submodules.meta_fifo = meta_fifo
 
         # ------------------------------------------------------------------
@@ -84,6 +205,9 @@ class PacketBuffer(LiteXModule):
         wr_beat_cnt = Signal(beat_bits)
         sop = Signal(reset=1)
         dropping = Signal()
+        # == (wr_beat_cnt >= max_frame_beats), a flop updated with wr_beat_cnt, so the
+        # BSRAM write enable and the write-side register enables carry no compare
+        beat_ovf = Signal(reset=int(0 >= max_frame_beats))
 
         # 1-cycle registered commit pulse (the cycle after sink.last)
         commit_valid = Signal()
@@ -146,7 +270,7 @@ class PacketBuffer(LiteXModule):
         cur_overflow = Signal()
         self.comb += [
             cur_drop.eq(Mux(sop, ~has_room, dropping)),
-            cur_overflow.eq(~sop & ~dropping & (wr_beat_cnt >= max_frame_beats)),
+            cur_overflow.eq(~sop & ~dropping & beat_ovf),
             wr_port.adr.eq(wr_ptr),
             wr_port.dat_w.eq(self.sink.data),
             wr_port.we.eq(self.sink.valid & ~cur_drop & ~cur_overflow),
@@ -185,6 +309,7 @@ class PacketBuffer(LiteXModule):
                             wr_frame_start.eq(wr_ptr),
                             wr_ptr.eq(wr_ptr + 1),
                             wr_beat_cnt.eq(1),
+                            beat_ovf.eq(int(1 >= max_frame_beats)),
                         ),
                     ),
                 ).Else(
@@ -221,6 +346,8 @@ class PacketBuffer(LiteXModule):
                         ).Else(
                             wr_ptr.eq(wr_ptr + 1),
                             wr_beat_cnt.eq(wr_beat_cnt + 1),
+                            # wr_beat_cnt < max_frame_beats here, so the + 1 cannot wrap
+                            beat_ovf.eq(wr_beat_cnt >= max_frame_beats - 1),
                         ),
                     ),
                 ),
@@ -265,13 +392,10 @@ class PacketBuffer(LiteXModule):
         cur_meta_raw = Signal(meta_width)
         self.comb += self.source_meta.raw_bits().eq(cur_meta_raw)
 
-        # Peek action of head descriptor
-        head_meta = Record(packet_meta_layout())
-        self.comb += head_meta.raw_bits().eq(meta_fifo.source.meta_raw)
-
         rd_active = Signal()
         rd_ptr = Signal(addr_bits)
         rd_rem = Signal(beat_bits)
+        rd_rem1 = Signal()      # == (rd_rem == 1), a flop updated with rd_rem
         rd_first = Signal()
         rd_last_keep = Signal(16)
         rd_draining = Signal()  # waiting for skid to drain last beat of current frame
@@ -283,6 +407,7 @@ class PacketBuffer(LiteXModule):
         r1_keep = Signal(16)
 
         skid_pop = Signal()
+        src_last_fire = Signal()
         done_inc = Signal(2)
         can_issue = Signal()
         issue_read = Signal()
@@ -296,6 +421,7 @@ class PacketBuffer(LiteXModule):
             ] for k in range(3)}),
             self.source.error.eq(0),
             skid_pop.eq((sk_cnt != 0) & self.source.ready),
+            src_last_fire.eq(self.source.valid & self.source.ready & self.source.last),
             # Completely decoupled from source.ready: with at most 1 beat held,
             # at most 2 beats (r1 + this new read) can still arrive, filling the
             # ring even if source.ready drops to 0 on the very same cycle.
@@ -305,15 +431,71 @@ class PacketBuffer(LiteXModule):
             rd_port.re.eq(issue_read),
         ]
 
-        # Free beats as they are read (or immediately on ACT_DROP)
-        drop_pop = Signal()
-        start_pop = Signal()
+        # Descriptor pops (the FIFO pops on head_pop):
+        #   head_pop  = ~rd_active & ~rd_draining & meta_fifo.source.valid
+        #   start_pop = head_pop & (head action != ACT_DROP)   (start reading the frame)
+        #   drop_pop  = head_pop & (head action == ACT_DROP)   (free it at the head)
+        # are flops, computed a cycle ahead from the next-state equations. With V =
+        # meta_fifo.source.valid, Q = its storage holds an entry and N = meta_fifo.peek_q
+        # (head action != ACT_DROP, exact while V), the next cycle's head_pop is
+        #   rd_active   -> 0 (still reading, or draining next)
+        #   idle        -> Q & ~(V & N)   (a start leaves idle; a drop or no head refills
+        #                                  the head from the storage)
+        #   rd_draining -> last beat leaves the skid & (V | Q)
+        # and the next head's N is meta_fifo.peek_next. One preserved copy per enable
+        # group, so every pop enable (FIFO pop, read start, each cur_meta_raw slice, drop
+        # counters) is a flop with <= 48 loads, and source.ready is one LUT from their D.
+        V = meta_fifo.source.valid
+        Q = meta_fifo.q_ne
+        N = meta_fifo.peek_q
+        pop_idle = Signal(name='pop_idle')
+        hp_r0 = Signal(name='hp_r0')     # next head_pop if source.ready == 0
+        hp_r1 = Signal(name='hp_r1')     # next head_pop if source.ready == 1
+        nd_next = meta_fifo.peek_next
+        for s in (hp_r0, hp_r1, nd_next):
+            s.attr.add(('syn_keep', 1))
         self.comb += [
-            drop_pop.eq(~rd_active & ~rd_draining & meta_fifo.source.valid & (head_meta.action == ACT_DROP)),
-            start_pop.eq(~rd_active & ~rd_draining & meta_fifo.source.valid & (head_meta.action != ACT_DROP)),
-            meta_fifo.source.ready.eq(drop_pop | start_pop),
+            pop_idle.eq(Q & ~(V & N)),
+            hp_r0.eq(~rd_active & ~rd_draining & pop_idle),
+            hp_r1.eq(~rd_active & Mux(rd_draining,
+                                     self.source.valid & self.source.last & (V | Q),
+                                     pop_idle)),
+        ]
+
+        def pop_flop(name, kind):
+            s = Signal(name=name)
+            s.attr.add(('syn_preserve', 1))
+            hp_next = Mux(self.source.ready, hp_r1, hp_r0)
+            self.sync += s.eq({'head': hp_next,
+                               'start': hp_next & nd_next,
+                               'drop': hp_next & ~nd_next}[kind])
+            return s
+
+        head_pop = pop_flop('head_pop_q', 'head')
+        start_pop = pop_flop('start_pop_q', 'start')
+        drop_pop = pop_flop('drop_pop_q', 'drop')
+
+        # Free beats as they are read (or immediately on ACT_DROP)
+        self.comb += [
+            meta_fifo.source.ready.eq(head_pop),
             beats_freed.eq(Mux(drop_pop, meta_fifo.source.beat_count, Mux(issue_read, 1, 0))),
         ]
+
+        # cur_meta_raw (source_meta) loads on start_pop, in slices of <= 48 bits, each
+        # enabled by its own start_pop copy
+        meta_slice = 48
+        for k in range((meta_width + meta_slice - 1) // meta_slice):
+            sl = slice(meta_slice * k, min(meta_slice * (k + 1), meta_width))
+            start_pop_m = pop_flop(f'start_pop_m{k}', 'start')
+            self.sync += If(start_pop_m, cur_meta_raw[sl].eq(meta_fifo.source.meta_raw[sl]))
+
+        # The read pointer, remaining count and first flag load the head descriptor on
+        # start_pop (rd_active is 0) and step on every issued read (rd_active is 1). rd_rem
+        # also steps past the last beat (the old logic held it at 1): it is used only while
+        # rd_active (rd_rem1 always equals rd_rem == 1, r1_last and r1_keep reach the skid
+        # only with r1_valid), and it is reloaded before the next frame.
+        rd_step = Signal()
+        self.comb += rd_step.eq(start_pop | issue_read)
 
         self.sync += [
             self.used_beats.eq(self.used_beats + beats_added - beats_freed),
@@ -321,8 +503,8 @@ class PacketBuffer(LiteXModule):
             # BSRAM 1-cycle read pipeline stage
             r1_valid.eq(issue_read),
             r1_first.eq(rd_first),
-            r1_last.eq(rd_rem == 1),
-            r1_keep.eq(Mux(rd_rem == 1, rd_last_keep, 0xFFFF)),
+            r1_last.eq(rd_rem1),
+            r1_keep.eq(Mux(rd_rem1, rd_last_keep, 0xFFFF)),
 
             # 3-slot ring skid fed by (r1_valid, rd_port.dat_r)
             If(r1_valid,
@@ -342,31 +524,34 @@ class PacketBuffer(LiteXModule):
             # Retirements are counted one cycle late (registered increment) so the
             # egress ready chain does not feed the 16-bit adder. The fence only ever
             # sees `retired` late, which is conservative.
-            done_inc.eq(drop_pop + (self.source.valid & self.source.ready & self.source.last)),
+            done_inc.eq(drop_pop + src_last_fire),
             self.frames_done.eq(self.frames_done + done_inc),
             If(drop_pop,
                 self.policy_drops.eq(self.policy_drops + 1),
-            ).Elif(start_pop,
-                rd_active.eq(1),
-                rd_ptr.eq(meta_fifo.source.start_ptr),
-                rd_rem.eq(meta_fifo.source.beat_count),
-                rd_first.eq(1),
-                rd_last_keep.eq(meta_fifo.source.last_keep),
-                cur_meta_raw.eq(meta_fifo.source.meta_raw),
-            ).Elif(rd_active,
-                If(issue_read,
+            ),
+            If(rd_step,
+                If(rd_active,
                     rd_ptr.eq(rd_ptr + 1),
-                    rd_first.eq(0),
-                    If(rd_rem == 1,
-                        rd_active.eq(0),
-                        rd_draining.eq(1),
-                    ).Else(
-                        rd_rem.eq(rd_rem - 1),
-                    ),
+                    rd_rem.eq(rd_rem - 1),
+                    rd_rem1.eq(rd_rem == 2),
+                ).Else(
+                    rd_ptr.eq(meta_fifo.source.start_ptr),
+                    rd_rem.eq(meta_fifo.source.beat_count),
+                    rd_rem1.eq(meta_fifo.source.beat_count == 1),
+                ),
+                rd_first.eq(~rd_active),
+            ),
+            If(start_pop,
+                rd_last_keep.eq(meta_fifo.source.last_keep),
+            ),
+            rd_active.eq(Mux(rd_active, ~(can_issue & rd_rem1), start_pop)),
+            If(rd_active,
+                If(can_issue & rd_rem1,
+                    rd_draining.eq(1),
                 ),
             ).Elif(rd_draining,
                 # Hold cur_meta_raw stable until the last beat leaves the skid
-                If(self.source.valid & self.source.ready & self.source.last,
+                If(src_last_fire,
                     rd_draining.eq(0),
                 ),
             ),

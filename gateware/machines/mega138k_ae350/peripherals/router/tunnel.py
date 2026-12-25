@@ -154,15 +154,51 @@ class TunnelEngine(LiteXModule):
         rw = PacketRewriter(vlan_shift=False)
         self.submodules.rw = rw
         m = self.sink_meta
+        # Input register in front of the rewriter, loaded every cycle (no enable): the
+        # arbiter and packet-buffer egress muxes end here instead of running into the
+        # TTL/checksum update, and the rewriter's stage enable is a flop. The rewriter
+        # never stalls (its source is always ready), so it sees exactly the sink stream
+        # one cycle later; the queue then takes its output register directly (the former
+        # stage-W beat register), keeping the sink-to-queue latency at two cycles. Only
+        # the meta fields the in-place TTL rewrite reads are registered (no MAC rewrite,
+        # no VLAN swap: rw_op[0] and rw_op[2] are 0).
+        x_valid = Signal()
+        x_last = Signal()
+        x_first = Signal(reset_less=True)
+        x_error = Signal(reset_less=True)
+        x_data = Signal(128, reset_less=True)
+        x_keep = Signal(16, reset_less=True)
+        x_ttl = Signal(reset_less=True)
+        x_has_vlan = Signal(reset_less=True)
+        x_l3_type = Signal(len(m.l3_type), reset_less=True)
+        self.sync += [
+            x_valid.eq(self.sink.valid),
+            x_last.eq(self.sink.last),
+            x_first.eq(self.sink.first),
+            x_error.eq(self.sink.error),
+            x_data.eq(self.sink.data),
+            x_keep.eq(self.sink.keep),
+            x_ttl.eq(m.rw_op[0] & m.rw_op[1]),
+            x_has_vlan.eq(m.has_vlan),
+            x_l3_type.eq(m.l3_type),
+        ]
         self.comb += [
-            self.sink.connect(rw.sink),
-            rw.meta.raw_bits().eq(m.raw_bits()),
-            rw.meta.rw_op.eq(Cat(0, m.rw_op[0] & m.rw_op[1], 0)),
+            # == rw.sink.ready, which is constant 1 (rw.source.ready is 1)
+            self.sink.ready.eq(1),
+            rw.sink.valid.eq(x_valid),
+            rw.sink.last.eq(x_last),
+            rw.sink.first.eq(x_first),
+            rw.sink.error.eq(x_error),
+            rw.sink.data.eq(x_data),
+            rw.sink.keep.eq(x_keep),
+            rw.meta.rw_op.eq(Cat(0, x_ttl, 0)),
+            rw.meta.has_vlan.eq(x_has_vlan),
+            rw.meta.l3_type.eq(x_l3_type),
         ]
         in_fire = Signal()
         self.comb += in_fire.eq(self.sink.valid & self.sink.ready)
 
-        # stage R: decode the arbiter meta, aligned with the rewriter output beat
+        # stage R: decode the arbiter meta, aligned with the rewriter input register
         encap = m.rw_op[0]
         ti = m.out_vlan[0:3]
         r = Record([('x', 7), ('lh', 7), ('pkt_len', 12)]
@@ -182,23 +218,18 @@ class TunnelEngine(LiteXModule):
         )
 
         # stage W: queue write, registered (the reserved queue never backpressures, so the
-        # PacketBuffer egress mux never reaches the queue BSRAM directly)
+        # PacketBuffer egress mux never reaches the queue BSRAM directly): the beat is the
+        # rewriter's output register, the side word is registered here
         q = StoreForwardFIFO(depth=queue_depth, side_width=1, side_depth=queue_frames,
                              name='rtr_tun_queue', reserved=True, beat_side_width=SIDE_W)
         self.submodules.queue = q
-        w_valid = Signal()
-        w_last = Signal()
-        w_data = Signal(128, reset_less=True)
-        w_keep = Signal(16, reset_less=True)
+        w_valid = rw.source.valid
+        w_last = rw.source.last
         w = Record(SIDE_FIELDS)
         e_w = Signal((8, True))
         len_w = Signal((14, True))
         self.comb += [e_w.eq(r.x - r.lh), len_w.eq(r.pkt_len + r.lh - r.x)]
         self.sync += [
-            w_valid.eq(rw.source.valid),
-            w_last.eq(rw.source.last),
-            w_data.eq(rw.source.data),
-            w_keep.eq(rw.source.keep),
             w.e.eq(e_w),
             w.out_len.eq(len_w),
             *[getattr(w, n).eq(getattr(r, n)) for n, _ in SIDE_FIELDS if n not in ('e', 'out_len', 'bad')],
@@ -210,8 +241,8 @@ class TunnelEngine(LiteXModule):
             rw.source.ready.eq(1),
             q.sink.valid.eq(w_valid),
             q.sink.last.eq(w_last),
-            q.sink.data.eq(w_data),
-            q.sink.keep.eq(w_keep),
+            q.sink.data.eq(rw.source.data),
+            q.sink.keep.eq(rw.source.keep),
             q.sink_side.eq(0),
             q.sink_beat_side.eq(w.raw_bits()),
             q.end_valid.eq(w_valid & w_last),
@@ -287,10 +318,10 @@ class TunnelEngine(LiteXModule):
         ld_h = Signal(4)           # half-word whose data arrives this cycle
         ld_hv = Signal()
         ld_w = Signal(3)           # word completed this cycle (high half arrives)
-        ld_v = Signal()
         ld_lo = Signal(64, reset_less=True)
 
         idx = Signal(3)            # input beat index, saturating at 7
+        skip_done = Signal()       # idx > fr_skip, kept as a flop (skip_done_next below)
         hold = Signal(128, reset_less=True)
         flush = Signal()           # one extra output beat owed from hold
         flush_n = Signal(5)
@@ -310,7 +341,6 @@ class TunnelEngine(LiteXModule):
             fr_ins.eq(Mux(hs.e[7], ~e_q[0:3], 0)),
             fr_csum_t.eq(t_csum[hs.tmpl]),
             rem.eq(Mux(hs.encap, t_lh[hs.tmpl], 14)),
-            state.eq(Mux(hs.encap & ~hs.bad, ST_LOAD, ST_RUN)),
             ld.eq(0),
         )
 
@@ -338,7 +368,6 @@ class TunnelEngine(LiteXModule):
         # template read + patch
         self.comb += [
             tr.adr.eq(Cat(ld, fr.tmpl)),
-            ld_v.eq(ld_hv & ld_h[0]),
             ld_w.eq(ld_h[1:4]),
         ]
         self.sync += If(ld_hv & ~ld_h[0], ld_lo.eq(tr.dat_r))
@@ -383,11 +412,17 @@ class TunnelEngine(LiteXModule):
         out_data = Signal(128)
         self.comb += [
             ins_beat.eq(state == ST_INS),
-            emit.eq((state == ST_RUN) & qs.valid & ~flush & ~fr.bad & (~fr_pos | (idx > fr_skip))),
+            emit.eq((state == ST_RUN) & qs.valid & ~flush & ~fr.bad & (~fr_pos | skip_done)),
             If(flush, body.eq(tail)).Elif(ins_beat, body.eq(0)).Else(body.eq(joined)),
             out_data.eq(Cat(*[Mux(rem > j, hdr[0][8 * j:8 * j + 8], body[8 * j:8 * j + 8])
                               for j in range(16)])),
         ]
+
+        def q_ready(rdy):
+            """qs.ready for output ready ``rdy``: an emitting beat waits for the output;
+            stripped header beats (and frames we cannot process) are consumed silently."""
+            return ~flush & ~ins_beat & Mux(emit, rdy, (state == ST_RUN) & qs.valid)
+
         self.comb += [
             ob.data.eq(out_data),
             ob.first.eq(out_first),
@@ -396,23 +431,16 @@ class TunnelEngine(LiteXModule):
                 ob.valid.eq(1),
                 ob.keep.eq(_keep_mask(flush_n)),
                 ob.last.eq(1),
-                qs.ready.eq(0),
             ).Elif(ins_beat,
                 ob.valid.eq(1),
                 ob.keep.eq(0xFFFF),
                 ob.last.eq(0),
-                qs.ready.eq(0),
             ).Elif(emit,
                 ob.valid.eq(1),
                 ob.last.eq(qs.last & last_short),
                 ob.keep.eq(Mux(qs.last & last_short, _keep_mask(out_bytes), 0xFFFF)),
-                qs.ready.eq(ob.ready),
-            ).Elif(state == ST_RUN,
-                # stripped header beats (and frames we cannot process) are consumed silently
-                qs.ready.eq(qs.valid),
-            ).Else(
-                qs.ready.eq(0),
             ),
+            qs.ready.eq(q_ready(ob.ready)),
         ]
         out_fire = Signal()
         self.comb += out_fire.eq(ob.valid & ob.ready)
@@ -427,66 +455,147 @@ class TunnelEngine(LiteXModule):
             self.drop_inner.eq(self.drop_inner + drop_runt),
         ]
 
-        # Header shift register: template words shift in during LOAD; every output beat
-        # shifts the next header word into hdr[0].
+        # ------------------------------------------------------------------
+        # Frame state machine. Next state, flush and idx are written as functions of the
+        # output/queue fires, so the header enables below can evaluate them for both
+        # values of the output ready; the registers take fsm_next(out_fire, qs_fire).
+        # ------------------------------------------------------------------
+        def fsm_next(o_fire, q_fire):
+            st_n = Signal(2)
+            fl_n = Signal()
+            ix_n = Signal(3)
+            self.comb += [
+                st_n.eq(state), fl_n.eq(flush), ix_n.eq(idx),
+                If(start, st_n.eq(Mux(hs.encap & ~hs.bad, ST_LOAD, ST_RUN))),
+                # LOAD: the last word shifts in this cycle
+                If((state == ST_LOAD) & (ld >= 2 * HDR_WORDS), st_n.eq(Mux(fr_ins != 0, ST_INS, ST_RUN))),
+                If(ins_beat & o_fire & (fr_ins == 1), st_n.eq(ST_RUN)),
+                If(q_fire,
+                    If(qs.last,
+                        ix_n.eq(0),
+                        # one extra output beat owed from hold, else the frame is done
+                        If(emit & ~last_short, fl_n.eq(1)).Else(st_n.eq(ST_IDLE)),
+                    ).Elif(idx != 7,
+                        ix_n.eq(idx + 1),
+                    ),
+                ),
+                If(o_fire & ob.last & flush, fl_n.eq(0), st_n.eq(ST_IDLE)),
+            ]
+            return st_n, fl_n, ix_n
+
+        def skip_done_next(q_fire):
+            """idx > fr_skip of the next cycle from compares of this cycle's flops: a frame
+            start loads fr_skip with idx unchanged (start and q_fire exclude each other), a
+            last beat clears idx, any other consumed beat increments it (saturating at 7)."""
+            return Mux(start, idx > e_q[0:3],
+                       Mux(q_fire, ~qs.last & Mux(idx == 7, fr_skip != 7, idx >= fr_skip), skip_done))
+
+        st_n, fl_n, ix_n = fsm_next(out_fire, qs_fire)
         self.sync += [
-            If(ld_v | out_fire,
-                *[hdr[i].eq(hdr[i + 1]) for i in range(HDR_WORDS - 1)],
-                hdr[HDR_WORDS - 1].eq(patched),
-            ),
-            # IPIP/GRE decap: outer DMAC/SMAC + inner EtherType from the first input beat
-            # (its output starts at input beat >= 2, E >= 20)
-            If(qs_fire & (idx == 0) & ~fr.encap,
-                hdr[0].eq(Cat(qs.data[0:96], v_et[8:16], v_et[0:8])),
-            ),
-            If(out_fire, rem.eq(Mux(rem > 16, rem - 16, 0))),
+            state.eq(st_n),
+            flush.eq(fl_n),
+            idx.eq(ix_n),
+            skip_done.eq(skip_done_next(qs_fire)),
         ]
+
+        # ------------------------------------------------------------------
+        # Header shift register: template words shift in during LOAD; every output beat
+        # shifts the next header word into hdr[0]; IPIP/GRE decap loads hdr[0] with the
+        # outer DMAC/SMAC + inner EtherType from the first input beat (its output starts
+        # at input beat >= 2, E >= 20). Enables, with ld_v = ld_hv & ld_h[0]:
+        #   hdr[1..3]  ld_v | out_fire
+        #   hdr[0]     ld_v | out_fire | dec_ld,   dec_ld = qs_fire & (idx == 0) & ~fr.encap
+        # With ok = ~fr.bad & (~fr_pos | skip_done) and d0 = RUN & ~flush & qs.valid &
+        # (idx == 0) & ~fr.encap, dec_ld = d0 & (~ok | ob.ready), so every enable is
+        # Mux(ob.ready, Q, P) of register-only terms:
+        #   hdr[1..3]  P = ld_v               Q = ld_v | ob.valid
+        #   hdr[0]     P = ld_v | (d0 & ~ok)  Q = ld_v | ob.valid | d0
+        # P and Q are flops, one preserved pair per 64-bit slice: their next values are
+        # computed for both values of this cycle's ob.ready and ob.ready selects one, so
+        # only ob.ready (one LUT) sits in front of the 512 CE pins.
+        # ------------------------------------------------------------------
+        dec_ld = Signal()
+        self.comb += dec_ld.eq(qs_fire & (idx == 0) & ~fr.encap)
+
+        ld_issue = Signal()        # LOAD reads a half-word (ld_hv of the next cycle)
+        ld_v_n = Signal()          # ld_v of the next cycle
+        self.comb += [
+            ld_issue.eq((state == ST_LOAD) & (ld < 2 * HDR_WORDS)),
+            ld_v_n.eq(ld_issue & ld[0]),
+        ]
+
+        def ce_next(rdy):
+            """Next-cycle Q (hdr[1..3]), P and Q (hdr[0]) if ob.ready == rdy (constant)."""
+            q_rdy = Signal()
+            q_fire = Signal()
+            qv_n = Signal()        # q_reg (PipeValid) valid
+            bad_n, pos_n, encap_n = Signal(), Signal(), Signal()
+            ok_n, run_n, d0_n = Signal(), Signal(), Signal()
+            st, fl, ix = fsm_next(ob.valid & rdy, q_fire)
+            n_q, n_p0, n_q0 = Signal(), Signal(), Signal()
+            for s in (n_q, n_p0, n_q0):
+                s.attr.add(('syn_keep', 1))
+            self.comb += [
+                q_rdy.eq(q_ready(rdy)),
+                q_fire.eq(qs.valid & q_rdy),
+                qv_n.eq(Mux(qs.valid & ~q_rdy, qs.valid, q.source.valid)),
+                bad_n.eq(Mux(start, hs.bad, fr.bad)),
+                pos_n.eq(Mux(start, ~hs.e[7], fr_pos)),
+                encap_n.eq(Mux(start, hs.encap, fr.encap)),
+                ok_n.eq(~bad_n & (~pos_n | skip_done_next(q_fire))),
+                run_n.eq((st == ST_RUN) & ~fl & qv_n),
+                d0_n.eq(run_n & (ix == 0) & ~encap_n),
+                n_q.eq(ld_v_n | fl | (st == ST_INS) | (run_n & ok_n)),
+                n_p0.eq(ld_v_n | (d0_n & ~ok_n)),
+                n_q0.eq(ld_v_n | fl | (st == ST_INS) | (run_n & ok_n) | d0_n),
+            ]
+            return n_q, n_p0, n_q0
+
+        ceq_1, cep0_1, ceq0_1 = ce_next(1)
+        ceq_0, cep0_0, ceq0_0 = ce_next(0)
+        dec_word = Cat(qs.data[0:96], v_et[8:16], v_et[0:8], Constant(0, 16))   # bytes 14-15: 0
+        for k in range(2 * HDR_WORDS):
+            i, half = divmod(k, 2)
+            sl = slice(64 * half, 64 * half + 64)
+            cep = Signal(name=f'tun_hdr_cep{k}')
+            ceq = Signal(name=f'tun_hdr_ceq{k}')
+            for s in (cep, ceq):
+                s.attr.add(('syn_preserve', 1))
+            ce = Signal(name=f'tun_hdr_ce{k}')
+            ce.attr.add(('syn_keep', 1))
+            if i == 0:
+                self.sync += [cep.eq(Mux(ob.ready, cep0_1, cep0_0)), ceq.eq(Mux(ob.ready, ceq0_1, ceq0_0))]
+                src = Mux(dec_ld, dec_word[sl], hdr[1][sl])
+            else:
+                self.sync += [cep.eq(ld_v_n), ceq.eq(Mux(ob.ready, ceq_1, ceq_0))]
+                src = (patched if i == HDR_WORDS - 1 else hdr[i + 1])[sl]
+            self.comb += ce.eq(Mux(ob.ready, ceq, cep))
+            self.sync += If(ce, hdr[i][sl].eq(src))
+        self.sync += If(out_fire, rem.eq(Mux(rem > 16, rem - 16, 0)))
 
         # LOAD: issue reads for half-words 0..11; a word shifts in when its high half
         # arrives (one cycle after its read)
         self.sync += [
             ld_hv.eq(0),
-            If(state == ST_LOAD,
-                If(ld < 2 * HDR_WORDS,
-                    ld.eq(ld + 1),
-                    ld_hv.eq(1),
-                    ld_h.eq(ld),
-                ).Else(
-                    # the last word shifts in this cycle
-                    state.eq(Mux(fr_ins != 0, ST_INS, ST_RUN)),
-                ),
+            If(ld_issue,
+                ld.eq(ld + 1),
+                ld_hv.eq(1),
+                ld_h.eq(ld),
             ),
-            If(ins_beat & out_fire,
-                fr_ins.eq(fr_ins - 1),
-                If(fr_ins == 1, state.eq(ST_RUN)),
-            ),
+            If(ins_beat & out_fire, fr_ins.eq(fr_ins - 1)),
         ]
 
         self.sync += [
             If(qs_fire,
                 hold.eq(qs.data),
                 If(qs.last,
-                    idx.eq(0),
                     self.frames_in.eq(self.frames_in + 1),
-                    If(emit & ~last_short,
-                        flush.eq(1),
-                        flush_n.eq(qs.flush_n),
-                    ).Else(
-                        state.eq(ST_IDLE),
-                    ),
+                    If(emit & ~last_short, flush_n.eq(qs.flush_n)),
                     # frame ended before producing any output (runt or unsupported)
                     If(~emit & out_first,
                         drop_runt.eq(1),
                     ),
-                ).Elif(idx != 7,
-                    idx.eq(idx + 1),
                 ),
             ),
-            If(out_fire,
-                out_first.eq(ob.last),
-                If(ob.last & flush,
-                    flush.eq(0),
-                    state.eq(ST_IDLE),
-                ),
-            ),
+            If(out_fire, out_first.eq(ob.last)),
         ]

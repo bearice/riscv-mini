@@ -29,10 +29,23 @@ in the CAM; give it a key no frame arrives with. Changing an entry that queued
 frames may still be using as their output interface follows the nexthop rule:
 install a new entry, repoint the nexthops, then wait for the drain fence.
 """
+from functools import reduce
+from operator import or_
+
 from migen import *
 from litex.gen import LiteXModule
 
 from gateware.machines.mega138k_ae350.peripherals.router.priority import priority_select
+
+
+def lut_eq(a, b):
+    """``a == b`` as XOR + OR-reduce (a 1-bit expression).
+
+    GowinSynthesis maps a variable-to-variable ``==`` to an ALU carry chain; this form
+    stays a shallow LUT tree. Also used for the router's own-MAC compare (router_top).
+    """
+    x = a ^ b
+    return ~reduce(or_, [x[k] for k in range(len(x))])
 
 
 class VIFTable(LiteXModule):
@@ -133,12 +146,13 @@ class VIFTable(LiteXModule):
             ])
             self.lookups.append(lk)
 
+            # equalities as LUT trees (lut_eq), not ALU carry chains
             matches = Signal(n_entries)
             self.sync += matches.eq(Cat(*[
                 e_valid[i]
-                & (e_port[i] == lk.port)
-                & (e_m_vlan[i] == lk.has_vlan)
-                & (~e_m_vlan[i] | (e_vid[i] == lk.vlan_id))
+                & lut_eq(e_port[i], lk.port)
+                & lut_eq(e_m_vlan[i], lk.has_vlan)
+                & (~e_m_vlan[i] | lut_eq(e_vid[i], lk.vlan_id))
                 for i in range(n_entries)
             ]))
             hit_expr, sel = priority_select(

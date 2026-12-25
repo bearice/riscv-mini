@@ -47,9 +47,17 @@ class VlanShifter(LiteXModule):
     The output is combinational from the input beat and the carry register (no
     output register): put a register stage after it. The extra beat's bytes are
     exactly the carry left by the last beat.
+
+    ``ctl`` (optional): a dict of 1-bit signals ``valid``, ``first``, ``last``,
+    ``push``, ``pop``, ``gt4``, ``gt12`` that the producer keeps equal to
+    ``sink.valid``, ``sink.first``, ``sink.last``, the ``push`` and ``pop`` inputs,
+    ``sink.keep[4]``, ``sink.keep[12]`` in every cycle (its own register copies).
+    The ready, the register enables and the flush flag are then decoded from those
+    copies, so their cones do not share nets with the output multiplexers; the
+    output beat and the register data still use the sink fields.
     """
 
-    def __init__(self):
+    def __init__(self, ctl=None):
         self.sink = stream.Endpoint(mac128_layout())
         self.push = Signal()
         self.pop = Signal()
@@ -78,11 +86,25 @@ class VlanShifter(LiteXModule):
         # last beat byte count thresholds (keep is contiguous from byte 0)
         gt12 = sk.keep[12]
         gt4 = sk.keep[4]
-        pop_hold = pop & sk.first   # pop's first beat produces no output
+        # the same beat fields and op for the ready and the register enables
+        if ctl is None:
+            c_valid, c_first, c_last = sk.valid, sk.first, sk.last
+            c_gt12, c_gt4 = gt12, gt4
+            c_push, c_pop = push, pop
+        else:
+            c_valid, c_first, c_last = ctl['valid'], ctl['first'], ctl['last']
+            c_gt12, c_gt4 = ctl['gt12'], ctl['gt4']
+            c_push = Signal()
+            c_pop = Signal()
+            self.comb += [
+                c_push.eq(Mux(c_first, ctl['push'] & ~c_last, op_push)),
+                c_pop.eq(Mux(c_first, ctl['pop'] & ~c_last, op_pop)),
+            ]
+        pop_hold = c_pop & c_first  # pop's first beat produces no output
         fire = Signal()
         self.comb += [
             sk.ready.eq(~flush & (so.ready | pop_hold)),
-            fire.eq(sk.valid & sk.ready),
+            fire.eq(c_valid & sk.ready),
         ]
 
         def out(data, keep, first, last, error):
@@ -118,22 +140,22 @@ class VlanShifter(LiteXModule):
         self.sync += [
             If(flush & so.ready, flush.eq(0)),
             If(fire,
-                If(sk.first,
-                    op_push.eq(push),
-                    op_pop.eq(pop),
+                If(c_first,
+                    op_push.eq(c_push),
+                    op_pop.eq(c_pop),
                 ),
-                If(push,
+                If(c_push,
                     carry[0:32].eq(d[96:128]),
-                    If(~sk.first & sk.last & gt12,
+                    If(~c_first & c_last & c_gt12,
                         flush.eq(1),
                         flush_keep.eq(sk.keep[12:16]),
                         flush_err.eq(sk.error),
                     ),
-                ).Elif(pop,
+                ).Elif(c_pop,
                     carry.eq(Mux(sk.first, d[0:96], d[32:128])),
                     pend_first.eq(sk.first),
                     err_acc.eq(sk.error),
-                    If(~sk.first & sk.last & gt4,
+                    If(~c_first & c_last & c_gt4,
                         flush.eq(1),
                         flush_keep.eq(sk.keep[4:16]),
                         flush_err.eq(sk.error),
@@ -163,27 +185,14 @@ class PacketRewriter(LiteXModule):
         self.source = stream.Endpoint(mac128_layout())
 
         # Stage 1 output (registered) with the stage-2 op travelling in the payload.
-        # s1 -> PipeReady -> shifter (combinational) -> PipeValid -> TX: the TX port's
-        # ready (a mode mux over the TX FIFO) ends at the PipeValid and PipeReady flops
-        # instead of running into the arbiter and packet buffers, and the TX FIFO write
-        # comes straight from flops.
+        # s1 -> input skid (PipeReady) -> shifter (combinational) -> PipeValid -> TX:
+        # the TX port's ready (a mode mux over the TX FIFO) ends at the PipeValid and
+        # skid flops instead of running into the arbiter and packet buffers, and the TX
+        # FIFO write comes straight from flops. The skid is built at the end.
         s1_layout = mac128_layout() + [('push', 1), ('pop', 1), ('vid', 12)]
         s1 = stream.Endpoint(s1_layout)
         s1_push, s1_pop, s1_vid = s1.push, s1.pop, s1.vid
-        if vlan_shift:
-            self.submodules.in_pipe = in_pipe = stream.PipeReady(s1_layout)
-            self.submodules.shifter = shifter = VlanShifter()
-            self.submodules.out_pipe = out_pipe = stream.PipeValid(mac128_layout())
-            self.comb += [
-                s1.connect(in_pipe.sink),
-                in_pipe.source.connect(shifter.sink, omit={'push', 'pop', 'vid'}),
-                shifter.push.eq(in_pipe.source.push),
-                shifter.pop.eq(in_pipe.source.pop),
-                shifter.vid.eq(in_pipe.source.vid),
-                shifter.source.connect(out_pipe.sink),
-                out_pipe.source.connect(self.source),
-            ]
-        else:
+        if not vlan_shift:
             self.comb += s1.connect(self.source, omit={'push', 'pop', 'vid'})
 
         # Rewrite inputs: straight from the sink, or from an input register stage
@@ -291,6 +300,8 @@ class PacketRewriter(LiteXModule):
         )
 
         vlan_en = inp['rw_op'][2]
+        push_in = vlan_en & (inp['vlan_op'] == VLAN_OP_PUSH) & ~inp['has_vlan']
+        pop_in = vlan_en & (inp['vlan_op'] == VLAN_OP_POP) & inp['has_vlan']
         self.sync += [
             If(s1.ready,
                 s1.valid.eq(0),
@@ -302,8 +313,8 @@ class PacketRewriter(LiteXModule):
                 s1.first.eq(inp['first']),
                 s1.last.eq(inp['last']),
                 s1.error.eq(inp['error']),
-                s1_push.eq(vlan_en & (inp['vlan_op'] == VLAN_OP_PUSH) & ~inp['has_vlan']),
-                s1_pop.eq(vlan_en & (inp['vlan_op'] == VLAN_OP_POP) & inp['has_vlan']),
+                s1_push.eq(push_in),
+                s1_pop.eq(pop_in),
                 s1_vid.eq(inp['out_vlan']),
                 If(inp['last'],
                     beat.eq(0),
@@ -312,3 +323,74 @@ class PacketRewriter(LiteXModule):
                 ),
             ),
         ]
+
+        if not vlan_shift:
+            return
+
+        # Input skid: stream.PipeReady(s1_layout) cycle for cycle. ``in_valid`` is its
+        # valid flop: it holds the beat s1 offered while the shifter stalled, s1 sees
+        # ready = ~in_valid and the shifter sees the held beat or s1. Built so that
+        # the shifter ready reaches only flop D inputs and a few small enables:
+        # - The held beat loads in every cycle the skid is empty. PipeReady loads only
+        #   when it is empty and the shifter stalls, but a held beat is presented only
+        #   while in_valid is set, and in_valid rises exactly in such a load cycle, so
+        #   the presented value is the same. The enable is then the flop ~in_valid,
+        #   kept as preserved copies; each enables and selects one slice (<= 64 loads).
+        # - The fields the shifter control reads (valid, first, last, push, pop,
+        #   keep[4], keep[12]) are flops of their own that hold the presented value:
+        #   in the next cycle it is the same beat while the skid holds (or starts
+        #   holding, it then holds s1's current beat, the one presented now), else s1's
+        #   next value. A preserved control copy feeds the shifter ready and register
+        #   enables, a preserved data copy its output multiplexers. Like s1's fields
+        #   (stream first/last/payload are reset-less, so they follow their logic in a
+        #   reset cycle) they are reset-less, except the valid copy, which resets like
+        #   s1.valid. A reset empties the skid, so in a reset cycle they load s1's next
+        #   value too: the domain reset is in their enable (the module must not be
+        #   wrapped in a ResetInserter; in a reset-less domain the term is 0).
+        in_valid = Signal(name='rw_in_valid')
+        hold_n = Signal(name='rw_in_hold_next')     # in_valid in the next cycle
+        # s1's next value of the control fields (s1 loads on ``fire``; it is taken
+        # while ~in_valid)
+        s1_next = {
+            'valid': fire | (s1.valid & in_valid),
+            'first': Mux(fire, inp['first'], s1.first),
+            'last': Mux(fire, inp['last'], s1.last),
+            'push': Mux(fire, push_in, s1_push),
+            'pop': Mux(fire, pop_in, s1_pop),
+            'gt4': Mux(fire, inp['keep'][4], s1.keep[4]),
+            'gt12': Mux(fire, inp['keep'][12], s1.keep[12]),
+        }
+
+        def presented(bank, field):
+            r = Signal(name=f'rw_{bank}_{field}', reset_less=field != 'valid')
+            r.attr.add(('syn_preserve', 1))
+            self.sync += If(~hold_n | ResetSignal(allow_reset_less=True), r.eq(s1_next[field]))
+            return r
+
+        ctl = {f: presented('c', f) for f in s1_next}
+        self.submodules.shifter = shifter = VlanShifter(ctl=ctl)
+        self.submodules.out_pipe = out_pipe = stream.PipeValid(mac128_layout())
+        sk = shifter.sink
+        self.comb += [
+            hold_n.eq(~sk.ready & (in_valid | s1.valid)),
+            s1.ready.eq(~in_valid),
+            sk.valid.eq(ctl['valid']),
+            sk.first.eq(presented('d', 'first')),
+            sk.last.eq(presented('d', 'last')),
+            shifter.push.eq(presented('d', 'push')),
+            shifter.pop.eq(presented('d', 'pop')),
+            shifter.source.connect(out_pipe.sink),
+            out_pipe.source.connect(self.source),
+        ]
+        self.sync += in_valid.eq(hold_n)
+        slices = [(s1.data[32 * k:32 * (k + 1)], sk.data[32 * k:32 * (k + 1)]) for k in range(4)]
+        slices.append((Cat(s1.keep, s1.error, s1_vid), Cat(sk.keep, sk.error, shifter.vid)))
+        for k, (src, dst) in enumerate(slices):
+            free = Signal(reset=1, name=f'rw_in_free{k}')       # == ~in_valid
+            free.attr.add(('syn_preserve', 1))
+            held = Signal(len(src), reset_less=True, name=f'rw_in_held{k}')
+            self.sync += [
+                free.eq(~hold_n),
+                If(free, held.eq(src)),
+            ]
+            self.comb += dst.eq(Mux(free, src, held))

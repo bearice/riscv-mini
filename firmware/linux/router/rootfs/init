@@ -66,6 +66,11 @@ uname -a
 # A slot that came up and applied its configuration becomes the active one.
 cli --boot && ae350-software confirm
 
+# The fabric watchdog (armed by U-Boot for slot boots; the kernel keeps it
+# alive until this opens it, at most CONFIG_WATCHDOG_OPEN_TIMEOUT seconds).
+# From here a hung system resets the board after 30 s.
+[ -c /dev/watchdog ] && watchdog -T 30 -t 5 /dev/watchdog
+
 # The console runs the cli; "start shell" opens /bin/sh, "exit" logs out and a new session starts.
 while true; do
     setsid cttyhack /usr/sbin/cli

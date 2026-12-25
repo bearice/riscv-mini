@@ -68,7 +68,7 @@ from gateware.machines.mega138k_ae350.peripherals.router.rewriter import PacketR
 from gateware.machines.mega138k_ae350.peripherals.router.router_dma import RouterDMA
 from gateware.machines.mega138k_ae350.peripherals.router.tun_cam import TunnelCAM
 from gateware.machines.mega138k_ae350.peripherals.router.tunnel import TunnelEngine
-from gateware.machines.mega138k_ae350.peripherals.router.vif_table import VIFTable
+from gateware.machines.mega138k_ae350.peripherals.router.vif_table import VIFTable, lut_eq
 
 
 class _FrameArbiter(LiteXModule):
@@ -409,11 +409,24 @@ class RouterTop(LiteXModule):
                                   & (rc_in_frame | ((tok >= 0) & (recirc_rate_mac != 0)))),
                 p1_arb.source.connect(p1_reg.sink),
             ]
-            tok_next = Signal((19, True))
-            self.comb += tok_next.eq(tok + recirc_rate_mac - Mux(rc_fire, 256, 0))
+            # Both refills are computed from flops and rc_fire selects one last. tok_cap is
+            # 2^15, so min(v, tok_cap) saturates on the bit test v >= tok_cap (v == tok_cap
+            # gives tok_cap either way) instead of a compare tree behind the adder.
+            assert tok_cap == 1 << 15
+            tok_up = Signal((19, True))
+            tok_dn = Signal((19, True))
+            rate_m256 = Signal((10, True))
+            self.comb += [
+                rate_m256.eq(recirc_rate_mac - 256),
+                tok_up.eq(tok + recirc_rate_mac),
+                tok_dn.eq(tok + rate_m256),
+            ]
+
+            def tok_sat(v):
+                return Mux(~v[18] & (v[15] | v[16] | v[17]), tok_cap, v)
             self.sync.eth_xgmac += [
                 If(rc_fire, rc_in_frame.eq(~tun.source.last)),
-                tok.eq(Mux(tok_next > tok_cap, tok_cap, tok_next)),
+                tok.eq(Mux(rc_fire, tok_sat(tok_dn), tok_sat(tok_up))),
                 If(p1_arb.source.valid & p1_reg.sink.ready,
                     p1_from_recirc_reg.eq(rc_fire),
                     If(rc_fire & tun.source.first,
@@ -534,7 +547,7 @@ class RouterTop(LiteXModule):
             self.comb += short_frame.eq(parser.meta.pkt_len <= 32)
             bcast_arp = (parser.meta.l3_type == L3_ARP) | parser.dst_is_bcast
             mcast = parser.dst_mac[0]   # group bit of the first DMAC byte (incl. IPv6 ND 33:33:..)
-            mymac = parser.dst_mac == vif_table.my_mac
+            mymac = lut_eq(parser.dst_mac, vif_table.my_mac)   # LUT tree, not an ALU chain
 
             # ---- S1a snapshot: loaded by a long frame's meta_valid, held until selected ----
             fields = [
@@ -1019,7 +1032,18 @@ class RouterTop(LiteXModule):
                 res_frames.eq(res_frames_n),
                 room.eq((res_beats_n <= tun.QUEUE_DEPTH - 2 * MAXB) & frames_room),
                 self.tun_granted.eq(self.tun_granted + gq0 + gq1),
-                self.tun_q_drops.eq(self.tun_q_drops + (w0 & ~g0) + (w1 & ~g1)),
+            ]
+            # Queue drops are registered events, so the drop counter's adder starts at two
+            # flops instead of the S4 commit cone. tun_q_drops is that adder's output (the
+            # count up to the previous cycle plus its events): the same value in the same
+            # cycle as a counter adding the drops directly.
+            q_drop = [Signal(name=f'rtr_tun_q_drop{i}') for i in range(2)]
+            q_drops_q = Signal(32)
+            self.comb += self.tun_q_drops.eq(q_drops_q + q_drop[0] + q_drop[1])
+            self.sync.eth_xgmac += [
+                q_drop[0].eq(w0 & ~g0),
+                q_drop[1].eq(w1 & ~g1),
+                q_drops_q.eq(self.tun_q_drops),
             ]
 
         # ------------------------------------------------------------------

@@ -36,6 +36,8 @@ ae350_eth_driver = ('net/ethernet', 'riscv_mini_ae350_eth',
                     'NET_AE350_ETH', 'NETDEVICES && ETHERNET && RISCV && OF')
 ae350_router_driver = ('net/ethernet', 'riscv_mini_ae350_router',
                        'NET_AE350_ROUTER', 'NETDEVICES && ETHERNET && RISCV && OF')
+ae350_sysctl_driver = ('watchdog', 'riscv_mini_ae350_sysctl',
+                       'AE350_SYSCTL_WATCHDOG', 'WATCHDOG && RISCV && OF')
 
 
 def install_drivers(src, selection):
@@ -52,7 +54,8 @@ def install_drivers(src, selection):
         extra = {'SND_AE350_PLAYBACK': '\tselect SND_PCM\n', 'SND_RISCV_MINI': '\tselect SND_PCM\n',
                  'MINI_IRQ': '\tselect LITEX\n',
                  # the router driver offloads IPv4/IPv6 routes, 802.1Q and IP tunnels
-                 'NET_AE350_ROUTER': '\tdepends on INET && IPV6=y && VLAN_8021Q\n'}.get(config, '')
+                 'NET_AE350_ROUTER': '\tdepends on INET && IPV6=y && VLAN_8021Q\n',
+                 'AE350_SYSCTL_WATCHDOG': '\tselect WATCHDOG_CORE\n'}.get(config, '')
         config_text = kconfig.read_text()
         if f'config {config}\n' not in config_text:
             with kconfig.open('a') as f:
@@ -77,7 +80,8 @@ def refresh_overlays(src, machine):
     still pick up edited drivers and shared headers. Files are rewritten only
     when their contents differ, so unchanged objects are not rebuilt.
     """
-    install_drivers(src, drivers + ([ae350_audio_driver, ae350_sd_driver, ae350_eth_driver, ae350_router_driver]
+    install_drivers(src, drivers + ([ae350_audio_driver, ae350_sd_driver, ae350_eth_driver, ae350_router_driver,
+                                     ae350_sysctl_driver]
                                     if machine == 'mega138k_ae350' else []))
     _sync(src / 'drivers/usb/host/riscv_mini_usb_port.h', port / 'riscv_mini_usb_port.h')
     if machine == 'mega138k_ae350':
@@ -92,7 +96,8 @@ def refresh_overlays(src, machine):
 
 
 def install(src, machine):
-    selection = drivers + ([ae350_audio_driver, ae350_sd_driver, ae350_eth_driver, ae350_router_driver]
+    selection = drivers + ([ae350_audio_driver, ae350_sd_driver, ae350_eth_driver, ae350_router_driver,
+                                     ae350_sysctl_driver]
                            if machine == 'mega138k_ae350' else [])
     install_drivers(src, selection)
     if machine == 'mega138k_ae350':

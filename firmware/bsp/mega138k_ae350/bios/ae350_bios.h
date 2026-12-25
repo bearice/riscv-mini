@@ -7,6 +7,7 @@ uint32_t bios_time_ms(void);
 void bios_poll(void);
 void bios_video_flush(void);
 int bios_mount(void);
+int bios_mount_result(void);
 int bios_unmount(void);
 int bios_fs_open(const char *path,unsigned flags);
 int bios_fs_close(int handle);

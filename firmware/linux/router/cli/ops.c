@@ -13,6 +13,8 @@
 #include <unistd.h>
 
 #define DEBUGFS "/sys/kernel/debug/ae350-router"
+/* riscv_mini_ae350_sysctl: the only watchdog, also the restart handler */
+#define SYSCTL_CAUSE "/sys/class/watchdog/watchdog0/reset_cause"
 #ifndef IFF_LOWER_UP
 #define IFF_LOWER_UP 0x10000
 #endif
@@ -794,6 +796,15 @@ static int cmd_version(struct ctx *c)
 		free(slot);
 		free(man);
 	}
+	{
+		char *cause = read_file(SYSCTL_CAUSE);
+
+		if (cause) {
+			cause[strcspn(cause, "\n")] = 0;
+			fprintf(c->out, "Last reset: %s\n", cause);
+			free(cause);
+		}
+	}
 	fprintf(c->out, "Router CLI [ae350-cli 1.0]\n");
 	{
 		char *argv[] = { "ip", "-V", NULL };
@@ -876,14 +887,18 @@ static int cmd_storage_init(struct ctx *c)
 	return run_simple(c, "ae350-storage", "initialize", "--yes");
 }
 
-/* OpenSBI offers system reset (SBI SRST) only with a reset device; the kernel logs it. */
+/* The fabric system control page is the restart handler (riscv_mini_ae350_sysctl);
+ * otherwise OpenSBI offers system reset (SBI SRST) only with a reset device. */
 static bool can_reset(void)
 {
 	char *log = NULL, *argv[] = { "dmesg", NULL };
 	size_t len;
-	FILE *f = open_memstream(&log, &len);
+	FILE *f;
 	bool ok;
 
+	if (access(SYSCTL_CAUSE, R_OK) == 0)
+		return true;
+	f = open_memstream(&log, &len);
 	run_argv(argv, f, NULL);
 	fclose(f);
 	ok = log && strstr(log, "SBI SRST extension detected");

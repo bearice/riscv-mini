@@ -1428,6 +1428,16 @@
           "minimum": 0,
           "maximum": 3000,
           "multipleOf": 100
+        },
+        "loopback_depth": {
+          "enum": [
+            4,
+            8,
+            16
+          ]
+        },
+        "sfp_rx_monitor": {
+          "type": "boolean"
         }
       },
       "required": [

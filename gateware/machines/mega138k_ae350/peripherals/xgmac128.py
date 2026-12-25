@@ -55,6 +55,17 @@ def _crc32_matrices(n_bytes):
 _CRC32_CACHE = {}
 
 
+def _or_tree(nodes):
+    """Balanced OR of 1-bit expressions (a flat reduce becomes a carry chain)."""
+    nodes = list(nodes)
+    if not nodes:
+        return Constant(0, 1)
+    while len(nodes) > 1:
+        nodes = [nodes[i] | nodes[i + 1] if i + 1 < len(nodes) else nodes[i]
+                 for i in range(0, len(nodes), 2)]
+    return nodes[0]
+
+
 def crc32_step_expr(crc_in, data_in, n_bytes):
     """Return a 32-bit Migen expression advancing ``crc_in`` by ``n_bytes``."""
     if n_bytes == 0:
@@ -165,40 +176,53 @@ class XGMIIGearbox64to128(LiteXModule):
 
         # Data registers carry no domain reset (it fanned out to every bit from one
         # synchronizer FF). Instead each bank has a local registered clear, high
-        # during reset and the first cycle after it, that loads XGMII IDLE (0x07):
+        # during reset and the first cycle after it (rx_lo / rx_pair_hi: the first
+        # two cycles, see the RX input stage), that loads XGMII IDLE (0x07):
         # the control registers reset to all-control, so data must read as IDLE
         # until both have been reloaded, or a control lane could carry a random
         # code (a false /S/ on RX, an error block on TX). It maps to the sync
         # set/reset pins and fans out only within its bank.
-        IDLE64 = 0x0707070707070707
         # One clear copy per 16 data bits (a single copy per bank failed timing).
         clr_all = []
-        def _bank_clear(name, nbits):
+        clr_late = []
+        def _bank_clear(name, nbits, after=None):
+            # ``after``: copies that are this clear one cycle earlier; this one then
+            # stays high one cycle longer (reset and the first two cycles after it).
             copies = []
             for k in range(nbits // 16):
                 c = Signal(reset=1, name=f"gb_clr_{name}_{k}")
                 c.attr.update({("syn_preserve", 1), ("syn_keep", 1)})
                 copies.append(c)
-            clr_all.extend(copies)
+                if after is None:
+                    clr_all.append(c)
+                else:
+                    clr_late.append(c.eq(after[k]))
             return copies
-        def _cleared(copies, value):
-            # 64-bit IDLE pattern / data, cleared per 16-bit slice
-            return Cat(*[Mux(copies[k % len(copies)], (IDLE64 >> (16 * (k % 4))) & 0xFFFF,
-                             value[16 * k:16 * (k + 1)]) for k in range(len(value) // 16)])
-        clr_rx_in, clr_rx_lo = _bank_clear("rx_in", 64), _bank_clear("rx_lo", 64)
-        clr_rx_pair_lo, clr_rx_pair_hi = _bank_clear("rx_pair_lo", 64), _bank_clear("rx_pair_hi", 64)
+        # The RX input stage has no clear of its own (below); its clear copies only
+        # feed the two banks that load from it, whose clear lasts one cycle longer.
+        clr_rx_in = _bank_clear("rx_in", 64)
+        clr_rx_lo = _bank_clear("rx_lo", 64, after=clr_rx_in)
+        clr_rx_pair_lo = _bank_clear("rx_pair_lo", 64)
+        clr_rx_pair_hi = _bank_clear("rx_pair_hi", 64, after=clr_rx_in)
         clr_tx_hi, clr_tx_pre, clr_tx_out = _bank_clear("tx_hi", 64), _bank_clear("tx_pre", 64), _bank_clear("tx_out", 64)
         sync_fast += [c.eq(0) for c in clr_all]
+        sync_fast += clr_late
 
         # 1-cycle input/output pipeline registers in xgmii_clk domain to break
         # long cross-chip routing hops between SerDes Quad 1 PCS and fabric MACs.
+        # The RX input pair is a bare register (no clear, no reset). Its only loads,
+        # rx_lo and rx_pair_hi, stay cleared one cycle longer, through the one cycle
+        # in which a clear here would have made it read IDLE / all-control, and they
+        # load exactly that value then. So no clear runs from a bank-local flop
+        # across the PCS-to-gearbox span into a LUT in front of each bit, and the
+        # register is free to sit anywhere along that span.
         rx64_d_q = Signal(64, reset_less=True)
-        rx64_c_q = Signal(8, reset=0xFF)
+        rx64_c_q = Signal(8, reset=0xFF, reset_less=True)
         rx64_d_q.attr.add(("syn_preserve", 1))
         rx64_c_q.attr.add(("syn_preserve", 1))
         sync_fast += [
-            rx64_d_q.eq(_cleared(clr_rx_in, self.rx64_d)),
-            rx64_c_q.eq(Mux(clr_rx_in[0], 0xFF, self.rx64_c)),
+            rx64_d_q.eq(self.rx64_d),
+            rx64_c_q.eq(self.rx64_c),
         ]
 
         # RX: split into low/high halves with separate phase signals.
@@ -256,7 +280,10 @@ class XGMIIGearbox64to128(LiteXModule):
             *[If(clr_tx_hi[k], tx_hi_d[16 * k:16 * (k + 1)].eq(0x0707)) for k in range(4)],
             If(clr_tx_hi[0], tx_hi_c.eq(0xFF)),
             If(clr_tx_pre[0], tx64_c_pre.eq(0xFF)),
-            If(clr_tx_out[0], self.tx64_c.eq(0xFF)),
+            # tx64_c needs no clr_tx_out term: clr_tx_out is high only in the cycle
+            # after a reset cycle (or at power-up), and then tx64_c_pre already holds
+            # 0xFF from its own reset. Without it the domain reset drives tx64_c's set
+            # pin directly instead of through a reset|clear LUT (the failing path).
             *[If(clr_tx_pre[k], tx64_d_pre[16 * k:16 * (k + 1)].eq(0x0707)) for k in range(4)],
             *[If(clr_tx_out[k], self.tx64_d[16 * k:16 * (k + 1)].eq(0x0707)) for k in range(4)],
         ]
@@ -383,9 +410,34 @@ class XGMAC128RX(LiteXModule):
         for i in range(16):
             self.comb += is_ctrl_err[i].eq(aln_c[i] & ~aln_term[i])
 
+        # term_found and the start-window tests below are OR slices of the 32 raw-lane
+        # /T/ flags: the first /T/ at or after raw lane 4 * shift_sel lies before raw
+        # lane N exactly when any /T/ in win_term[4 * shift_sel:N] does (N clipped to
+        # the aligned window), so ltN == term_found & (4 * shift_sel + term_pos < N).
+        # The previous-beat slices are registered from cur_term next to prev_term, so
+        # the start decision skips the term_pos priority encoder and a 5-bit compare.
+        p16 = [Signal(name=f"term_p16_{j}") for j in range(4)]  # any(prev_term[4j:16])
+        p12 = [Signal(name=f"term_p12_{j}") for j in range(3)]  # any(prev_term[4j:12])
+        p8 = [Signal(name=f"term_p8_{j}") for j in range(2)]    # any(prev_term[4j:8])
+        self.sync += [
+            *[p16[j].eq(_or_tree(cur_term[i] for i in range(4 * j, 16))) for j in range(4)],
+            *[p12[j].eq(_or_tree(cur_term[i] for i in range(4 * j, 12))) for j in range(3)],
+            *[p8[j].eq(_or_tree(cur_term[i] for i in range(4 * j, 8))) for j in range(2)],
+        ]
+        c4, c8, c12 = [_or_tree(cur_term[i] for i in range(n)) for n in (4, 8, 12)]
         term_found = Signal()
+        lt8, lt12, lt16, lt20, lt24 = [Signal(name=f"term_lt{n}") for n in (8, 12, 16, 20, 24)]
+        self.comb += Case(shift_sel, {
+            0: [term_found.eq(p16[0]), lt8.eq(p8[0]), lt12.eq(p12[0]),
+                lt16.eq(p16[0]), lt20.eq(p16[0]), lt24.eq(p16[0])],
+            1: [term_found.eq(p16[1] | c4), lt8.eq(p8[1]), lt12.eq(p12[1]),
+                lt16.eq(p16[1]), lt20.eq(p16[1] | c4), lt24.eq(p16[1] | c4)],
+            2: [term_found.eq(p16[2] | c8), lt8.eq(0), lt12.eq(p12[2]),
+                lt16.eq(p16[2]), lt20.eq(p16[2] | c4), lt24.eq(p16[2] | c8)],
+            3: [term_found.eq(p16[3] | c12), lt8.eq(0), lt12.eq(0),
+                lt16.eq(p16[3]), lt20.eq(p16[3] | c4), lt24.eq(p16[3] | c8)],
+        })
         term_pos = Signal(4)
-        self.comb += term_found.eq(Cat(*is_term) != 0)
         pos_expr = Constant(0, 4)
         for i in reversed(range(16)):
             pos_expr = Mux(is_term[i], Constant(i, 4), pos_expr)
@@ -400,26 +452,23 @@ class XGMAC128RX(LiteXModule):
 
         first_beat = Signal()
         accept_start = Signal()
-        term_win_pos = Signal(5)
         prev_s_at2 = Signal()
         prev_s_at3 = Signal()
-        self.comb += [
-            accept_start.eq((~in_frame & ~pre_start) | (in_frame & term_found)),
-            term_win_pos.eq(Cat(Constant(0, 2), shift_sel) + term_pos),
-        ]
+        self.comb += accept_start.eq((~in_frame & ~pre_start) | (in_frame & term_found))
 
         # /T/ and the next /S/ can share a raw beat with /T/ beyond the aligned window
         # (raw lanes >= 4 * shift_sel): the /T/ only shows up a beat later, when the
-        # /S/ has gone by. term_win_pos then is /T/'s raw lane in the previous beat,
-        # so a /S/ that beat held at lane 8 or 12 still follows it. Gaps this short
-        # (5-8 bytes) appear once PCS clock compensation deletes idles from a
-        # DIC-minimum 9-byte IPG.
-        prev_s2_ok = in_frame & term_found & prev_s_at2 & (term_win_pos < 8)
-        prev_s3_ok = in_frame & term_found & prev_s_at3 & (term_win_pos < 12)
+        # /S/ has gone by. The /T/'s window lane (4 * shift_sel + term_pos) then is its
+        # raw lane in the previous beat, so a /S/ that beat held at lane 8 or 12 still
+        # follows it. Gaps this short (5-8 bytes) appear once PCS clock compensation
+        # deletes idles from a DIC-minimum 9-byte IPG. ltN implies term_found; s_ok
+        # only matters under accept_start, i.e. with ~in_frame or term_found.
+        prev_s2_ok = in_frame & prev_s_at2 & lt8
+        prev_s3_ok = in_frame & prev_s_at3 & lt12
         s_ok = [
-            s_at[0] & (~in_frame | (term_win_pos < 16)),
-            s_at[1] & (~in_frame | (term_win_pos < 20)),
-            s_at[2] & (~in_frame | (term_win_pos < 24)),
+            s_at[0] & (~in_frame | lt16),
+            s_at[1] & (~in_frame | lt20),
+            s_at[2] & (~in_frame | lt24),
             s_at[3],
         ]
 
@@ -863,27 +912,52 @@ class XGMAC128TX(LiteXModule):
             s3_fcs.eq(Mux(s2b_err, crc_final, ~crc_final)),
         ]
 
+        # Stage 3 control words that depend only on the beat flags and length,
+        # registered here from the stage 2b values that s3_valid / s3_first / s3_last
+        # / s3_len are loaded from (all unconditionally, all resetting to 0), so each
+        # equals on every cycle what it replaces, a combinational function of those
+        # stage 3 registers (0 for their reset state). The last beat's lane control
+        # is a thermometer of the length (lanes from 12 + n up are control) that
+        # synthesis built as a ripple chain behind the s3_len decode into tail_c
+        # (9 LUT levels). The decode reads its own copy of the length, so the CRC
+        # tail muxes on s2b_len see no extra load.
+        s2b_len_ctl = Signal(5)
+        s2b_len_ctl.attr.add(("syn_preserve", 1))
+        self.sync += s2b_len_ctl.eq(s2_len)
+        s3_c_lo = Signal(3)    # txc lanes 13..15 of the last beat (lanes 0..12 are data)
+        s3_c_hi = Signal(16)   # txc of the tail beat (lanes 16..31)
+        s3_tail = Signal()     # s3_valid & ~s3_first & s3_last & (s3_len > 3)
+        c_cases = {}
+        for n in range(1, 17):
+            c_val = ((1 << (32 - (12 + n))) - 1) << (12 + n)
+            c_cases[n] = [s3_c_lo.eq((c_val >> 13) & 0x7), s3_c_hi.eq((c_val >> 16) & 0xFFFF)]
+        c_cases["default"] = [s3_c_lo.eq(0), s3_c_hi.eq(0)]
+        self.sync += [
+            Case(s2b_len_ctl, c_cases),
+            # len > 3 for the 5-bit length is any of bits 2..4 (an OR, not a compare)
+            s3_tail.eq(s2b_valid & ~s2b_first & s2b_last
+                       & (s2b_len_ctl[2] | s2b_len_ctl[3] | s2b_len_ctl[4])),
+        ]
+
         # ------------------------------------------------------------------
         # Stage 3: Pure XGMII framing & tail assembly using registered s3_fcs
         # ------------------------------------------------------------------
         rem_d = Signal(64)
         tail_pending = Signal()
-        tail_d = Signal(128)
-        tail_c = Signal(16)
+        # Read only while tail_pending, which is set exactly in the cycle after they
+        # were loaded under the same condition; so they load every cycle instead,
+        # with no CE and no reset (unobservable otherwise).
+        tail_d = Signal(128, reset_less=True)
+        tail_c = Signal(16, reset_less=True)
 
         comb_d = Signal(256)
-        comb_c = Signal(32)
         cases = {}
         for n in range(1, 17):
             n_idle = 32 - (13 + n)
             d_parts = [rem_d, s3_data[:8 * n], s3_fcs, Constant(XGMII_TERM, 8)]
             if n_idle > 0:
                 d_parts.append(Constant(int.from_bytes(bytes([XGMII_IDLE] * n_idle), "little"), 8 * n_idle))
-            c_val = ((1 << (32 - (12 + n))) - 1) << (12 + n)
-            cases[n] = [
-                comb_d.eq(Cat(*d_parts)),
-                comb_c.eq(Constant(c_val, 32)),
-            ]
+            cases[n] = comb_d.eq(Cat(*d_parts))
         self.comb += Case(s3_len, cases)
 
         preamble_d = Constant(0xD5555555555555FB, 64)
@@ -896,7 +970,9 @@ class XGMAC128TX(LiteXModule):
         tx_bytes_inc = Signal(5)
         self.sync += self.tx_bytes.eq(self.tx_bytes + tx_bytes_inc)
         self.sync += [
-            tail_pending.eq(0),
+            tail_pending.eq(~tail_pending & s3_tail),
+            tail_d.eq(comb_d[128:256]),
+            tail_c.eq(s3_c_hi),
             tx_bytes_inc.eq(0),
             If(tail_pending,
                 self.txd.eq(tail_d),
@@ -914,14 +990,9 @@ class XGMAC128TX(LiteXModule):
                     tx_bytes_inc.eq(16),
                 ).Else(
                     self.txd.eq(comb_d[:128]),
-                    self.txc.eq(comb_c[:16]),
+                    self.txc.eq(Cat(Constant(0, 13), s3_c_lo)),
                     self.tx_frames.eq(self.tx_frames + 1),
                     tx_bytes_inc.eq(s3_len + 4),
-                    If(s3_len > 3,
-                        tail_pending.eq(1),
-                        tail_d.eq(comb_d[128:256]),
-                        tail_c.eq(comb_c[16:32]),
-                    ),
                 ),
             ).Else(
                 self.txd.eq(idle_128d),
@@ -1151,24 +1222,42 @@ class Mac128AsyncFrameStore(LiteXModule):
         wr = Signal(aw + 1)
         com = Signal(aw + 1)
         com_g = Signal(aw + 1)
-        wr_next = Signal(aw + 1)
         rd_g_w = Signal(aw + 1)
         self.specials += MultiReg(rd_g_w_src := Signal(aw + 1), rd_g_w, wdomain)
         rd_w = _gray2bin(self, rd_g_w)
+        # The next pointer is wr + sink.valid and level_w its distance to rd_w. Both
+        # outcomes (no write / one write) are computed from flops in parallel and
+        # sink.valid, which arrives late through the owner's source mux, only picks
+        # between them, so it no longer runs through the incrementer and the subtract
+        # carry chain. Values are identical to wr_next = wr + valid on every cycle.
+        # syn_keep holds the candidates as nets, so synthesis cannot fold the select
+        # back in front of the arithmetic.
+        wr_p1 = Signal(aw + 1)
+        lvl_0 = Signal(aw + 1)
+        lvl_1 = Signal(aw + 1)
+        for n in (wr_p1, lvl_0, lvl_1):
+            n.attr.add(('syn_keep', 1))
         self.comb += [
             *[nb_m1[b].eq(reduce(or_, [edge[i] for i in range(16) if (i >> b) & 1])) for b in range(4)],
             self.sink.ready.eq(1),
             wp.adr.eq(wr[:aw]),
             wp.dat_w.eq(Cat(self.sink.data, nb_m1, self.sink.error, self.sink.last)),
             wp.we.eq(self.sink.valid),
-            wr_next.eq(wr + self.sink.valid),
+            wr_p1.eq(wr + 1),
+            lvl_0.eq(wr - rd_w),
+            lvl_1.eq(wr_p1 - rd_w),
         ]
         sync_w = getattr(self.sync, wdomain)
         sync_w += [
-            wr.eq(wr_next),
-            If((self.sink.valid & self.sink.last) | self.commit, com.eq(wr_next)),
+            If(self.sink.valid,
+                wr.eq(wr_p1),
+                If(self.sink.last | self.commit, com.eq(wr_p1)),
+                self.level_w.eq(lvl_1),
+            ).Else(
+                If(self.commit, com.eq(wr)),
+                self.level_w.eq(lvl_0),
+            ),
             com_g.eq(_bin2gray(com)),
-            self.level_w.eq(wr_next - rd_w),
         ]
 
         # Read side

@@ -17,8 +17,8 @@ classes and both ports, and every bank's read port is used at most once a cycle:
 
   c     request presented (lookup inputs, combinational)
   c+1   K: request registered                      | A probe P0: mask
-  c+2   A P1: H3 bucket index, stash compare
-  c+3   A P2: block-RAM address | B P0: mask (K delayed by 2)
+  c+2   A P1: H3 bucket index, stash chunk compare
+  c+3   A P2: block-RAM address, stash merge | B P0: mask (K delayed by 2)
   c+4   A P3: block-RAM data    | B P1
   c+5   A P4: compare           | B P2
   c+6   A result                | B P3
@@ -28,7 +28,7 @@ classes and both ports, and every bank's read port is used at most once a cycle:
 LATENCY = 8: the outputs belong to the request presented 8 cycles earlier.
 """
 from functools import reduce
-from operator import or_, xor
+from operator import and_, or_, xor
 
 from migen import *
 from litex.gen import LiteXModule
@@ -56,7 +56,7 @@ def _parity(bits):
 class _Family(LiteXModule):
     """One address family's tables and probe pipeline."""
 
-    def __init__(self, fam, wr, k_valid, k_vrf, k_key, wr_family_sel):
+    def __init__(self, fam, wr, k_valid, k_vrf, k_key, wr_family_sel, wr_in, wr_in_family_sel):
         p = FAMILIES[fam]
         kb = p['kb']
         slots = p['slots']
@@ -76,20 +76,29 @@ class _Family(LiteXModule):
         mask_a = Signal(kb)
         mask_b = Signal(kb)
         a_longer = Signal()
-        cfg_we = Signal()
-        msk_we = Signal()
-        self.comb += [
-            cfg_we.eq(wr.en & wr_family_sel & (wr.sub == SUB_CONFIG)),
-            msk_we.eq(wr.en & wr_family_sel & (wr.sub == SUB_MASK)),
-        ]
+        # Register-table row enables: decoded from the unregistered HashLPM write inputs
+        # (``wr_in``) and registered on the same edge as ``wr``, so each table
+        # register's CE is a dedicated flop (WR_LATENCY unchanged).
+        in_sel = wr_in['en'] & wr_in_family_sel
+        in_sub = wr_in['sub']
+        in_idx = wr_in['idx']
+
+        def _pre_we(expr, name):
+            r = Signal(name=f'rtr_lpm_{fam}_{name}')
+            r.attr.add(('syn_preserve', 1))
+            self.sync += r.eq(expr)
+            return r
+        cfg_we = _pre_we(in_sel & (in_sub == SUB_CONFIG), 'cfg_we')
+        msk_we_a = _pre_we(in_sel & (in_sub == SUB_MASK) & ~in_idx[0], 'msk_we_a')
+        msk_we_b = _pre_we(in_sel & (in_sub == SUB_MASK) & in_idx[0], 'msk_we_b')
         self.sync += [
             If(cfg_we,
                 self.enable.eq(wr.data[0]),
                 len_a.eq(wr.data[8:16]),
                 len_b.eq(wr.data[16:24]),
             ),
-            If(msk_we & ~wr.idx[0], mask_a.eq(wr.data[:kb])),
-            If(msk_we & wr.idx[0], mask_b.eq(wr.data[:kb])),
+            If(msk_we_a, mask_a.eq(wr.data[:kb])),
+            If(msk_we_b, mask_b.eq(wr.data[:kb])),
             a_longer.eq(len_a > len_b),
         ]
 
@@ -126,30 +135,44 @@ class _Family(LiteXModule):
         p2_tag = Signal(hw)
         self.sync += p2_tag.eq(hin)
 
-        # stash (IPv6): compare at P1 against the masked key, result carried to P4
-        stash_hit_p2 = Signal()
-        stash_res_p2 = Signal(NH_BITS + 2)
+        # stash (IPv6): compared against the masked key in two steps, result carried to P4.
+        # P1 registers per-entry chunk equalities (<= 17 bits each) together with a
+        # snapshot of the entry's valid flag and result (a row rewritten on that edge
+        # answers old, as before); P2 ANDs the chunks and selects the result.
+        p3_stash_hit = Signal()
+        p3_stash_res = Signal(NH_BITS + 2)
         if n_stash:
             st = [Signal(sw, name=f'rtr_lpm_{fam}_stash{i}') for i in range(n_stash)]
-            st_we = Signal()
-            self.comb += st_we.eq(wr.en & wr_family_sel & (wr.sub == SUB_STASH))
+            st_we = [_pre_we(in_sel & (in_sub == SUB_STASH) & (in_idx[:2] == i), f'st_we{i}')
+                     for i in range(n_stash)]
             for i in range(n_stash):
-                self.sync += If(st_we & (wr.idx[:2] == i), st[i].eq(wr.data[:sw]))
-            hits = [Signal() for _ in range(n_stash)]
+                self.sync += If(st_we[i], st[i].eq(wr.data[:sw]))
+            n_chunks = 8
+            bounds = [hw * c // n_chunks for c in range(n_chunks + 1)]
+            st_hits = []
+            st_res = []
             for i in range(n_stash):
-                self.comb += hits[i].eq((st[i][sw - 2:sw] != 0) & _eq(st[i][:hw], hin))
-            res = Signal(NH_BITS + 2)
-            self.comb += res.eq(reduce(or_, [Mux(hits[i], st[i][hw:sw], 0) for i in range(n_stash)]))
+                ceq = Signal(n_chunks, name=f'rtr_lpm_{fam}_st_ceq{i}')
+                sv = Signal(name=f'rtr_lpm_{fam}_st_v{i}')
+                sres = Signal(NH_BITS + 2, name=f'rtr_lpm_{fam}_st_res{i}')
+                self.sync += [
+                    ceq.eq(Cat(*[_eq(st[i][bounds[c]:bounds[c + 1]], hin[bounds[c]:bounds[c + 1]])
+                                 for c in range(n_chunks)])),
+                    sv.eq(st[i][sw - 2:sw] != 0),
+                    sres.eq(st[i][hw:sw]),
+                ]
+                h = Signal()
+                self.comb += h.eq(sv & reduce(and_, [ceq[c] for c in range(n_chunks)]))
+                st_hits.append(h)
+                st_res.append(Mux(h, sres, 0))
             self.sync += [
-                stash_hit_p2.eq(reduce(or_, hits)),
-                stash_res_p2.eq(res),
+                p3_stash_hit.eq(reduce(or_, st_hits)),
+                p3_stash_res.eq(reduce(or_, st_res)),
             ]
 
         # ---- P2: block-RAM read (one SDP bank per way); P3: data registered ----
         p3_tag = Signal(hw)
-        p3_stash_hit = Signal()
-        p3_stash_res = Signal(NH_BITS + 2)
-        self.sync += [p3_tag.eq(p2_tag), p3_stash_hit.eq(stash_hit_p2), p3_stash_res.eq(stash_res_p2)]
+        self.sync += p3_tag.eq(p2_tag)
         p4_bucket = []
         for w in range(2):
             mem = Memory(bw, N_BUCKETS, name=f'rtr_lpm_{fam}_w{w}')
@@ -223,13 +246,13 @@ class _Family(LiteXModule):
         t_vrf = [Signal(VRF_BITS) for _ in range(n_tcam)]
         t_res = [Signal(NH_BITS + 2) for _ in range(n_tcam)]
         t_len = [Signal(8) for _ in range(n_tcam)]
-        t_we = Signal()
-        self.comb += t_we.eq(wr.en & wr_family_sel & (wr.sub == SUB_TCAM))
+        t_we = [_pre_we(in_sel & (in_sub == SUB_TCAM) & (in_idx[:3] == i), f't_we{i}')
+                for i in range(n_tcam)]
         wr_len = wr.data[64 + 16:64 + 24]
         wr_pfx = Cat(wr.data[32:64], wr.data[0:32]) if tb == 64 else wr.data[0:32]
         wr_msk = Cat(wr.data[128:160], wr.data[96:128]) if tb == 64 else wr.data[96:128]
         for i in range(n_tcam):
-            self.sync += If(t_we & (wr.idx[:3] == i),
+            self.sync += If(t_we[i],
                 t_valid[i].eq(wr.data[64]),
                 t_pfx[i].eq(wr_pfx),
                 t_msk[i].eq(wr_msk),
@@ -256,15 +279,28 @@ class _Family(LiteXModule):
         for k in range(5):                                # -> c+8
             h, s_ = Signal(), Signal(len(t_sel))
             self.sync += [h.eq(t_hit), s_.eq(t_sel)]
+            t_prev = t_sel                                # t_sel in the next cycle
             t_hit, t_sel = h, s_
+
+        # The TCAM length compares against both class lengths, registered on the edge
+        # that loads t_sel, len_a and len_b, so each flop equals the compare of their
+        # current values (reset 1: all three reset to 0, and 0 >= 0). The merge then
+        # selects a compare result instead of comparing against a muxed length.
+        len_a_next = Mux(cfg_we, wr.data[8:16], len_a)
+        len_b_next = Mux(cfg_we, wr.data[16:24], len_b)
+        t_ge_a = Signal(reset=1, name=f'rtr_lpm_{fam}_t_ge_a')   # t_sel len >= len_a
+        t_ge_b = Signal(reset=1, name=f'rtr_lpm_{fam}_t_ge_b')   # t_sel len >= len_b
+        self.sync += [
+            t_ge_a.eq(t_prev[NH_BITS + 2:] >= len_a_next),
+            t_ge_b.eq(t_prev[NH_BITS + 2:] >= len_b_next),
+        ]
 
         # ---- merge (c+8, combinational) ----
         b_hit, b_res = p5_hit, p5_res
         use_a = a_hit & (~b_hit | a_longer)
         h_hit = a_hit | b_hit
         h_res = Mux(use_a, a_res, b_res)
-        h_len = Mux(use_a, len_a, len_b)
-        use_t = t_hit & (~h_hit | (t_sel[NH_BITS + 2:] >= h_len))
+        use_t = t_hit & (~h_hit | Mux(use_a, t_ge_a, t_ge_b))
         self.hit = Signal()
         self.res = Signal(NH_BITS + 2)
         self.comb += [
@@ -323,8 +359,9 @@ class HashLPM(LiteXModule):
             k_dst4.eq(lk.dst_ip_v4),
             k_dst6.eq(lk.dst_ip_v6),
         ]
-        self.submodules.v4 = v4 = _Family('v4', wr, k_valid, k_vrf, k_dst4, ~wr.v6)
-        self.submodules.v6 = v6 = _Family('v6', wr, k_valid, k_vrf, k_dst6, wr.v6)
+        wr_in = dict(en=self.wr_en, sub=self.wr_addr[12:16], idx=self.wr_addr[:12])
+        self.submodules.v4 = v4 = _Family('v4', wr, k_valid, k_vrf, k_dst4, ~wr.v6, wr_in, ~self.wr_v6)
+        self.submodules.v6 = v6 = _Family('v6', wr, k_valid, k_vrf, k_dst6, wr.v6, wr_in, self.wr_v6)
 
         # family of the request 7 cycles after K (c+8)
         f4, f6 = k_v4, k_v6

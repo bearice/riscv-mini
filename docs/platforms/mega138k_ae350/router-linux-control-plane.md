@@ -535,7 +535,34 @@ r70 位流从 SRAM 运行，内核内嵌 BusyBox initramfs。`ip6tnl`、`ip6gre`
 4. 加载器（`firmware/linux/router/loader/init`）找到卷标 BOOT 的分区，只读挂上，把 `slot-X/rootfs.squashfs` 通过 loop 设备挂成下层，tmpfs 作上层，组成 overlayfs，然后 `switch_root`。根目录可写，但写入的内容重启后丢失（与 RouterOS 相同），持久数据只在 `/config` 和 `/var`。
 5. `/init` 挂上 CONFIG 和 VAR，启动 syslogd 和 fxp0 的 DHCP，运行 `cli --boot`。配置应用成功后，`ae350-software confirm` 把正在运行的槽写成 `active`。
 
-因此新槽只试一次：它没能起来时 `try` 已经清掉，下次开机回到原来的槽。U-Boot 只能发现加载失败；内核或系统在启动途中挂死时，要断电重启才会回到原来的槽（没有看门狗，见下文）。
+因此新槽只试一次：它没能起来时 `try` 已经清掉，下次开机回到原来的槽。U-Boot 只能发现加载失败；内核或系统在启动途中挂死，由看门狗复位后回到原来的槽。
+
+### 看门狗与重启
+
+硬件是系统控制页（0xf8001000，见[地址图](address-map.md)）。看门狗超时和软件复位都与按 RESET 键相同：路由器构建里 fabric、DDR 和路由三个 PLL 一起复位（RGMII PLL 随 sys 复位重启），AE350 核和全部 fabric 外设重新开始，FPGA 不重新配置。DDR 控制器随时钟冻结，PLL 重新锁定后带着原来的校准继续运行，CPU 等到这之后才放开。
+
+系统控制页改变了硬件 ABI。复位后 ROM 只启动 ABI 相同的 U7 BIOS，旧 BIOS 会被拒绝（`ERR ABI`），停在 ROM loader。所以带看门狗的位流写进 U4 时，U7 的 BIOS 也要换成同一硬件构建的 BIOS，否则重启或看门狗复位后不会自动启动。
+
+- U-Boot 启动槽之前打开看门狗（120 秒，`wdt_arm`），条件是这个槽自己的 DTB 里有 `/soc/watchdog@f8001000` 节点。看门狗之前的旧软件包（旧的 active 槽、回滚目标）没有驱动喂狗，打开会每 120 秒复位一次，所以这些槽不开。走旧的 SD 根文件系统回退时先关掉（`wdt_off`）。
+- 驱动 `riscv_mini_ae350_sysctl` 发现看门狗已经在运行，就由内核代为喂狗，最多 180 秒（`CONFIG_WATCHDOG_OPEN_TIMEOUT`），直到用户态打开 `/dev/watchdog`。
+- `/init` 在 `cli --boot` 和槽确认之后启动 busybox `watchdog -T 30 -t 5`。用户态卡死 30 秒后复位。
+- 驱动同时注册为系统重启处理程序（优先级 255，高于 SBI SRST 的 192），`reboot -f` 直接写复位键，不依赖 OpenSBI SRST。重启时看门狗不停：如果关机过程（`device_shutdown()`）卡住，看门狗照样会复位。
+- 上次复位原因在 `/sys/class/watchdog/watchdog0/reset_cause`（power-on / reset-key / watchdog / software），`show version` 显示为 `Last reset:`。看门狗复位后 `bootstatus` 带 `WDIOF_CARDRESET`。
+
+板上检查（SRAM，不写 Flash 和 SD）：
+
+- `board linux ... --router-test --watchdog-test alive|reboot|expire`：要求驱动已加载，且 `show version` 显示驱动读到的复位原因。
+  - `alive`：先在 shell 里确认 `/sys/class/watchdog/watchdog0/state` 为 `active`、watchdog 守护进程在运行，再等 150 秒，期间不能复位。
+  - `reboot`：执行 `request system reboot`，要求 20 秒内出现 ROM banner。更晚的复位只可能是 30 秒看门狗替一个没起作用的重启处理程序复位，判为失败。
+  - `expire`：先 `sync`（CONFIG/VAR 以读写方式挂载），再 `kill -9` 掉 watchdog 守护进程，要求 20 秒内不复位、50 秒内复位（内核在非 magic close 时还会喂一次，所以实际是 kill 后约 30 秒）。
+  - 复位后 ROM 必须报 `POST 600d0000` 和 `DDR INIT OK`；`ERR TRAP`、`ERR DDR INIT` 直接判失败。
+- 复位原因寄存器用 `board jtag --exec 'expect-word 0xf8001024 <原因>'` 核对。注意：用 JTAG 触发的复位（`write-word 0xf8001020 0x72737421`）之后，CPU 停在调试暂停状态，要等下一条 `resume` 才运行。这种复位测不到 CPU 放行的时序，热复位的健壮性要用 Linux 里的 `reboot`/看门狗来测。
+- 用 JTAG 预先打开看门狗（`write-word 0xf8001014 0x1d4c0; write-word 0xf8001010 1`），再接 `--watchdog-test alive`，就模拟了 U-Boot 启动槽的情况：驱动要显示 `(running)`。
+- `--watchdog-test reboot|expire` 加 `--cpu-jtag-location` 时，复位后再用 CPU JTAG 读 RESET_CAUSE（reboot 应为 3，expire 应为 2）和 `calib_cycles`（不能为 0），结果写进回执。ROM POST 看不出 CPU 是否按过期的 DDR 状态提前放行，这一项能看出。
+- 复位后不重新配置 FPGA 再启动一次：`board run ... --keep-configuration` 要求 CPU 以 M 模式空闲在 ROM 里（ROM 镜像或它拷进 ILM 的 loader，回读核对）；Linux 或 BIOS 在运行时拒绝。它用 CPU JTAG 以 M 模式重启 ROM（先核对 ROM 内容），再上传 BIOS。复位原因和复位后的硬件状态都保留，接着可以 `board linux`。
+  - 只有 U7 里没有与运行中位流 ABI 相同的 BIOS 时，复位后 CPU 才会停在 ROM（ROM 报 `ERR ABI` 后进 loader）。U7 有匹配的 BIOS 时，ROM 3 秒后自动启动它，BIOS 再从 SD 启动系统；要停在 ROM，须在 `BL> ` 之后 3 秒内从串口发任意字节。
+  - 这项检查只说明 CPU 在 ROM 里，不能证明板子刚复位过：对运行中的 BIOS 做 JTAG `restart`，CPU 也会回到 ROM，而 BIOS 打开的 DMA 仍在运行。
+  - 运行中的位流本身不回读，回执的 `running_configuration` 注明这一点。
 
 ### 开发启动
 
@@ -555,7 +582,7 @@ r70 位流从 SRAM 运行，内核内嵌 BusyBox initramfs。`ip6tnl`、`ip6gre`
 - `request system boot-loader install <url>`：原子替换 `boot.bin`。
 - `show system storage`：显示分区和挂载情况。
 - `request system storage initialize`：初始化存储，见上文。
-- `request system reboot`：只有内核检测到 SBI SRST 时才执行，否则提示断电重启。
+- `request system reboot`：`sync` 后 `reboot -f`，经系统控制页整机复位。
 
 ### 板上验证（2026-12-23，r70，SRAM 加载的 BIOS）
 
@@ -573,7 +600,6 @@ r70 位流从 SRAM 运行，内核内嵌 BusyBox initramfs。`ip6tnl`、`ip6gre`
 
 ### 已知限制
 
-- OpenSBI 没有复位设备（`Platform Reboot Device: ---`，DTS 里没有看门狗和 SMU 节点），软件不能重启，也没有看门狗兜底。
 - 2026-12-23 已把 r70 位流写进 U4（`20261223T052050294503Z-board-ae350-update`，bootloader 与已装的 bootrom 相同，0x600000 区未改），把提交 5584270 的 BIOS 写进 U7（`20261223T052513276004Z-board-ae350-bios-install`）。
 - 从持久 Flash 无人干预启动已验证：`board verify --suite autoboot --reload-from-flash --router-test` 通过（`20261223T052603135362Z-board-ae350-autoboot`）。启动链是 ROM → U7 BIOS → `LOAD OK boot.bin` → OpenSBI → U-Boot → slot-b → CLI。这次用 JTAG RELOAD 重载，没有做断电冷启动。
 - 试启动回退时（`try` 指向不存在的槽），有一次串口控制台在 `uname` 之后不再有输出，但系统已经起来（ssh 可以连接）。重复两次没能复现。

@@ -66,6 +66,28 @@ DMA_SVC_BASE = CSR_BASE + 16384
 
 SENSE_BASE = CSR_BASE + 28672
 
+# System control page: watchdog and software system reset (peripherals/sysctl.py).
+# Found through the device tree, like the Ethernet/SFP/router pages; not in the
+# sysinfo device table.
+SYSCTL_BASE = CSR_BASE + 4096
+SYSCTL_ID = 0xae350704
+SYSCTL_CAP = 3                    # bit0 watchdog, bit1 system reset
+SYSCTL_WDT_CTRL = 0x10            # RW bit0 enable
+SYSCTL_WDT_TIMEOUT = 0x14         # RW milliseconds, 1..0xffffff; a write reloads
+SYSCTL_WDT_KICK = 0x18            # W SYSCTL_KICK_KEY reloads the counter
+SYSCTL_WDT_REMAINING = 0x1c       # R milliseconds left
+SYSCTL_RESET = 0x20               # W SYSCTL_RESET_KEY resets the whole system
+SYSCTL_RESET_CAUSE = 0x24         # R cause of the last reset, see SYSCTL_CAUSE_*
+SYSCTL_KICK_KEY = 0x6b69636b      # "kick"
+SYSCTL_RESET_KEY = 0x72737421     # "rst!"
+SYSCTL_CAUSE_POWER_ON = 0
+SYSCTL_CAUSE_KEY = 1
+SYSCTL_CAUSE_WATCHDOG = 2
+SYSCTL_CAUSE_SOFTWARE = 3
+# Absolute addresses for the U-Boot environment (no arithmetic there).
+SYSCTL_WDT_CTRL_ADDR = SYSCTL_BASE + SYSCTL_WDT_CTRL
+SYSCTL_WDT_TIMEOUT_ADDR = SYSCTL_BASE + SYSCTL_WDT_TIMEOUT
+
 WS2812_BASE = 4161208320
 
 IO_BASE = 4161273856
@@ -302,8 +324,6 @@ EXT_AHB_BASE = 3892314112
 EXT_AHB_SIZE = 128 << 20
 
 LOOPBACK_DATA = 3892641792
-
-LOOPBACK_DEPTH = 16
 
 DMAC_BASE = 4039114752
 
@@ -690,6 +710,12 @@ class AddressMap:
         # see no PHY instead of a bus error.
         self.ETH_PRESENT = int(bool(getattr(machine.devices, 'ethernet', None)))
         self.GFX2D_PRESENT = int(bool(getattr(machine.rtl, 'gfx2d', True)))
+        # Loopback FIFO depth (DMA service +0x24 reports it). The DMA suite's
+        # first handshake case queues four words, so four is the minimum.
+        self.LOOPBACK_DEPTH = machine.rtl.loopback_depth
+        # XGMII character counters at SFP +0x40/+0x80; without them those words
+        # read as zero and SFP global status bit 8 is clear.
+        self.SFP_RX_MONITOR = int(bool(machine.rtl.sfp_rx_monitor))
         # The SFP+ controller is built only when the machine binds both cages.
         self.SFP_PRESENT = int(
             bool(
@@ -815,6 +841,7 @@ class AddressMap:
                 ws2812=self.WS2812_BASE,
                 board_io=self.IO_BASE,
                 sense=self.SENSE_BASE,
+                sysctl=self.SYSCTL_BASE,
                 plic=self.PLIC_BASE,
             ),
             gpio=dict(
@@ -836,6 +863,7 @@ class AddressMap:
                 loader='ae350-20k-frame-v1',
                 dmac='exported-unproven',
                 ext_ahb='loopback',
+                loopback_depth=self.LOOPBACK_DEPTH,
                 fabric_reader='RGB565-scanout' if self.VIDEO_PRESENT else 'none',
                 board_io='led-register-and-hard-gpio-inputs',
                 ws2812='shared-core' if self.WS2812_PRESENT else 'none',
@@ -946,6 +974,7 @@ class AddressMap:
             info['sfp'] = dict(
                 csr=self.SFP_BASE,
                 ports=['sfp0', 'sfp1'],
+                rx_monitor=bool(self.SFP_RX_MONITOR),
             )
             info['router'] = dict(
                 csr=self.ROUTER_BASE,
@@ -1004,6 +1033,7 @@ class AddressMap:
             ('irq', self.IRQ_BASE),
             ('dma-service', self.DMA_SVC_BASE),
             ('sense', self.SENSE_BASE),
+            ('sysctl', self.SYSCTL_BASE),
         ):
             if not self.CSR_BASE <= base < base + 4096 <= self.CSR_BASE + self.CSR_SIZE:
                 errors.append(name + ' page escapes the platform CSR window')

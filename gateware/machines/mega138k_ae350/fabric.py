@@ -33,6 +33,7 @@ from gateware.machines.mega138k_ae350.interconnect import ErrorSlave, MemInterco
 from gateware.machines.mega138k_ae350 import address_map as amap
 from gateware.machines.mega138k_ae350.peripherals.board_io import FabricBoard
 from gateware.machines.mega138k_ae350.peripherals.board_sense import BoardSense
+from gateware.machines.mega138k_ae350.peripherals.sysctl import SysCtl
 from gateware.machines.mega138k_ae350.peripherals.audio import FabricAudio
 from gateware.machines.mega138k_ae350.flash_apb import FlashRegisterAdapter
 from gateware.machines.mega138k_ae350.peripherals.qspi import UserQSPI
@@ -82,7 +83,9 @@ class GowinAckCatch:
 
 
 class LoopbackFifo(LiteXModule):
-    def __init__(self, bus, depth=amap.LOOPBACK_DEPTH):
+    def __init__(self, bus, depth):
+        if depth < 2:
+            raise ValueError('loopback FIFO depth must be at least 2')
         self.bus = bus
         self.clear = Signal()
         self.clear_overflow = Signal()
@@ -176,7 +179,7 @@ class AE350Fabric(LiteXModule):
         self.gfx2d = gfx2d
         fifo_bus = AHBInterface(data_width=32, address_width=32)
         err_bus = AHBInterface(data_width=32, address_width=32)
-        self.fifo = LoopbackFifo(fifo_bus)
+        self.fifo = LoopbackFifo(fifo_bus, amap.LOOPBACK_DEPTH)
         self.audio = FabricAudio(clock_hz=amap.FABRIC_HZ) if with_audio else None
         self.flash = FlashRegisterAdapter(flash) if flash is not None else None
         self.err = ErrorSlave(err_bus)
@@ -221,6 +224,7 @@ class AE350Fabric(LiteXModule):
                 self.comb += signal.eq(caught | cpu.dma_ack[bit])
         self.board = FabricBoard(io, clock_hz=io.machine.clocks.sys, with_ws2812=with_ws2812)
         self.sense = BoardSense(clock_hz=io.machine.clocks.sys)
+        self.sysctl = SysCtl(clock_hz=io.machine.clocks.sys)
         wait = Signal()
         phase = Signal()
         addr_q = Signal(32)
@@ -235,7 +239,7 @@ class AE350Fabric(LiteXModule):
         far_wait = Signal(2)
         # Decode a local address copy at each APB endpoint.
         device_offsets = {}
-        for device in ('audio', 'board', 'sense', 'flash', 'video', 'sd', 'usb'):
+        for device in ('audio', 'board', 'sense', 'sysctl', 'flash', 'video', 'sd', 'usb'):
             local = Signal(12, reset_less=True, name=device + '_local_apb_offset')
             local.attr.update({('syn_preserve', 1), ('syn_maxfan', 8)})
             self.sync += If(cpu.apb_select & ~cpu.apb_enable,
@@ -269,6 +273,9 @@ class AE350Fabric(LiteXModule):
             self.sense.off.eq(device_offsets['sense']),
             self.sense.write.eq(write_q),
             self.sense.wdata.eq(wdata_q),
+            self.sysctl.off.eq(device_offsets['sysctl']),
+            self.sysctl.write.eq(write_q),
+            self.sysctl.wdata.eq(wdata_q),
             level_tx.eq(catch_tx | cpu.dma_ack[0]),
             level_rx.eq(catch_rx | cpu.dma_ack[1]),
         ]
@@ -279,12 +286,12 @@ class AE350Fabric(LiteXModule):
                 self.audio.wdata.eq(wdata_q),
                 self.audio.commit.eq(commit),
             ]
-        sysinfo,irq,ddr,dma,ws,board,sense,audio,mic,sd_page,video_page,gfx2d_page = [Signal() for _ in range(12)]
+        sysinfo,irq,ddr,dma,ws,board,sense,sysctl,audio,mic,sd_page,video_page,gfx2d_page = [Signal() for _ in range(13)]
         self.comb += [
             signal.eq(addr_q[12:] == (base >> 12)) for signal,base in (
                 (sysinfo,amap.SYSINFO_BASE),(irq,amap.IRQ_BASE),(ddr,amap.DDR_CSR_BASE),
                 (dma,amap.DMA_SVC_BASE),(ws,amap.WS2812_BASE),(board,amap.IO_BASE),
-                (sense,amap.SENSE_BASE),(audio,amap.AUDIO_BASE),(mic,amap.MIC_BASE),
+                (sense,amap.SENSE_BASE),(sysctl,amap.SYSCTL_BASE),(audio,amap.AUDIO_BASE),(mic,amap.MIC_BASE),
                 (sd_page,amap.SD_BASE),(video_page,amap.VIDEO_BASE),(gfx2d_page,amap.GFX2D_BASE))]
         gfx2d_ok = gfx2d.ok if gfx2d is not None else 0
         gfx2d_rdata = gfx2d.rdata if gfx2d is not None else 0
@@ -416,8 +423,10 @@ class AE350Fabric(LiteXModule):
         far_page = Signal()
         self.comb += far_page.eq((eth_page if ethernet is not None else 0) | (sfp_page if sfp is not None else 0)
                                  | (router_page if router is not None else 0))
+        # Without USB its page is unmapped like any other: read 0, slave error.
         usb_page = Signal()
-        self.comb += usb_page.eq(addr_q[12:] == (amap.USB_BASE >> 12))
+        if usb is not None:
+            self.comb += usb_page.eq(addr_q[12:] == (amap.USB_BASE >> 12))
         if usb is not None:
             self.comb += [usb.off.eq(device_offsets['usb']), usb.wdata.eq(wdata_q), usb.write.eq(write_q),
                           usb.selected.eq(legal & usb_page), usb.commit.eq(commit)]
@@ -495,6 +504,7 @@ class AE350Fabric(LiteXModule):
             (legal & video_page & video_ok,video_rdata),
             (legal & gfx2d_page & gfx2d_ok,gfx2d_rdata),
             (legal & sense & self.sense.ok,self.sense.rdata),
+            (legal & sysctl & self.sysctl.ok,self.sysctl.rdata),
             (legal & ws & self.board.ws_ok,self.board.ws_rdata),
             (legal & board & self.board.io_ok,self.board.io_rdata),
             (legal & irq & ((~write_q & (irq_ro | (off==0x14) | (off==0x18))) |
@@ -523,6 +533,7 @@ class AE350Fabric(LiteXModule):
                 (video_page, video_rdata),
                 (gfx2d_page, gfx2d_rdata),
                 (sense, self.sense.rdata),
+                (sysctl, self.sysctl.rdata),
                 (ws, self.board.ws_rdata),
                 (board, self.board.io_rdata),
                 (irq, irq_data),
@@ -563,6 +574,8 @@ class AE350Fabric(LiteXModule):
             self.board.commit.eq(commit),
             self.sense.selected.eq(legal & sense),
             self.sense.commit.eq(commit),
+            self.sysctl.selected.eq(legal & sysctl),
+            self.sysctl.commit.eq(commit),
         ]
         if self.audio is not None:
             self.comb += [

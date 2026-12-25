@@ -20,11 +20,15 @@ FW_JUMP, FW_PAYLOAD = 'fw_jump.bin', 'fw_payload.bin'
 SD_BOOT = 'boot.bin'  # OpenSBI+U-Boot on the router's BOOT partition (BIOS falls back to fw_payload.bin)
 UBOOT_PROMPT = b'ae350# '
 ROUTER_PROMPT = b'root@ae350> '  # Junos-style cli of the router rootfs (busybox --router)
+ROM_BANNER = b'riscv-mini AE350 ROM '  # first line after any whole-board reset
+# riscv_mini_ae350_sysctl probe line: timeout, armed by the boot loader, cause of the last reset
+SYSCTL_PROBE = re.compile(rb'watchdog ([0-9]+)s( \(running\))?, system restart; last reset: ([a-z-]+)')
+ROUTER_WATCHDOG_SECONDS = 30  # router rootfs init: watchdog -T 30 -t 5
 FAILURES = (b'Kernel panic', b'Oops:', b'TFTP FAIL', b'LINUX SELFTEST FAIL', b'ERR NET STOP', b'ERR ADDR',
             b'FETCH FAIL', b'FETCH SD WRITE FAIL', b'SD CREATE FAIL', b'SD unavailable', b'LOAD FAIL',
             b'BOOT SD FAIL', b'FLASH FAIL', b'FLASH INSTALL REJECTED',
             b'Unhandled exception', b'** Unable to read file', b"Failed to load '", b'Bad Linux RISCV Image magic',
-            b'Retry count exceeded', b'TFTP error', b'### ERROR ###')
+            b'Retry count exceeded', b'TFTP error', b'### ERROR ###', b'ERR TRAP', b'ERR DDR INIT')
 BIOS_LOAD = re.compile(r'LOAD OK (\S+) bytes=([0-9]+) crc=([0-9a-f]{8})')
 UBOOT_CRC = re.compile(r'CRC32 for ([0-9a-f]{8}) \.\.\. ([0-9a-f]{8}) ==> ([0-9a-f]{8})')
 USERSPACE = (b'riscv-mini Linux init pid=1', b'SELFTEST mmap/mprotect/munmap PASS',
@@ -36,6 +40,22 @@ class Console:
 
     def __init__(self, port, log, timeout):
         self.port, self.log, self.timeout = port, log, timeout
+
+    def check_failures(self, data):
+        """Raise on a failure marker, with the rest of its line (diagnostic fields
+        such as the BIOS `SD unavailable err=...`) read, logged and quoted."""
+        for failure in FAILURES:
+            at = data.find(failure)
+            if at < 0:
+                continue
+            deadline = time.monotonic()+.5
+            while b'\n' not in data[at:] and time.monotonic() < deadline:
+                chunk = self.port.read(self.port.in_waiting or 1)
+                data.extend(chunk)
+                self.log.write(chunk)
+            self.log.flush()
+            line = bytes(data[at:]).split(b'\n')[0].strip()
+            raise RuntimeError('Boot failed: '+line.decode(errors='replace'))
 
     def send(self, command):
         self.port.write((command+'\r').encode())
@@ -50,9 +70,7 @@ class Console:
             data.extend(chunk)
             self.log.write(chunk)
             self.log.flush()
-            for failure in FAILURES:
-                if failure in data:
-                    raise RuntimeError('Boot failed: '+failure.decode())
+            self.check_failures(data)
             start = data.find(echo)
             if start >= 0 and marker in data[start+len(echo):]:
                 return bytes(data[start:])
@@ -76,6 +94,20 @@ class Console:
 
     def uboot(self, text, marker=UBOOT_PROMPT):
         return self.command(text, marker)
+
+    def quiet(self, seconds, marker):
+        """Read the UART for the given time; the marker must not appear in it."""
+        data = bytearray()
+        deadline = time.monotonic()+seconds
+        while time.monotonic() < deadline:
+            chunk = self.port.read(self.port.in_waiting or 1)
+            data.extend(chunk)
+            self.log.write(chunk)
+            self.log.flush()
+            self.check_failures(data)
+            if marker in data:
+                raise RuntimeError('Unexpected %r within %d s; see %s' % (marker, seconds, self.log.name))
+        return bytes(data)
 
     def userspace(self, op, boot, layout, uboot=False):
         """Judge an OpenSBI(+U-Boot)+Linux boot transcript ending at the shell prompt."""
@@ -132,6 +164,140 @@ def router_check(op, console, boot):
         if marker not in replies[command]:
             raise RuntimeError('Router cli: %r lacks %r' % (command, marker))
     op.record('linux_router_cli', passed=True, boot=boot.decode(errors='replace'), commands=replies)
+
+
+def router_shell(console, command, marker, timeout=30):
+    """Run one command in `start shell` and return its output up to marker.
+
+    The echo of each command holds the unexpanded $((6*7)); only the shell's output says 42.
+    The cli may flush typed-ahead input when it hands the tty to sh: repeat until sh answers."""
+    console.send('start shell')
+    for attempt in range(10):
+        console.send('echo WDT_SHELL_$((6*7))')
+        try:
+            console.until(b'WDT_SHELL_42', timeout=3)
+            break
+        except TimeoutError:
+            if attempt == 9:
+                raise
+    console.send(command)
+    return console.until(marker, timeout=timeout)
+
+
+def reset_registers(location, sudo=False):
+    """RESET_CAUSE and calib_cycles read by CPU JTAG; a running hart is halted
+    only for the two reads."""
+    import json
+    import os
+    from pathlib import Path
+    from gateware.machines.mega138k_ae350 import address_map as amap
+    from scripts.mini_ops.mega138k_ae350.ae350_jtag import CPUJTAG
+    from scripts.tools.build_records import ROOT
+    tools = json.loads((ROOT / '.tools.local.json').read_text(encoding='utf-8'))
+    library = 'ftd2xx.dll' if os.name == 'nt' else 'libftd2xx.so'
+    cpu = CPUJTAG(location, Path(tools['programmer']).with_name(library), sudo=sudo)
+    try:
+        halted = cpu.is_halted()
+        if not halted:
+            cpu.halt()
+        cause = int.from_bytes(cpu.read_memory(amap.SYSCTL_BASE + amap.SYSCTL_RESET_CAUSE, 4), 'little')
+        cycles = int.from_bytes(cpu.read_memory(amap.CALIB_CYCLES_ADDR, 4), 'little')
+        if not halted:
+            cpu.resume()
+    finally:
+        cpu.close(resume=False)
+    return cause, cycles
+
+
+def watchdog_check(op, console, boot, mode, jtag=None):
+    """Router rootfs on the fabric system control page (riscv_mini_ae350_sysctl).
+
+    The driver must have probed, and `show version` must report the cause it read.
+    alive:  the hardware watchdog is active and its daemon runs; then no reset for
+            150 s, past the 120 s a boot loader arms and the 30 s user space timeout,
+            and the cli still answers (kernel, then the daemon, keep it alive).
+    reboot: `request system reboot` resets the board through the restart handler
+            within 20 s. A later reset would be the 30 s watchdog rescuing a
+            restart handler that did nothing (the daemon's last ping is at most 5 s old).
+    expire: after a sync, kill -9 of the watchdog daemon closes /dev/watchdog without
+            the magic character; the kernel pings once more ("watchdog did not stop!")
+            and the hardware resets the board 30 s later: not before 20 s, not after 50 s.
+    After a reset the ROM must report a good POST (DDR included) and DDR INIT OK.
+    With CPU JTAG (``jtag`` = (location, sudo)) the reset cause register must
+    then name the reset (software, watchdog) and calib_cycles must not be 0: 0
+    means the CPU was released on a stale DDR status, which the ROM POST does
+    not see. Without it, read them with `board jtag`."""
+    probe = SYSCTL_PROBE.search(boot)
+    if not probe:
+        raise RuntimeError('Watchdog driver (riscv-mini,ae350-sysctl) did not probe; see the UART log')
+    console.send('show version')
+    version = console.until(ROUTER_PROMPT, echo=b'show version')
+    shown = re.search(rb'Last reset: ([a-z-]+)', version)
+    if not shown or shown.group(1) != probe.group(3):
+        raise RuntimeError('cli `show version` does not report the probed last reset cause')
+    result = dict(mode=mode, timeout_seconds=int(probe.group(1)), running_at_probe=bool(probe.group(2)),
+                  last_reset=probe.group(3).decode(), version=version.decode(errors='replace'))
+    if mode == 'alive':
+        state = router_shell(console, 'cat /sys/class/watchdog/watchdog0/state; '
+                             'pidof watchdog >/dev/null && echo WDT_DAEMON_$((6*7)); exit',
+                             ROUTER_PROMPT)
+        if b'WDT_DAEMON_42' not in state or not re.search(rb'(?m)^active\r?$', state):
+            raise RuntimeError('alive needs an active hardware watchdog and its daemon; see the UART log')
+        result['watchdog_state'] = 'active'
+        hold = 150
+        console.quiet(hold, ROM_BANNER)
+        console.send('show version')
+        console.until(ROUTER_PROMPT, echo=b'show version', timeout=30)
+        result['held_seconds'] = hold
+    elif mode == 'reboot':
+        console.send('request system reboot')
+        console.until(b'[yes,no]', echo=b'request system reboot', timeout=30)
+        console.send('yes')
+        start = time.monotonic()
+        limit = ROUTER_WATCHDOG_SECONDS - 10
+        try:
+            seen = console.until(ROM_BANNER, echo=b'Rebooting', timeout=limit)
+        except TimeoutError:
+            raise RuntimeError('No reset within %d s of the reboot: the restart handler did not reset the '
+                               'board (a later reset would be the watchdog); see %s' % (limit, console.log.name))
+        result['reset_after_seconds'] = round(time.monotonic()-start, 1)
+    elif mode == 'expire':
+        # The CONFIG and VAR partitions are mounted read-write: write them back before the hard reset.
+        router_shell(console, 'sync; kill -9 $(pidof watchdog) && echo WDT_KILLED_$((6*7))', b'WDT_KILLED_42')
+        start = time.monotonic()
+        early = ROUTER_WATCHDOG_SECONDS - 10
+        console.quiet(early, ROM_BANNER)
+        seen = console.until(ROM_BANNER, timeout=ROUTER_WATCHDOG_SECONDS + 20 - early)
+        result['reset_after_seconds'] = round(time.monotonic()-start, 1)
+    else:
+        raise ValueError('Unknown watchdog test '+mode)
+    if mode != 'alive':
+        # The ROM prints its POST verdict (DDR word test included) after the banner, then its
+        # prompt. A DDR trap before the banner already ended the wait (FAILURES: ERR TRAP).
+        tail = bytearray(seen[seen.find(ROM_BANNER):])
+        if b'BL> ' not in tail:
+            tail.extend(console.until(b'BL> ', timeout=10))
+        if b'POST 600d0000' not in tail or b'DDR INIT OK' not in tail:
+            raise RuntimeError('ROM POST after the reset is not good: %r' % bytes(tail[:200]))
+        result['rom_post'] = 'POST 600d0000, DDR INIT OK'
+        if jtag:
+            from gateware.machines.mega138k_ae350 import address_map as amap
+            cause, cycles = reset_registers(*jtag)
+            expected = amap.SYSCTL_CAUSE_SOFTWARE if mode == 'reboot' else amap.SYSCTL_CAUSE_WATCHDOG
+            result.update(reset_cause=cause, calib_cycles=cycles)
+            if cause != expected:
+                raise RuntimeError('RESET_CAUSE is %d after the %s reset, expected %d' % (cause, mode, expected))
+            if not cycles:
+                raise RuntimeError('calib_cycles is 0 after the reset: the CPU left reset on a stale DDR status')
+        # What the ROM does next (user-flash BIOS or its loader) is kept as evidence.
+        deadline = time.monotonic()+8
+        while time.monotonic() < deadline:
+            chunk = console.port.read(console.port.in_waiting or 1)
+            tail.extend(chunk)
+            console.log.write(chunk)
+        console.log.flush()
+        result['after_reset'] = tail.decode(errors='replace')
+    op.record('watchdog', passed=True, **result)
 
 
 def check_banner(text, layout, uboot=False):
@@ -192,6 +358,12 @@ def perform(args):
         layout = AddressMap(resolve_machine('mega138k_ae350'))
         layout.require()
         op.report['software_layout'] = layout.software_layout()
+        if getattr(args, 'watchdog_test', None) and not getattr(args, 'router_test', False):
+            raise ValueError('--watchdog-test drives the router cli: add --router-test')
+        if getattr(args, 'console_command', None) and (getattr(args, 'watchdog_test', None) or
+                                                      getattr(args, 'router_test', False)):
+            raise ValueError('--console-command talks to a running X11 shell; it cannot be combined '
+                             'with --router-test or --watchdog-test')
         if getattr(args, 'console_command', None):
             import serial
             op.report['kernel_sha256'] = hashlib.sha256(args.kernel.read_bytes()).hexdigest()
@@ -299,6 +471,9 @@ def perform(args):
                         raise RuntimeError('CRC mismatch: '+name)
                     op.record('transfer', file=name, crc_verified=True)
                 start = 'boot opensbi'
+            shell = (ROUTER_PROMPT if getattr(args, 'router_test', False) else
+                     b'ae350-x11# ' if (getattr(args, 'x11_test', False) or getattr(args, 'desktop_test', False))
+                     else b'linux-mini> ')
             if uboot_load == 'net' or uboot_commands:
                 # Stop the SD autoboot; U-Boot fetches each file from a single-file TFTP server.
                 boot = console.command(start, b'Hit any key to stop autoboot')
@@ -309,7 +484,7 @@ def perform(args):
                     op.record('uboot_command', command=text, output=reply.decode(errors='replace'))
                     boot += reply
                 if uboot_load == 'sd':
-                    boot += console.uboot('run sdboot', b'linux-mini> ')
+                    boot += console.uboot('run sdboot', shell)
                 else:
                     boot += console.uboot('setenv ipaddr %s; setenv serverip %s' % (board_ip, args.host_ip))
                     for path, name, address, _ in uboot_files:
@@ -318,10 +493,9 @@ def perform(args):
                         if ('Bytes transferred = %d ' % path.stat().st_size).encode() not in reply:
                             raise RuntimeError('U-Boot TFTP length mismatch: '+name)
                         boot += reply+console.uboot('crc32 %08x ${filesize}' % address)
-                    boot += console.uboot('booti ${kernel_addr_r} - ${fdt_addr_r}', b'linux-mini> ')
+                    boot += console.uboot('booti ${kernel_addr_r} - ${fdt_addr_r}', shell)
             else:
-                boot = console.command(start, ROUTER_PROMPT if getattr(args, 'router_test', False) else
-                                       b'ae350-x11# ' if (getattr(args, 'x11_test', False) or getattr(args, 'desktop_test', False)) else b'linux-mini> ')
+                boot = console.command(start, shell)
             loads = check_loaded(boot, layout, [(name, path.read_bytes()) for path, name, _, _ in
                                                 (files if sd_install or sd_boot else uboot_files)])
             if sd_install or sd_boot:
@@ -340,6 +514,10 @@ def perform(args):
             if getattr(args, 'router_test', False):
                 op.record('opensbi_layout', **check_banner(boot.decode(errors='replace'), layout, uboot))
                 router_check(op, console, boot)
+                if getattr(args, 'watchdog_test', None):
+                    location = getattr(args, 'cpu_jtag_location', None)
+                    watchdog_check(op, console, boot, args.watchdog_test,
+                                   (location, getattr(args, 'sudo', False)) if location else None)
                 op.report['passed'] = True
                 return
             if getattr(args, 'x11_test', False):

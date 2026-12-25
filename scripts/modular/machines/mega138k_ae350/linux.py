@@ -47,7 +47,7 @@ def build(store, run, args, dry):
     check_config(config)
     recipe = {str(p.relative_to(store.root)):file_hash(p) for p in
               [port/'init.c', port/'riscv_mini_ae350_audio.c', port/'riscv_mini_ae350_sd.c',
-               port/'riscv_mini_ae350_eth.c', port/'riscv_mini_ae350_router.c',
+               port/'riscv_mini_ae350_eth.c', port/'riscv_mini_ae350_router.c', port/'riscv_mini_ae350_sysctl.c',
                port/'riscv_mini_ae350_router_lpm.h',
                port/'riscv_mini_ae350_fb.c',
                port/'riscv_mini_ae350_regs.h', port/'ae350_gfx3d_uapi.h',
@@ -98,8 +98,13 @@ def build(store, run, args, dry):
                                check=True, stdout=log, stderr=log)
             subprocess.run(['make', '-C', str(source), 'O='+str(output), 'ARCH=riscv', 'LLVM=1', 'olddefconfig'],
                            check=True, stdout=log, stderr=log)
-            if 'CONFIG_SND_AE350_PLAYBACK=y' not in config_path.read_text().splitlines():
+            config_lines = config_path.read_text().splitlines()
+            if 'CONFIG_SND_AE350_PLAYBACK=y' not in config_lines:
                 raise ValueError('AE350 playback driver missing from kernel source/configuration')
+            # U-Boot arms the board watchdog for slots that describe it; a kernel
+            # without the driver would be reset by it 120 s after boot.
+            if 'CONFIG_AE350_SYSCTL_WATCHDOG=y' not in config_lines:
+                raise ValueError('AE350 sysctl watchdog driver missing from kernel source/configuration')
             subprocess.run(['make', '-C', str(source), 'O='+str(output), 'ARCH=riscv', 'LLVM=1', '-j8', 'Image'],
                            check=True, stdout=log, stderr=log)
         image = output/'arch/riscv/boot/Image'

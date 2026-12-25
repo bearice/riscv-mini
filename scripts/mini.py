@@ -90,6 +90,9 @@ def parser():
                             help='upload the image this many times, restarting the ROM between rounds')
             op.add_argument('--self-test', action='store_true',
                             help='also exercise the loader rejection paths')
+            if name == 'run':
+                op.add_argument('--keep-configuration', action='store_true',
+                                help='AE350: do not program SRAM; the CPU must sit in the ROM (e.g. after a sysctl reset); restart the ROM of the running configuration by CPU JTAG (ROM readback must match) and upload. The running bitstream itself is not verified')
         if name == 'jtag-test':
             op.add_argument('--cpu-jtag-location', required=True)
             op.add_argument('--repeat', type=int, default=1,
@@ -223,6 +226,8 @@ def parser():
             graphics.add_argument('--desktop-test', action='store_true', help='AE350: verify Tiny Core, desktop extension, JWM and terminal PTY')
             graphics.add_argument('--x11-test',action='store_true',help='AE350: boot graphical BusyBox/Xfbdev rootfs and run automated X11 + OpenGL SW/HW verification')
             graphics.add_argument('--router-test', action='store_true', help='AE350: boot the router rootfs (build busybox --router) and check the Junos-style cli, iproute2 and the PFE state')
+            op.add_argument('--watchdog-test', choices=('alive', 'reboot', 'expire'), help='AE350 with --router-test: the sysctl driver probed and the cli shows the last reset; then alive: watchdog active and its daemon running, no reset for 150 s; reboot: `request system reboot` resets the board within 20 s; expire: killing the watchdog daemon resets the board after its 30 s timeout. After a reset the ROM POST must be good; with --cpu-jtag-location the reset cause and a non-zero calib_cycles are checked too')
+            op.add_argument('--cpu-jtag-location', default=None, help='AE350 with --watchdog-test reboot/expire: CPU JTAG cable that reads RESET_CAUSE and calib_cycles after the reset')
         if name == 'build' and 'gateware' in (getattr(op, 'choices', {}) or {}):
             pass
         if name in ('run','update','verify'):
