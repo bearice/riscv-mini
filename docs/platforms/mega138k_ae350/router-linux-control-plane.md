@@ -572,7 +572,7 @@ r70 位流从 SRAM 运行，内核内嵌 BusyBox initramfs。`ip6tnl`、`ip6gre`
 
 ### 软件包与命令
 
-- `mini.py build router-package --machine mega138k_ae350 --kernel <linux result> --dtb <opensbi result> --rootfs <busybox result> --hardware-revision r70` 生成 `ae350-router-<版本>.tar`，内容就是一个槽目录的四个文件。默认版本是 `<UTC 日期>-<git sha>`；工作区有未提交修改时再加 `-dirty.HHMM`。
+- `mini.py build router-package --machine mega138k_ae350 --kernel <linux result> --dtb <opensbi result> --rootfs <busybox result> --hardware-revision <位流>` 生成 `ae350-router-<版本>.tar`，内容就是一个槽目录的四个文件。默认版本是 `<UTC 日期>-<git sha>`；工作区有未提交修改时再加 `-dirty.HHMM`。`--hardware-revision` 只记进 manifest，供 `show system software` 显示，不做检查；早期的包写 `r70`，2026-12-25 的包写位流 gateware digest 的前 12 位（`fcaedd3b82b2`）。
 - `request system software add <http://…|tftp://host/文件|路径>`：
   1. 下载到 `/var/tmp/software`，核对 manifest 里的 sha256；
   2. 写进没有在运行的那个槽：先写 `slot-X.new`，再核对一次，然后换名；
@@ -598,8 +598,31 @@ r70 位流从 SRAM 运行，内核内嵌 BusyBox initramfs。`ip6tnl`、`ip6gre`
 
 从 SD 开机到进入 CLI 约 25 秒，其中加载器挂 squashfs 约 8 秒，两个 ext4 分区的 e2fsck 和挂载约 11 秒。
 
+### 板上验证（2026-12-25，看门狗，提交 12740e3）
+
+位流 gateware `fcaedd3b82b2`（PnR setup/hold 0/0），BIOS `69ef52ddd291`，U-Boot `caf4cc`，内核 `0f4aeb`，rootfs `28719e`。
+
+先在 SRAM 上测（不写 Flash 和 SD）：
+
+| 检查 | 结果 |
+|---|---|
+| 重新配置 FPGA 两次 | RESET_CAUSE 都是 0（上电），`calib_cycles` 不为 0 |
+| `--watchdog-test reboot` | 2.5 秒出现 ROM banner，RESET_CAUSE 3（`20261225T054329488542Z-board-ae350-linux`） |
+| `--watchdog-test expire` | kill 守护进程后 32.4 秒复位，RESET_CAUSE 2（`20261225T054508263913Z-board-ae350-linux`） |
+| `--watchdog-test alive` | 150 秒不复位，看门狗 `active`（`20261225T054722773705Z-board-ae350-linux`） |
+| Linux 里连续 `request system reboot` | 12 次都正常复位（记下时间的 9 次都是 2.5 秒），每次 RESET_CAUSE 3、`calib_cycles` 约 1.357M、`POST 600d0000`，没有 `ERR TRAP` 或 SD 不可用 |
+
+然后写入持久存储，用 JTAG RELOAD 从 Flash 启动验证（没有断电冷启动）：
+
+1. U4：`board update` 写入位流（`20261225T124935627418Z-board-ae350-update`）。bootloader 与 2026-12-21 装的 bootrom 相同，沿用那次安装回执，0x600000 区未改。
+2. U7：`board bios-install` 写入同一硬件构建的 BIOS，镜像 ABI 1290707343（`20261225T125341654564Z-board-ae350-bios-install`）。
+3. 只换 Flash 时，从 Flash 启动 SD 上旧的 slot-b 也正常（`20261225T125400458924Z-board-ae350-autoboot`），但旧软件没有看门狗驱动，旧 boot.bin 也不开看门狗。
+4. 在 slot-b 的 CLI 里 `request system boot-loader install` 换上新 boot.bin，`request system software add` 把 `ae350-router 2026.12.25-12740e3` 装进 slot-a。
+5. 从 Flash 无人干预启动：U-Boot 输出 `booting slot-a` 和 `watchdog armed (120 s)`，驱动报告 `watchdog 120s (running)`，slot-a 确认为 active，`--router-test` 通过（`20261225T134512207716Z-board-ae350-autoboot`）。
+6. 在这个系统里 `request system reboot`：2.5 秒出现 ROM banner，ROM → U7 BIOS → SD → slot-a 自动回到 CLI，U-Boot 再次开启看门狗，`show version` 显示 `Last reset: software`。
+
 ### 已知限制
 
-- 2026-12-23 已把 r70 位流写进 U4（`20261223T052050294503Z-board-ae350-update`，bootloader 与已装的 bootrom 相同，0x600000 区未改），把提交 5584270 的 BIOS 写进 U7（`20261223T052513276004Z-board-ae350-bios-install`）。
-- 从持久 Flash 无人干预启动已验证：`board verify --suite autoboot --reload-from-flash --router-test` 通过（`20261223T052603135362Z-board-ae350-autoboot`）。启动链是 ROM → U7 BIOS → `LOAD OK boot.bin` → OpenSBI → U-Boot → slot-b → CLI。这次用 JTAG RELOAD 重载，没有做断电冷启动。
+- 现在 U4 是 gateware `fcaedd3b82b2`，U7 是 BIOS `69ef52ddd291`，SD 的 boot.bin 是 U-Boot `caf4cc`，slot-a（active）是 `2026.12.25-12740e3`，slot-b 保留 2026-12-23 的 r70 软件包作回滚目标（它不带看门狗，U-Boot 启动它时不开看门狗）。之前的 r70 部署：U4 `20261223T052050294503Z-board-ae350-update`，U7 `20261223T052513276004Z-board-ae350-bios-install`，autoboot `20261223T052603135362Z-board-ae350-autoboot`。
+- 从 Flash 启动都用 JTAG RELOAD 验证，没有做断电冷启动。
 - 试启动回退时（`try` 指向不存在的槽），有一次串口控制台在 `uname` 之后不再有输出，但系统已经起来（ssh 可以连接）。重复两次没能复现。
