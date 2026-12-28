@@ -673,9 +673,25 @@ r70 位流从 SRAM 运行，内核内嵌 BusyBox initramfs。`ip6tnl`、`ip6gre`
 5. 从 Flash 无人干预启动：U-Boot 输出 `booting slot-a` 和 `watchdog armed (120 s)`，驱动报告 `watchdog 120s (running)`，slot-a 确认为 active，`--router-test` 通过（`20261225T134512207716Z-board-ae350-autoboot`）。
 6. 在这个系统里 `request system reboot`：2.5 秒出现 ROM banner，ROM → U7 BIOS → SD → slot-a 自动回到 CLI，U-Boot 再次开启看门狗，`show version` 显示 `Last reset: software`。
 
+### 部署（2026-12-28，提交 23d06fa）
+
+巨型帧、SFP 模块 I2C 和 TX MAC 修正一起写入持久存储。位流 gateware `96c94d5b688c`（PnR setup/hold 0/0），BIOS payload `2e9871c9adde`（镜像 ABI 1438020026），软件包 `ae350-router 2026.12.28-23d06fa`（内核 `1d5b9e`、rootfs `37be92`、DTB 来自 OpenSBI `f9a580`）。SRAM 上的板测见第 2 节“SFP+ 发送 MAC”。
+
+1. 在 SRAM 启动的开发系统里 `request system software add`，装进 slot-b，`try=slot-b`（`build/sweep/sd/software-add-r2.log`）。
+2. U4：`board update --method programmer --cable-serial FT5AW9FX`（`20261228T110525611044Z-board-ae350-update`），回读一致。bootloader `22a090bffcde` 没变，沿用 2026-12-21 的 bootrom 安装回执。
+3. U7：BIOS 的硬件 ABI 变了（旧 1290707343），JTAG RELOAD 后 ROM 停在 `BL>`。先 `board run` 这个 BIOS，再 `board bios-install`（`20261228T111135008394Z-board-ae350-bios-install`），回读一致。
+4. 从 Flash 无人干预启动（`board verify --suite autoboot --reload-from-flash --router-test`，`20261228T111152833331Z-board-ae350-autoboot`）：U-Boot `booting slot-b`、`watchdog armed (120 s)`，路由器驱动 probe，slot-b 确认为 active，`--router-test` 通过。
+5. 在这个系统上重跑 `tput.sh`：巨型帧互通 20/20；TCP MTU 9000 9.88/9.89 Gbps，MSS 1460 9.39/9.41，4 流 9.41；路由器丢弃和主机 CRC 都是 0；pktgen 1518 字节 400 万帧全部转发。
+
+SD 的 boot.bin 没有换（仍是 U-Boot `caf4cc`）。新构建的 U-Boot（`a45a6e`）只多了 U-Boot 自己不用的 I2C 设备树节点，Linux 用的是槽里的 DTB。
+
 ### 已知限制
 
-- 现在 U4 是 gateware `fcaedd3b82b2`，U7 是 BIOS `69ef52ddd291`，SD 的 boot.bin 是 U-Boot `caf4cc`，slot-a（active）是 `2026.12.25-12740e3`，slot-b 保留 2026-12-23 的 r70 软件包作回滚目标（它不带看门狗，U-Boot 启动它时不开看门狗）。之前的 r70 部署：U4 `20261223T052050294503Z-board-ae350-update`，U7 `20261223T052513276004Z-board-ae350-bios-install`，autoboot `20261223T052603135362Z-board-ae350-autoboot`。
-- **2026-12-25 写入的 roll4（U4 `fcaedd3b82b2`、slot-a `12740e3`）SFP 口不能转发。** roll3 给 PacketBuffer 描述符 FIFO 加了一个异步读的 1 位影子 Memory；GW5AST 没有分布式 RAM，GowinSynthesis 把它并进描述符的 BSRAM 并提前一拍读，空 FIFO 写入后下一拍弹出的描述符读到旧值，帧积压在缓冲里、ARP 被当成策略丢弃。仿真是真正的异步读，看不出来；那次板测只跑了 CLI，没有 SFP 流量。fxp0 不受影响。修正（标志位改成触发器，`test_no_async_ram.py` 防回归）在 `64232e1e8091` 里，板上已验证；要恢复 Flash 启动后的 SFP 转发，需要把新位流、BIOS 和 SD 槽一起更新。
+- 现在 U4 是 gateware `96c94d5b688c`，U7 是 BIOS `2e9871c9adde`，SD 的 boot.bin 是 U-Boot `caf4cc`，slot-b（active）是 `2026.12.28-23d06fa`，slot-a 是 `2026.12.25-12740e3`。
+- **回滚到 slot-a 时没有 SFP 口：** 路由器 ID 变成 v2（`0xae350d02`），slot-a 的旧驱动 probe 时会拒绝（`-ENODEV`），只剩 fxp0。要恢复成能回滚的状态，需要把新软件包也装进 slot-a。
+- 之前的部署：
+  - roll4（2026-12-25）：U4 `20261225T124935627418Z-board-ae350-update`，U7 `20261225T125341654564Z-board-ae350-bios-install`。
+  - r70：U4 `20261223T052050294503Z-board-ae350-update`，U7 `20261223T052513276004Z-board-ae350-bios-install`，autoboot `20261223T052603135362Z-board-ae350-autoboot`。
+- **2026-12-25 写入的 roll4（U4 `fcaedd3b82b2`、slot-a `12740e3`）SFP 口不能转发，2026-12-28 的部署已替换。** roll3 给 PacketBuffer 描述符 FIFO 加了一个异步读的 1 位影子 Memory；GW5AST 没有分布式 RAM，GowinSynthesis 把它并进描述符的 BSRAM 并提前一拍读，空 FIFO 写入后下一拍弹出的描述符读到旧值，帧积压在缓冲里、ARP 被当成策略丢弃。仿真是真正的异步读，看不出来；那次板测只跑了 CLI，没有 SFP 流量。fxp0 不受影响。修正（标志位改成触发器，`test_no_async_ram.py` 防回归）从 `64232e1e8091` 起生效。
 - 从 Flash 启动都用 JTAG RELOAD 验证，没有做断电冷启动。
 - 试启动回退时（`try` 指向不存在的槽），有一次串口控制台在 `uname` 之后不再有输出，但系统已经起来（ssh 可以连接）。重复两次没能复现。
