@@ -21,6 +21,7 @@ from gateware.machines.mega138k_ae350.peripherals.ethernet_dma import EthernetDD
 from gateware.machines.mega138k_ae350.sd_cdc import name_memory
 from gateware.machines.mega138k_ae350.peripherals.xgmac128 import Mac128PackedFIFO, mac128_layout
 from gateware.machines.mega138k_ae350.peripherals.router.layout import (
+    MAX_FRAME_BEATS,
     pack_dma_header,
     packet_meta_layout,
     unpack_dma_header,
@@ -30,7 +31,11 @@ from gateware.machines.mega138k_ae350.peripherals.router.layout import (
 class RouterDMA(LiteXModule):
     """DDR3 descriptor-ring DMA bridging eth_xgmac (128b) <-> ddr (256b)."""
 
-    mtu = 1600  # 16B router_dma_hdr + up to 1584B (99 beats) Ethernet/VLAN frame
+    # 16-byte router_dma_hdr + the longest frame the router carries (9232 B): 9248 B
+    mtu = 16 * (MAX_FRAME_BEATS + 1)
+    # frame buffers: the inject buffer holds a frame, the RX buffer header + frame
+    BUF_BEATS = 1 << MAX_FRAME_BEATS.bit_length()
+    assert MAX_FRAME_BEATS + 1 <= BUF_BEATS and mtu % 32 == 0
 
     def __init__(self, ram_bytes=1 << 30, min_address=0x100000):
         # APB CSR slice (sys domain, offsets 0x80..0xBC inside ROUTER_BASE)
@@ -152,12 +157,14 @@ class RouterDMA(LiteXModule):
         # ------------------------------------------------------------------
         # eth_xgmac domain: Must-Fix 2 Store-and-Forward Inject Collector
         # Strips Beat 0 (16B router_dma_hdr) and buffers the entire Ethernet
-        # payload (up to 99 beats = 1584B) in a local 2 KiB BSRAM BEFORE
+        # payload (up to MAX_FRAME_BEATS beats) in a local BSRAM BEFORE
         # asserting inject_source.valid. This guarantees a 1400B CPU inject
         # frame holds Pipe 0 for only ~88 cycles (1.1 us) instead of ~900
         # cycles (11.5 us), preventing rx_fifo0 overflow under 10G line rate.
         # ------------------------------------------------------------------
-        tx_mem = Memory(128, 128, name='router_dma_tx_buf')
+        nbuf = self.BUF_BEATS
+        idx_bits = (nbuf - 1).bit_length()
+        tx_mem = Memory(128, nbuf, name='router_dma_tx_buf')
         self.specials += tx_mem
         tx_wr = tx_mem.get_port(write_capable=True, clock_domain='eth_xgmac')
         tx_rd = tx_mem.get_port(clock_domain='eth_xgmac')
@@ -165,11 +172,11 @@ class RouterDMA(LiteXModule):
 
         inj_collecting = Signal(reset=1)
         inj_got_hdr = Signal()
-        inj_wr_cnt = Signal(7)
+        inj_wr_cnt = Signal(idx_bits)
         inj_last_keep = Signal(16)
         inj_draining = Signal()
-        inj_rd_idx = Signal(7)
-        inj_rd_rem = Signal(7)
+        inj_rd_idx = Signal(idx_bits)
+        inj_rd_rem = Signal(idx_bits)
         inj_out_valid = Signal()
         inj_out_first = Signal()
         inj_out_last = Signal()
@@ -181,7 +188,7 @@ class RouterDMA(LiteXModule):
             inject_cdc.source.ready.eq(inj_collecting),
             tx_wr.adr.eq(inj_wr_cnt),
             tx_wr.dat_w.eq(inject_cdc.source.data),
-            tx_wr.we.eq(inj_collecting & inject_cdc.source.valid & inj_got_hdr & (inj_wr_cnt < 100)),
+            tx_wr.we.eq(inj_collecting & inject_cdc.source.valid & inj_got_hdr & (inj_wr_cnt < MAX_FRAME_BEATS + 1)),
             # Drain side: 1-cycle synchronous BSRAM read with zero bubbles
             inj_step.eq(inj_draining & (~inj_out_valid | self.inject_source.ready)),
             tx_rd.adr.eq(Mux(inj_step, inj_rd_idx, Mux(inj_rd_idx > 0, inj_rd_idx - 1, 0))),
@@ -209,7 +216,7 @@ class RouterDMA(LiteXModule):
                             inj_draining.eq(1),
                             inj_rd_idx.eq(0),
                             inj_rd_rem.eq(inj_wr_cnt + 1),
-                        ).Elif(inj_wr_cnt < 99,
+                        ).Elif(inj_wr_cnt < MAX_FRAME_BEATS,
                             inj_wr_cnt.eq(inj_wr_cnt + 1),
                         ),
                     ),
@@ -237,8 +244,10 @@ class RouterDMA(LiteXModule):
         ]
 
         # ------------------------------------------------------------------
-        # sys domain: RX Frame Collector (128-bit x 128 = 2 KiB BSRAM)
+        # sys domain: RX Frame Collector (128-bit x BUF_BEATS BSRAM)
         # ------------------------------------------------------------------
+        # byte counts up to the MTU, saturating 16 below the width's range
+        len_bits = (self.mtu + 16).bit_length()
         enabled = Signal()
         txbase, rxbase = Signal(32), Signal(32)
         mask = Signal(8, reset=3)
@@ -247,9 +256,9 @@ class RouterDMA(LiteXModule):
         fault = Signal(4)
 
         rx_pending = Signal()
-        rx_length = Signal(11)
-        rx_beat_idx = Signal(7)
-        rx_bytes_acc = Signal(11)
+        rx_length = Signal(len_bits)
+        rx_beat_idx = Signal(idx_bits)
+        rx_bytes_acc = Signal(len_bits)
         rx_drop = Signal()
         rx_first = Signal(reset=1)
         rx_release = Signal()
@@ -275,7 +284,7 @@ class RouterDMA(LiteXModule):
         ]))
 
         rx_discard = Signal()
-        rx_frame_end = Signal(12)
+        rx_frame_end = Signal(len_bits + 1)
         eff_enabled = Signal()
         self.comb += [
             eff_enabled.eq(enabled & ~cdc_rst_sys),
@@ -287,7 +296,7 @@ class RouterDMA(LiteXModule):
             rx_frame_end.eq(Mux(rx_src.first, rx_keep_bytes, rx_bytes_acc + rx_keep_bytes)),
         ]
 
-        rx_mem = Memory(128, 128, name='router_dma_rx_buf')
+        rx_mem = Memory(128, nbuf, name='router_dma_rx_buf')
         self.specials += rx_mem
         rx_wr = rx_mem.get_port(write_capable=True)
         rx_rd = rx_mem.get_port()
@@ -347,10 +356,10 @@ class RouterDMA(LiteXModule):
                     rx_bytes_acc.eq(rx_keep_bytes),
                 ).Else(
                     If(rx_first, rx_drop.eq(1)),  # orphan beats: drop through their last
-                    If(rx_beat_idx < 127,
+                    If(rx_beat_idx < nbuf - 1,
                         rx_beat_idx.eq(rx_beat_idx + 1),
                     ),
-                    If(rx_bytes_acc < 2032,
+                    If(rx_bytes_acc < (1 << len_bits) - 16,
                         rx_bytes_acc.eq(rx_bytes_acc + rx_keep_bytes),
                     ),
                 ),
@@ -486,8 +495,8 @@ class RouterDMA(LiteXModule):
         chunk = Signal(256)
         descaddr = Signal(32)
         address = Signal(32)
-        remaining = Signal(11)
-        beat_pair = Signal(6)  # 32B beat index (0..50)
+        remaining = Signal(len_bits)
+        beat_pair = Signal(idx_bits - 1)  # 32B beat index (0..mtu/32)
         tx_half = Signal()     # 0=lo128, 1=hi128
         is_rx = Signal()
         last_rx = Signal()

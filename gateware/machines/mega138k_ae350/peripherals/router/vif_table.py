@@ -21,8 +21,8 @@ Table Command Format (table_id = 0x1, addr = entry index 0..15):
   data0[23:16] : vif_id (8-bit)
   data0[27:24] : vrf_id (4-bit)
   data0[28]    : l3_en (1=enable L3 routing on this VIF)
-  data1[11:0]  : egress L3 MTU (IP datagram length; larger routed frames punt)
-  data1[14:12] : encapsulation template (port 3 tunnel VIFs; egress only)
+  data1[13:0]  : egress L3 MTU (IP datagram length; larger routed frames punt)
+  data1[18:16] : encapsulation template (port 3 tunnel VIFs; egress only)
 
 An egress-only VIF (e.g. a second tunnel VIF using another template) still sits
 in the CAM; give it a key no frame arrives with. Changing an entry that queued
@@ -35,6 +35,7 @@ from operator import or_
 from migen import *
 from litex.gen import LiteXModule
 
+from gateware.machines.mega138k_ae350.peripherals.router.layout import LEN_BITS
 from gateware.machines.mega138k_ae350.peripherals.router.priority import priority_select
 
 
@@ -77,7 +78,7 @@ class VIFTable(LiteXModule):
             ),
         ]
 
-        # Storage arrays (16 x 45 bits of flops, 0 BSRAM)
+        # Storage arrays (16 x 47 bits of flops, 0 BSRAM)
         e_valid = [Signal() for _ in range(n_entries)]
         e_port = [Signal(2) for _ in range(n_entries)]
         e_m_vlan = [Signal() for _ in range(n_entries)]
@@ -85,7 +86,7 @@ class VIFTable(LiteXModule):
         e_vif = [Signal(8) for _ in range(n_entries)]
         e_vrf = [Signal(4) for _ in range(n_entries)]
         e_l3_en = [Signal() for _ in range(n_entries)]
-        e_mtu = [Signal(12) for _ in range(n_entries)]
+        e_mtu = [Signal(LEN_BITS) for _ in range(n_entries)]
         e_tmpl = [Signal(3) for _ in range(n_entries)]
         # Egress view of every entry (flops), indexed by the nexthop's out_vif
         self.egress_fields = [dict(valid=e_valid[i], port=e_port[i], tagged=e_m_vlan[i],
@@ -116,8 +117,8 @@ class VIFTable(LiteXModule):
                     e_vif[i].eq(wq_d0[16:24]),
                     e_vrf[i].eq(wq_d0[24:28]),
                     e_l3_en[i].eq(wq_d0[28]),
-                    e_mtu[i].eq(wq_d1[0:12]),
-                    e_tmpl[i].eq(wq_d1[12:15]),
+                    e_mtu[i].eq(wq_d1[0:LEN_BITS]),
+                    e_tmpl[i].eq(wq_d1[16:19]),
                 ),
             ]
 

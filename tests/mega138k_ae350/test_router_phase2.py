@@ -52,7 +52,7 @@ from tests.mega138k_ae350.test_router_phase1 import (
 
 class TestRouterPhase2(unittest.TestCase):
     def test_l3_ipv4_ipv6_routing_and_punts(self):
-        dut = RouterTop(ram_bytes=1 << 24, min_address=0x100000, buf_depth_beats=256)
+        dut = RouterTop(ram_bytes=1 << 24, min_address=0x100000, buf_depth_beats=256, max_frame_beats=99)
         ddr_mem = {}
 
         def ddr_put_bytes(addr, data: bytes):

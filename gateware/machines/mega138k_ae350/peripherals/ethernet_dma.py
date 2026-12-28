@@ -19,9 +19,9 @@ class EthernetDDRPort(LiteXModule):
     def __init__(self, name='eth', depth=4):
         self.ui=ui=DDR3UI()
         self.pending=Signal()
-        # Named so synthesis constraints can target the 4-deep CDC queues. GW5AST
-        # has no distributed RAM (SSRAM), so they stay in block RAM: as registers
-        # they cost ~2.3k FFs per port.
+        # Named so synthesis constraints can target the CDC queues. GW5AST has no
+        # distributed RAM (SSRAM): 4-deep queues of this width take block RAM (34
+        # PnR sites for the pair), 2-deep ones are flip-flops plus a read mux.
         self.requests=q=crossing([('addr',32),('write',1),('data',256),('mask',32)],'sys','ddr',
                                  name=f'{name}_ddr_req', depth=depth)
         self.responses=r=crossing([('data',256)],'ddr','sys',name=f'{name}_ddr_resp', depth=depth)
@@ -31,23 +31,31 @@ class EthernetDDRPort(LiteXModule):
         # cycle: no copy of the 320-bit head, and neither the arbiter's ready nor
         # the FSM decode reaches the FIFO read address.
         pop,accept=Signal(),Signal()
+        # The response (read data or a write acknowledgement) is staged in flops and
+        # written into the queue the next cycle: the queue's write enable then comes
+        # from a flop instead of the arbiter's rd_data_valid through the FSM decode,
+        # which reached the CEs of the 2 x 256 storage flops of a 2-deep queue.
+        resp_v=Signal(); resp_d=Signal(256,reset_less=True)
         self.comb += [ui.addr.eq(q.source.addr[2:31]),ui.cmd.eq(Mux(q.source.write,0,1)),ui.burst.eq(0),
             ui.wr_data.eq(q.source.data),ui.wr_data_mask.eq(q.source.mask),ui.wr_data_end.eq(ui.wr_data_en),
             q.source.ready.eq(pop),accept.eq(ui.cmd_ready & (~q.source.write|ui.wr_data_rdy)),
-            r.sink.data.eq(ui.rd_data)]
-        self.sync.ddr += pop.eq(f.ongoing('SEND') & accept)
-        # A read starts only while the response queue has room. Only this port
-        # writes that queue, so the room remains when the data returns, and the
-        # arbiter's registered response goes straight in. Write acknowledgements
-        # carry stale data that no client reads.
-        f.act('IDLE',If(q.source.valid & ~pop & (q.source.write|r.sink.ready),NextState('SEND')))
+            r.sink.valid.eq(resp_v),r.sink.data.eq(resp_d)]
+        self.sync.ddr += [pop.eq(f.ongoing('SEND') & accept),
+            resp_v.eq((f.ongoing('READ') & ui.rd_data_valid) | f.ongoing('RESP')),
+            resp_d.eq(ui.rd_data)]
+        # A transaction starts only while the response queue has room and no staged
+        # response is being written (the registered room flag does not count that
+        # write yet). Only this port writes the queue and one transaction is in
+        # flight, so the room remains when its response is staged. Write
+        # acknowledgements carry stale data that no client reads.
+        f.act('IDLE',If(q.source.valid & ~pop & ~resp_v & r.sink.ready,NextState('SEND')))
         f.act('SEND',self.pending.eq(1),ui.cmd_en.eq(~q.source.write|ui.wr_data_rdy),
             ui.wr_data_en.eq(q.source.write & ui.cmd_ready & ui.wr_data_rdy),
             If(accept,If(q.source.write,NextState('RESP')).Else(NextState('READ'))))
         # The arbiter raises rd_data_valid only for this port's own read,
         # which is outstanding only in READ.
-        f.act('READ',r.sink.valid.eq(ui.rd_data_valid),If(ui.rd_data_valid,NextState('IDLE')))
-        f.act('RESP',r.sink.valid.eq(1),If(r.sink.ready,NextState('IDLE')))
+        f.act('READ',If(ui.rd_data_valid,NextState('IDLE')))
+        f.act('RESP',NextState('IDLE'))
 
 
 class EthernetDMA(LiteXModule):
@@ -57,7 +65,10 @@ class EthernetDMA(LiteXModule):
         self.selected,self.write,self.commit,self.ok=[Signal() for _ in range(4)]
         self.sink=tx=stream.Endpoint(eth_phy_description(32))
         self.source=rx=stream.Endpoint(eth_phy_description(32))
-        self.memory=EthernetDDRPort()
+        # Every request below waits for its response before the next one is issued
+        # (DESC/TX/RX/DONE), so one transaction is outstanding and two entries
+        # suffice, as in RouterDMA.
+        self.memory=EthernetDDRPort(depth=2)
         q,r=self.memory.requests.sink,self.memory.responses.source
         self.phy_status=Signal(2);self.rx_clock_events=Signal(32)
         self.phy_rx_frames,self.phy_tx_frames=Signal(32),Signal(32)

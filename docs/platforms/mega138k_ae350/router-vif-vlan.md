@@ -22,8 +22,8 @@ VIF（表 1，addr = 表项号）：
 | vif_id | data0[23:16] |
 | VRF | data0[27:24] |
 | l3_en | data0[28] |
-| 出口 L3 MTU（IP 报文长度） | data1[11:0] |
-| 封装模板（隧道 VIF） | data1[14:12] |
+| 出口 L3 MTU（IP 报文长度） | data1[13:0] |
+| 封装模板（隧道 VIF） | data1[18:16] |
 
 nexthop（表 4，addr = nexthop 号 0..63）：
 

@@ -24,7 +24,7 @@
 | nexthop | 256 项：DMAC、SMAC、出 VIF 表项号、valid | 按（出 VIF，邻居）共享 |
 | 隧道 CAM / 封装模板 | 各 8 项；tun_id 共 16 个 | 每个 offload 隧道占一项 CAM 和一个模板 |
 | VRF | 4 位 | 最多 16 个 VRF（含默认） |
-| 帧长 | 最大 1584 字节（99 拍） | 接口 `max_mtu` 由此推出 |
+| 帧长 | 最大 9232 字节（577 拍，不含 FCS） | 接口 `max_mtu` 由此推出（见下文“巨型帧”） |
 | 表接口 | 只写，不能读回；单条命令原子（最多 5 个数据字，160 位） | 驱动影子表是唯一记录；LPM 存储在 BSRAM 里，复位不清零，加载时必须逐桶写空（第 8 节） |
 | 慢路径 | RouterDMA：一对收发描述符环，每帧前加 16 字节头 | 两个端口共用一个 NAPI |
 
@@ -37,6 +37,23 @@ L3 模式下流水线对帧的判定（与控制面相关的部分）：
 - 出 VIF 端口为 2（CPU）：上送（`LOCAL_CPU`）。第 8 节的"陷阱"用的就是它。
 - 上送的帧不经过改写，VLAN 标签仍在帧里。头部带 in_port、入 VIF 号（未命中为 0）、tun_id、上送原因。
 - CPU 注入的帧按头部 `out_port` 直接从 SFP0/SFP1 发出，不经过查表和改写。
+
+### 巨型帧
+
+转发引擎最长处理 577 拍（9232 字节，不含 FCS）的帧：一个 9216 字节的帧，再推入一个 802.1Q 标签。这样 IP MTU 9000 的帧带一个标签（9018 字节）放得下；经 IPv6 GRE 带 key（外层头 62 字节）封装后是 9062 字节，也放得下。路由器 ID 为 `0xae350d02`（v2），以和旧位流的布局区分。
+
+- **帧缓冲（每个口）：**
+  - SFP RX 帧 FIFO 1024 拍。帧开始时至少要空 256 拍，所以 256 拍以内的帧不会被截断。更长的帧只在下游停顿、FIFO 填满时才会被截断，截断后标为错帧，在 PacketBuffer 丢弃。
+  - PacketBuffer 2048 拍。它在帧开始时为一个最大帧留空间，而它和前面的 RX FIFO 都是存储转发，所以要这么深，线速连续的最大帧才不会隔一个丢一个。超过 577 拍的帧整帧丢弃，计入错帧丢弃。
+  - SFP TX 帧 FIFO 1024 拍，存储转发，能放下一个最大帧。
+  - 隧道队列 2048 拍（见[隧道](router-tunnel-plan.md)）。
+  - RouterDMA 的注入和上送缓冲各 1024 拍。`RouterDMA.mtu` = 16 + 9232 = 9248 字节，即描述符 capacity 的上限。
+- **长度字段 14 位：** VIF 的 MTU 在 data1[13:0]，模板号移到 data1[18:16]。16 字节上送头里，`pkt_len` 在字 0 的 [29:16]，`tunnel_type` 移到 [31:30]。
+- **驱动：** 每个描述符的缓冲（`SLOT`）是 9248 字节，收发环各 64 项，各约 580 KiB。收到帧后，只对实际读过的字节做 cache 维护，所以小帧不需要处理整个 9 KiB 的缓冲。
+- **混合 MTU：** 从 9000 的口进、1500 的口出的报文按“超过出 VIF 的 MTU”上送（`MTU_EXCEEDED`）。带 DF 的 IPv4 和 IPv6 由内核回 ICMP，路径 MTU 发现正常；不带 DF 的 IPv4 由内核软件分片，吞吐很低。
+- **fxp0：** 板载 RGMII 管理口仍是 LiteEth，MTU 1530，不支持巨型帧。
+
+板上验证（2026-12-26，gateware `64232e1e8091`，SRAM 加载，主机 netns 两口 MTU 9000，`build/sweep/jumbo/jumbo_interop.py`）：IPv4/IPv6 9000 字节路由、VLAN push/pop/swap、IPIP/GRE/ip6tnl/ip6gre 四种隧道（各自最大隧道 MTU）、VRF 都在硬件转发，没有上送和丢弃；对路由器本身 ping 9000 字节（上送 + 注入）通过；出 VIF 改成 1500 后超长报文上送，主机收到 ICMP frag needed，1500 字节仍然转发；改回 9000 后（清掉主机缓存的 PMTU）恢复。看门狗软件重启照常（2.5 秒，复位原因 3）。
 
 ## 3. 驱动结构
 
@@ -66,7 +83,7 @@ L3 模式下流水线对帧的判定（与控制面相关的部分）：
 - `xe0`、`xe1` 是普通以太网 netdev（板载 RGMII 管理口为 `fxp0`），VLAN 子接口即 `xe1.30`。两者使用同一个 MAC，即硬件的 MY_MAC。MAC 来自设备树，没有就随机生成。
 - 改任何一个端口的 MAC，都会同时改另一个端口和 MY_MAC。原因：硬件只认一个本机 MAC。
 - 不声明 VLAN 硬件卸载（`NETIF_F_HW_VLAN_CTAG_RX/TX` 都关）。VLAN 的收发由内核 8021q 在软件里处理，上送帧本来就带着标签。
-- `max_mtu` = 1584 − 14 − 4 = 1566。实现时核对 1584 是否包含 FCS。
+- `max_mtu` = 9232 − 14 − 4 = 9214。9232 不含 FCS。
 
 ### 端口模式
 
@@ -130,7 +147,7 @@ VRF master 自己不是 VIF，它决定其下 VIF 的 `vrf` 字段（第 7 节�
 | 端口、带 VLAN、VID | 端口 netdev，或 VLAN 子接口的下层端口和 VID |
 | `vrf` | netdev 的 l3mdev master 对应的硬件 VRF 号，没有则为 0 |
 | `l3_en` | netdev 为 up，且该接口的 IPv4 或 IPv6 转发已开启（`net.ipv4.conf.<dev>.forwarding` / `net.ipv6.conf.<dev>.forwarding`） |
-| MTU | netdev 的 MTU（IP 层），最大 4095 |
+| MTU | netdev 的 MTU（IP 层），字段 14 位，最大 16383 |
 | 模板号 | 隧道 VIF 的模板 |
 
 `l3_en` 为 0 时，这个接口收到的报文全部上送。这样转发开关仍然由内核决定。
@@ -198,7 +215,7 @@ VRF master 自己不是 VIF，它决定其下 VIF 的 `vrf` 字段（第 7 节�
 封装后的外层包回注，在底层 VRF 里再查路由。查表失败时会以 in_port 3 上送，而内核无法正确处理这种帧，因为它的源地址是本机地址，会被当成 martian 丢掉。所以只有同时满足下面三条，驱动才让路由指向隧道 nexthop，否则这些路由指向陷阱、由内核封装：
 1. 远端在底层 VRF 中的最长匹配路由已装进硬件，且它的 nexthop 有效；
 2. 隧道 MTU + 外层头长 ≤ 那个底层出 VIF 的 MTU；
-3. 隧道 MTU ≤ 引擎上限 1584 − Lh。
+3. 隧道 MTU ≤ 引擎上限 9232 − Lh。
 
 底层路由或邻居变化时重新判断这三条。
 
@@ -275,7 +292,7 @@ C 驱动使用同一份常量，并用这个模型做交叉测试：随机路由
 | broadcast、multicast、anycast | 不装 |
 | 指向 offload 隧道的路由 | FWD → 隧道 nexthop（满足第 6 节前提时），否则陷阱 |
 
-- **陷阱 nexthop：** nexthop 0 固定指向 CPU 陷阱 VIF（端口 2，MTU 4095）。
+- **陷阱 nexthop：** nexthop 0 固定指向 CPU 陷阱 VIF（端口 2，MTU 16383）。
   - 不用路由动作 LOCAL 做陷阱，原因是 LOCAL 会触发隧道 CAM 匹配：发往直连网段里其他主机的 GRE/IPIP 包，会被硬件当成终结于本机而错误解封装。
   - 陷阱经过 TTL 检查，TTL ≤ 1 的包上送原因是 `TTL_EXPIRED` 而不是 `LOCAL_CPU`，但都交给内核处理，结果一样。
 
@@ -624,5 +641,6 @@ r70 位流从 SRAM 运行，内核内嵌 BusyBox initramfs。`ip6tnl`、`ip6gre`
 ### 已知限制
 
 - 现在 U4 是 gateware `fcaedd3b82b2`，U7 是 BIOS `69ef52ddd291`，SD 的 boot.bin 是 U-Boot `caf4cc`，slot-a（active）是 `2026.12.25-12740e3`，slot-b 保留 2026-12-23 的 r70 软件包作回滚目标（它不带看门狗，U-Boot 启动它时不开看门狗）。之前的 r70 部署：U4 `20261223T052050294503Z-board-ae350-update`，U7 `20261223T052513276004Z-board-ae350-bios-install`，autoboot `20261223T052603135362Z-board-ae350-autoboot`。
+- **2026-12-25 写入的 roll4（U4 `fcaedd3b82b2`、slot-a `12740e3`）SFP 口不能转发。** roll3 给 PacketBuffer 描述符 FIFO 加了一个异步读的 1 位影子 Memory；GW5AST 没有分布式 RAM，GowinSynthesis 把它并进描述符的 BSRAM 并提前一拍读，空 FIFO 写入后下一拍弹出的描述符读到旧值，帧积压在缓冲里、ARP 被当成策略丢弃。仿真是真正的异步读，看不出来；那次板测只跑了 CLI，没有 SFP 流量。fxp0 不受影响。修正（标志位改成触发器，`test_no_async_ram.py` 防回归）在 `64232e1e8091` 里，板上已验证；要恢复 Flash 启动后的 SFP 转发，需要把新位流、BIOS 和 SD 槽一起更新。
 - 从 Flash 启动都用 JTAG RELOAD 验证，没有做断电冷启动。
 - 试启动回退时（`try` 指向不存在的槽），有一次串口控制台在 `uname` 之后不再有输出，但系统已经起来（ssh 可以连接）。重复两次没能复现。

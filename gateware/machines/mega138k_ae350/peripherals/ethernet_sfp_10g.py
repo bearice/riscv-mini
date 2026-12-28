@@ -29,6 +29,17 @@ from gateware.machines.mega138k_ae350.peripherals.xgmac128 import (
     XGMIIGearbox64to128, XGMIIRxMonitor,
     mac128_layout,
 )
+from gateware.machines.mega138k_ae350.peripherals.router.layout import MAX_FRAME_BEATS
+
+# RX/TX frame FIFO depth: room for a maximum frame plus a backlog of smaller ones
+FRAME_FIFO_BEATS = 1024
+assert MAX_FRAME_BEATS < FRAME_FIFO_BEATS - 8
+# RX admission reserve: a frame starts only with this many beats free, so frames up to it
+# are never truncated. It is below FRAME_FIFO_BEATS - MAX_FRAME_BEATS so the next frame
+# is admitted while a whole maximum frame waits to be handed over (store-and-forward); a
+# longer frame can then be truncated, and so dropped, only while the engine is stalled.
+RX_RESERVE_BEATS = 256
+assert RX_RESERVE_BEATS <= FRAME_FIFO_BEATS - 2 - MAX_FRAME_BEATS - 64
 
 
 def add_sfp_sources(platform):
@@ -259,16 +270,17 @@ class EthernetSFP10G(LiteXModule):
             mac = ClockDomainsRenamer('eth_xgmac')(XGMAC128())
             # The MAC RX cannot be stalled, but its consumers can (the router's
             # frame-locked ingress arbiter, CPU inject, a full peer TX FIFO).
-            # 512-beat x 128-bit = 8 KiB per-port elastic buffer with per-frame
+            # 1024-beat x 128-bit = 16 KiB per-port elastic buffer with per-frame
             # admission, then a strictly registered PipeValid stage (no
-            # combinational bypass) to cut the BSRAM DO path cleanly. 512 beats
-            # (same 5 x 36-bit BSRAM columns as 256 at this width) absorb the
-            # backlog a port builds while its pipe carries recirculated frames.
+            # combinational bypass) to cut the BSRAM DO path cleanly (admission:
+            # RX_RESERVE_BEATS). 1024 beats at this width take the same BSRAM as
+            # 512 (1024 x 18 columns instead of 512 x 36).
             if is_async:
-                rx_fifo = XGMAC128RxFrameFIFOAsync(depth=512, reserve=128,
+                rx_fifo = XGMAC128RxFrameFIFOAsync(depth=FRAME_FIFO_BEATS, reserve=RX_RESERVE_BEATS,
                                                    wdomain='eth_xgmac', rdomain=cd_client)
             else:
-                rx_fifo = ClockDomainsRenamer('eth_xgmac')(XGMAC128RxFrameFIFO(depth=512, reserve=128))
+                rx_fifo = ClockDomainsRenamer('eth_xgmac')(
+                    XGMAC128RxFrameFIFO(depth=FRAME_FIFO_BEATS, reserve=RX_RESERVE_BEATS))
             # PipeValid + PipeReady: the consumer's ready (the router's ingress arbiter
             # lock) ends at a flop instead of running into the FIFO's read enable
             rx_buf = ClockDomainsRenamer(cd_client)(
@@ -276,10 +288,11 @@ class EthernetSFP10G(LiteXModule):
             )
             # XGMII cannot pause inside a frame: every TX source (router, loopback,
             # cut-through cross_forward) goes through a frame store-and-forward FIFO
+            # that holds a whole maximum frame
             if is_async:
-                tx_fifo = XGMAC128TxFrameFIFOAsync(depth=256, wdomain=cd_client, rdomain='eth_xgmac')
+                tx_fifo = XGMAC128TxFrameFIFOAsync(depth=FRAME_FIFO_BEATS, wdomain=cd_client, rdomain='eth_xgmac')
             else:
-                tx_fifo = ClockDomainsRenamer('eth_xgmac')(XGMAC128TxFrameFIFO(depth=256))
+                tx_fifo = ClockDomainsRenamer('eth_xgmac')(XGMAC128TxFrameFIFO(depth=FRAME_FIFO_BEATS))
             # Registered stage so the FIFO's BSRAM output does not feed the MAC TX
             # keep popcount / padding decode directly
             tx_buf = ClockDomainsRenamer('eth_xgmac')(stream.PipeValid(mac128_layout()))

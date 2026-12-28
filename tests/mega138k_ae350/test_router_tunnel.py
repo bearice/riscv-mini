@@ -22,6 +22,7 @@ from migen import *
 from migen.sim import passive
 
 from gateware.machines.mega138k_ae350.peripherals.router.layout import (
+    MAX_FRAME_BEATS,
     MODE_L3_ROUTE,
     TABLE_L3_V4,
     TABLE_L3_V6,
@@ -42,6 +43,9 @@ from tests.mega138k_ae350.test_router_phase1 import (
     _sim,
 )
 
+# RouterTop's production PacketBuffer depth and maximum frame (the small benches use
+# 256 beats and 99-beat frames)
+PRODUCTION = dict(buf_depth_beats=2048, max_frame_beats=MAX_FRAME_BEATS)
 ROUTER_MAC = b'\x02\xaa\xbb\xcc\xdd\x01'
 NH_DMAC = b'\xde\xad\xbe\xef\x11\x22'
 NH_SMAC = b'\x02\xaa\xbb\xcc\xdd\x02'
@@ -124,9 +128,10 @@ def expect_routed(inner):
 
 
 class TestRouterTunnel(unittest.TestCase):
-    def _bench(self, scenario, buf_depth_beats=256):
+    def _bench(self, scenario, buf_depth_beats=256, max_frame_beats=99):
         """Common setup (tables below), then ``scenario(h)`` with the bench helpers in h."""
-        dut = RouterTop(ram_bytes=1 << 24, min_address=0x100000, buf_depth_beats=buf_depth_beats)
+        dut = RouterTop(ram_bytes=1 << 24, min_address=0x100000, buf_depth_beats=buf_depth_beats,
+                        max_frame_beats=max_frame_beats)
         done = [False]
         ifg = [0]   # idle eth_xgmac cycles after each driven frame
         tx_queues = [[], []]
@@ -294,9 +299,9 @@ class TestRouterTunnel(unittest.TestCase):
 
 
     def test_queue_full_drops_tunnel_not_transit(self):
-        # production PacketBuffer depth: admission keeps room for a 99-beat frame, so 256
-        # beats leave under four of these 41-beat frames of headroom
-        self._bench(self._scn_queue_full, buf_depth_beats=512)
+        # production PacketBuffer and maximum frame: admission keeps room for a 577-beat
+        # frame, so the small benches' 256 beats would not even hold one
+        self._bench(self._scn_queue_full, **PRODUCTION)
 
     def _scn_queue_full(self, h):
         """A slow recirculation fills the tunnel queue: tunnel frames are dropped at the
@@ -444,7 +449,7 @@ class TestRouterTunnel(unittest.TestCase):
                               (word >> 64) & 0xFFFFFFFF, word >> 96)
             yield from tw(TABLE_ENCAP, t * 8 + 7, template_meta(kind, v6, hdr, UL_TUN))
             yield from tw(TABLE_VIF, 5 + t, 1 | (1 << 1) | (1 << 3) | (1 << 2) | ((8 + t) << 4)
-                          | ((16 + t) << 16) | (1 << 28), 1400 | (t << 12))
+                          | ((16 + t) << 16) | (1 << 28), 1400 | (t << 16))
             yield from tw(TABLE_NEXTHOP, 8 + t, 0, 0, 0, 1 | ((5 + t) << 1))
             # inner routes in vrf 0: 172.31.t.0/24 -> nexthop 8+t; fd00:31:t::/64 likewise
             yield from tw(TABLE_L3_V4, 3 + t, 0xAC1F0000 | (t << 8), 0xFFFFFF00,
@@ -496,6 +501,94 @@ class TestRouterTunnel(unittest.TestCase):
         for i, ((kind, v6, key, f, l3_off), g) in enumerate(zip(sent, h.tx_captured[1])):
             e = expect_encap(kind, v6, key, f, l3_off, g)
             self.assertEqual(g.hex(), e.hex(), f'frame {i} kind {kind} v6 {v6}')
+        self.assertEqual((yield from h.apb_read(0x64)), 0, 'tunnel queue drops')
+        self.assertEqual((yield from h.apb_read(0x68)), 0, 'engine drops')
+        self.assertEqual(len(h.tx_captured[0]), 0)
+
+    def test_jumbo_tunnels(self):
+        self._bench(self._scn_jumbo, **PRODUCTION)
+
+    def _scn_jumbo(self, h):
+        """Jumbo frames (production buffers): decapsulation up to the longest frame the
+        router carries (577 beats), encapsulation of a 9000-byte datagram, and the VIF MTU
+        and frame-length limits."""
+        tw = h.tbl_write
+        # SFP1 output interface carries jumbo datagrams
+        yield from tw(TABLE_VIF, 3, 1 | (1 << 1) | (3 << 16) | (1 << 28), 9216)
+        yield from tun_cam_write(tw, 2, REMOTE_V6, gre=True, v6=True, key=None, tun=TUN)
+        yield from tw(TABLE_L3_V6, 1, int.from_bytes(INNER_V6_DST[0:4], 'big'),
+                      int.from_bytes(INNER_V6_DST[4:8], 'big'),
+                      1 | (ROUTE_FWD_NH << 1) | (1 << 4) | (3 << 8) | (64 << 16))
+        # encapsulation: template 5 (GRE over IPv6 with key, the longest header: 62 bytes)
+        # on tunnel VIF 5 (MTU 9170 = 9232 - 62), inner 172.31.5.0/24 -> nexthop 8
+        kind, v6, key = ENC_TEMPLATES[5]
+        hdr = enc_hdr(kind, v6, key)
+        self.assertEqual(len(hdr), 62)
+        for wi, word in enumerate(template_words(hdr)):
+            yield from tw(TABLE_ENCAP, 5 * 8 + wi, word & 0xFFFFFFFF, (word >> 32) & 0xFFFFFFFF,
+                          (word >> 64) & 0xFFFFFFFF, word >> 96)
+        yield from tw(TABLE_ENCAP, 5 * 8 + 7, template_meta(kind, v6, hdr, UL_TUN))
+        yield from tw(TABLE_VIF, 5, 1 | (1 << 1) | (1 << 3) | (1 << 2) | (13 << 4)
+                      | (21 << 16) | (1 << 28), (MAX_FRAME_BEATS * 16 - 62) | (5 << 16))
+        yield from tw(TABLE_NEXTHOP, 8, 0, 0, 0, 1 | (5 << 1))
+        yield from tw(TABLE_L3_V4, 3, 0xAC1F0500, 0xFFFFFF00, 1 | (ROUTE_FWD_NH << 1) | (8 << 8))
+        # underlay: recirculated outer frames (tun 6) -> vif 8, vrf 2; 2001:db8:30::/64 -> nh 4
+        yield from tw(TABLE_VIF, 4, 1 | (1 << 1) | (1 << 3) | (1 << 2) | (UL_TUN << 4)
+                      | (8 << 16) | (2 << 24) | (1 << 28), 9216)
+        yield from tw(TABLE_NEXTHOP, 4, int.from_bytes(UL_DMAC[0:4], 'little'),
+                      int.from_bytes(UL_DMAC[4:6] + UL_SMAC[0:2], 'little'),
+                      int.from_bytes(UL_SMAC[2:6], 'little'), 1 | (3 << 1))
+        yield from tw(TABLE_L3_V6, 8, int.from_bytes(UL_V6[0:4], 'big'), int.from_bytes(UL_V6[4:8], 'big'),
+                      1 | (ROUTE_FWD_NH << 1) | (2 << 4) | (4 << 8) | (64 << 16))
+        yield from h.apb_write(0x38, 2 | 4 | (256 << 16))
+
+        max_bytes = MAX_FRAME_BEATS * 16
+        sent = []
+        # 1. IPIP over IPv4, outer datagram 9000 bytes (inner 8980): routed inner frame
+        inner = inner_ip(False, n_payload=9000 - 20 - 20 - 8, seed=1)
+        f = outer_frame(KIND_IPIP, inner, ROUTER_MAC, PEER_MAC, REMOTE_V4, OUTER_V4)
+        self.assertEqual(len(f), 9014)
+        h.tx_queues[0].append(f)
+        sent.append(expect_l3_decap(inner))
+        # 2. GRE over IPv6 at the longest frame the router carries (577 beats)
+        inner = inner_ip(True, n_payload=max_bytes - 14 - 40 - 4 - 40 - 8, dst6=INNER_V6_DST, seed=2)
+        f = outer_frame(KIND_GRE, inner, ROUTER_MAC, PEER_MAC, REMOTE_V6, OUTER_V6, v6=True, inner_v6=True)
+        self.assertEqual(len(f), max_bytes)
+        h.tx_queues[0].append(f)
+        sent.append(expect_l3_decap(inner))
+        # 3. a tagged 9000-byte datagram encapsulated with the 62-byte header (9062 bytes out)
+        ip = inner_ip(False, ttl=30, n_payload=9000 - 20 - 8, dst4=0xAC1F0505, seed=3)
+        f = eth(ROUTER_MAC, PEER_MAC, 0x0800, 10) + ip
+        h.tx_queues[0].append(f)
+        yield from h.wait_tx(1, 2, cycles=6000)
+        yield from h.wait_tx(1, 3, cycles=6000)
+        for i, (g, e) in enumerate(zip(h.tx_captured[1][:2], sent)):
+            self.assertEqual(g.hex(), e.hex(), f'decap frame {i}')
+        g = h.tx_captured[1][2]
+        self.assertEqual(len(g), 62 + 9000)
+        self.assertEqual(g.hex(), expect_encap(kind, v6, key, f, 18, g).hex(), 'encap frame')
+
+        # 4. one beat over the limit: dropped at the PacketBuffer (error drop), not forwarded
+        d0 = yield from h.diag()
+        inner = inner_ip(True, n_payload=max_bytes + 1 - 14 - 40 - 4 - 40 - 8, dst6=INNER_V6_DST, seed=4)
+        f = outer_frame(KIND_GRE, inner, ROUTER_MAC, PEER_MAC, REMOTE_V6, OUTER_V6, v6=True, inner_v6=True)
+        self.assertEqual(len(f), max_bytes + 1)
+        h.tx_queues[0].append(f)
+        # 5. a datagram above the output VIF MTU is not forwarded (punted: MTU exceeded)
+        yield from tw(TABLE_VIF, 3, 1 | (1 << 1) | (3 << 16) | (1 << 28), 8999)
+        inner = inner_ip(False, n_payload=9000 - 20 - 8, seed=5)
+        h.tx_queues[0].append(outer_frame(KIND_IPIP, inner, ROUTER_MAC, PEER_MAC, REMOTE_V4, OUTER_V4))
+        # 6. and one at the MTU is
+        inner = inner_ip(False, n_payload=8999 - 20 - 8, seed=6)
+        h.tx_queues[0].append(outer_frame(KIND_IPIP, inner, ROUTER_MAC, PEER_MAC, REMOTE_V4, OUTER_V4))
+        yield from h.wait_tx(1, 4, cycles=8000)
+        for _ in range(1500):
+            yield
+        self.assertEqual(len(h.tx_captured[1]), 4)
+        self.assertEqual(h.tx_captured[1][3].hex(), expect_l3_decap(inner).hex(), 'frame at the MTU')
+        d = yield from h.diag()
+        self.assertEqual(d['b0_err'] - d0['b0_err'], 1, d)
+        self.assertEqual(d['b0_bufdrop'] + d['b1_bufdrop'], 0, d)
         self.assertEqual((yield from h.apb_read(0x64)), 0, 'tunnel queue drops')
         self.assertEqual((yield from h.apb_read(0x68)), 0, 'engine drops')
         self.assertEqual(len(h.tx_captured[0]), 0)

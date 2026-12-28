@@ -378,7 +378,7 @@ class TestRouterPhase1(unittest.TestCase):
 
     def test_inject_store_and_forward_and_pll_unlock(self):
         """Must-Fix 2 & 3 regression: 1400B inject holds Pipe0 <= 95 cycles; PLL unlock/relock recovers cleanly."""
-        dut = ResetInserter(['eth_xgmac'])(RouterTop(ram_bytes=1 << 24, min_address=0x100000, buf_depth_beats=256))
+        dut = ResetInserter(['eth_xgmac'])(RouterTop(ram_bytes=1 << 24, min_address=0x100000, buf_depth_beats=256, max_frame_beats=99))
         ddr_mem = {}
 
         def ddr_put_bytes(addr, data: bytes):
@@ -524,7 +524,7 @@ class TestRouterPhase1(unittest.TestCase):
         self.assertIn(False, launched)
 
     def _dma_reset_race(self, gap):
-        dut = RouterTop(ram_bytes=1 << 24, min_address=0x100000, buf_depth_beats=256)
+        dut = RouterTop(ram_bytes=1 << 24, min_address=0x100000, buf_depth_beats=256, max_frame_beats=99)
         res = {}
 
         def apb_write(off, val):
@@ -700,7 +700,7 @@ class TestRouterPhase1(unittest.TestCase):
         self.assertEqual(got_v6[21], 31)  # HopLimit decremented
 
     def test_router_top_bridge_punt_inject_and_cdc(self):
-        dut = RouterTop(ram_bytes=1 << 24, min_address=0x100000, buf_depth_beats=256)
+        dut = RouterTop(ram_bytes=1 << 24, min_address=0x100000, buf_depth_beats=256, max_frame_beats=99)
         # Mock DDR3 256-bit word memory (key = 32B-aligned byte address)
         ddr_mem = {}
 

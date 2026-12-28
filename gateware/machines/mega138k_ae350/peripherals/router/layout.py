@@ -4,12 +4,21 @@ All router data-plane modules operate in the 78.125 MHz ``eth_xgmac`` domain
 (128-bit = 16 bytes/cycle = 10 Gbps per pipe). No new global clock domains
 are introduced.
 
-PacketMeta total width: 143 bits. It travels with every frame (metadata ring,
+PacketMeta total width: 145 bits. It travels with every frame (metadata ring,
 packet buffer, every egress arbiter, tunnel engine), so header fields that only
 classification needs live in the parser's separate PacketFlow record.
 RouterDMA header: 128 bits (16 bytes = exactly 1 data-plane beat = 1/2 DDR beat).
 """
 from migen import *
+
+# Longest frame the forwarding engine carries (bytes, no FCS): a 9216-byte jumbo frame
+# plus a pushed 802.1Q tag, rounded up to whole 16-byte beats. PacketBuffer drops longer
+# frames, and every frame store after the MAC (RX/TX frame FIFOs, packet buffers, tunnel
+# queue, RouterDMA buffers) holds at least one frame of this size.
+MAX_FRAME_BEATS = 577
+MAX_FRAME_BYTES = 16 * MAX_FRAME_BEATS   # 9232
+# Width of byte-length fields (frame length, VIF MTU): MAX_FRAME_BYTES < 2**14
+LEN_BITS = 14
 
 # Ingress port IDs
 PORT_SFP0 = 0
@@ -99,7 +108,7 @@ def packet_flow_layout():
 
 
 def packet_meta_layout():
-    """Compact 143-bit metadata carried alongside each packet through the pipeline."""
+    """Compact 145-bit metadata carried alongside each packet through the pipeline."""
     return [
         # Ingress & virtual interface identity (20b)
         ('in_port', 2),
@@ -110,8 +119,8 @@ def packet_meta_layout():
         # (tunnel CAM result); for recirculated inner frames (in_port PORT_RECIRC) the tunnel
         # they came out of, used as the VIF key instead of the inner VLAN.
         ('tun_id', 4),
-        # Parsed frame fields (91b)
-        ('pkt_len', 12),
+        # Parsed frame fields (93b)
+        ('pkt_len', LEN_BITS),
         ('has_vlan', 1),
         ('vlan_id', 12),
         ('l3_type', 3),
@@ -148,7 +157,7 @@ def pack_dma_header(meta, out_port=0, flags=0):
     """Pack a PacketMeta Record into a 128-bit RouterDMA header (4 x 32-bit LE words).
 
     Word 0 [31:0]:  in_port[1:0] | out_port[3:2] | flags[7:4] | punt_reason[11:8]
-                    | l3_type[14:12] | has_vlan[15] | pkt_len[27:16] | tunnel_type[29:28]
+                    | l3_type[14:12] | has_vlan[15] | pkt_len[29:16] | tunnel_type[31:30]
     Word 1 [63:32]: vif[7:0] | vrf[11:8] | tun_id[15:12] | l3_offset[21:16] | l4_offset[28:22]
     Word 2 [95:64]: vlan_id[11:0] | l4_proto[23:16] | recirc_cnt[25:24] | tcp_flags[31:26]
     Word 3 [127:96]: flow_hash[31:0]
@@ -162,7 +171,6 @@ def pack_dma_header(meta, out_port=0, flags=0):
         meta.has_vlan,
         meta.pkt_len,
         meta.tunnel_type,
-        Constant(0, 2),
     )
     w1 = Cat(
         meta.vif,
@@ -197,8 +205,8 @@ def unpack_dma_header(word128):
         'punt_reason': w0[8:12],
         'l3_type': w0[12:15],
         'has_vlan': w0[15],
-        'pkt_len': w0[16:28],
-        'tunnel_type': w0[28:30],
+        'pkt_len': w0[16:30],
+        'tunnel_type': w0[30:32],
         'vif': w1[0:8],
         'vrf': w1[8:12],
         'tun_id': w1[12:16],

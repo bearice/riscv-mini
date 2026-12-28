@@ -555,6 +555,11 @@ class DDRSoC(LiteXModule):
                 'puts $syn_constraints {INS "%s" syn_ramstyle=registers}' % name
                 for name in ('rtr_ddr_req', 'rtr_ddr_resp')
             ] if self.router is not None else []),
+            # Likewise the RGMII EthernetDMA's two-entry DDR queues
+            *([
+                'puts $syn_constraints {INS "%s" syn_ramstyle=registers}' % name
+                for name in ('eth_ddr_req', 'eth_ddr_resp')
+            ] if self.ethernet_dma is not None else []),
             # The 64-entry SD read FIFO: one block RAM instead of ~900 flip-flops
             # plus a 64:1 read multiplexer (GW5AST has no distributed RAM).
             'puts $syn_constraints {INS "ae350_sd_rd_fifo" syn_ramstyle=block_ram}',

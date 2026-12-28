@@ -1,7 +1,7 @@
-"""8 KiB Store-and-Forward Circular Packet Buffer (78.125 MHz, eth_xgmac domain).
+"""Store-and-Forward Circular Packet Buffer (eth_xgmac domain).
 
 Features:
-- Configurable BSRAM storage (default 512 x 128-bit = 8 KiB = 4 x 18 Kb SDPB).
+- Configurable BSRAM storage (the router uses 2048 x 128-bit = 32 KiB).
 - Atomic bad-FCS / oversized-frame abort via frame-start write pointer rollback.
 - Non-blocking ingress (``sink.ready`` is always 1) with SOP-level tail drop
   when free space < max_frame_beats (accounting for in-flight commit beats),
@@ -9,6 +9,9 @@ Features:
 - 1 beat/cycle (10 Gbps) AXI-Stream egress with 3-slot register skid buffer
   (0 BSRAM, cuts BSRAM DO & downstream ``source.ready`` timing cleanly).
 """
+from functools import reduce
+from operator import or_
+
 from migen import *
 from migen.genlib.fifo import _inc
 from litex.gen import LiteXModule
@@ -25,9 +28,22 @@ def _desc_layout(addr_bits=10, beat_bits=8):
     return [
         ('start_ptr', addr_bits),
         ('beat_count', beat_bits),
-        ('last_keep', 16),
+        # bytes - 1 of the last beat: keep is contiguous from byte 0, and 4 bits instead
+        # of 16 keep the descriptor within five 36-bit block-RAM columns
+        ('last_nb', 4),
         ('meta_raw', sum(w for _, w in packet_meta_layout())),
     ]
+
+
+def _keep_nb_m1(keep):
+    """Byte count - 1 of a contiguous (thermometer) 16-bit keep, as OR trees."""
+    edge = [keep[i] & ~keep[i + 1] for i in range(15)] + [keep[15]]
+    return Cat(*[reduce(or_, [edge[i] for i in range(16) if (i >> b) & 1]) for b in range(4)])
+
+
+def _nb_m1_keep(nb):
+    """Thermometer keep of a beat with ``nb + 1`` bytes."""
+    return Cat(*[nb >= i for i in range(16)])
 
 
 class _DescFIFO(LiteXModule):
@@ -126,19 +142,28 @@ class _DescFIFO(LiteXModule):
             # entry), so peek_q follows it exactly. A read and a write never share an
             # address in one cycle (produce == consume only when empty, with no read, or
             # full, with no write).
+            #
+            # The flags are flip-flops with a read multiplexer, not a Memory. GW5AST has
+            # no distributed RAM: GowinSynthesis merged an asynchronous-read 1-bit Memory
+            # sharing the storage's write port into the storage block RAM and retimed the
+            # read one cycle early. An entry written into an empty FIFO and popped in the
+            # next cycle then read stale on the board (descriptor and flag), which the
+            # simulator's true asynchronous read never shows.
+            # One-hot copies of produce/consume (rotating with them) select the flag to
+            # write and to read: no address decode in front of the write enables, and
+            # the read is an AND-OR of the flags instead of a binary multiplexer.
             self.peek_q = Signal()
             self.peek_next = Signal()
-            shadow = Memory(1, depth)
-            swr = shadow.get_port(write_capable=True, read_capable=False)
-            srd = shadow.get_port(async_read=True)
-            self.specials += shadow, swr, srd
-            self.comb += [
-                swr.adr.eq(produce),
-                swr.dat_w.eq(peek(sink)),
-                swr.we.eq(q_we),
-                srd.adr.eq(consume),
-                self.peek_next.eq(Mux(q_re, srd.dat_r, self.peek_q)),
+            flags = Signal(depth, name='peek_flags')
+            p_oh = Signal(depth, reset=1, name='peek_produce_oh')
+            c_oh = Signal(depth, reset=1, name='peek_consume_oh')
+            self.sync += [
+                If(q_we, p_oh.eq(Cat(p_oh[-1], p_oh[:-1]))),
+                If(q_re, c_oh.eq(Cat(c_oh[-1], c_oh[:-1]))),
             ]
+            for i in range(depth):
+                self.sync += If(q_we & p_oh[i], flags[i].eq(peek(sink)))
+            self.comb += self.peek_next.eq(Mux(q_re, (flags & c_oh) != 0, self.peek_q))
             self.sync += self.peek_q.eq(self.peek_next)
 
 
@@ -213,16 +238,16 @@ class PacketBuffer(LiteXModule):
         commit_valid = Signal()
         commit_start = Signal(addr_bits)
         commit_beats = Signal(beat_bits)
-        commit_keep = Signal(16)
+        commit_nb = Signal(4)
 
         # commit_delay: the caller's registered policy pipeline delivers meta_in this many
         # cycles after the parser; the descriptor waits in a matching delay line.
         dl_valid = [commit_valid]
         dl_start = [commit_start]
         dl_beats = [commit_beats]
-        dl_keep = [commit_keep]
+        dl_keep = [commit_nb]
         for _ in range(commit_delay):
-            v, st, bt, kp = Signal(), Signal(addr_bits), Signal(beat_bits), Signal(16)
+            v, st, bt, kp = Signal(), Signal(addr_bits), Signal(beat_bits), Signal(4)
             self.sync += [v.eq(dl_valid[-1]), st.eq(dl_start[-1]), bt.eq(dl_beats[-1]), kp.eq(dl_keep[-1])]
             dl_valid.append(v); dl_start.append(st); dl_beats.append(bt); dl_keep.append(kp)
         out_valid, out_start, out_beats, out_keep = dl_valid[-1], dl_start[-1], dl_beats[-1], dl_keep[-1]
@@ -301,7 +326,7 @@ class PacketBuffer(LiteXModule):
                                 commit_valid.eq(1),
                                 commit_start.eq(wr_ptr),
                                 commit_beats.eq(1),
-                                commit_keep.eq(self.sink.keep),
+                                commit_nb.eq(_keep_nb_m1(self.sink.keep)),
                             ),
                         ).Else(
                             sop.eq(0),
@@ -341,7 +366,7 @@ class PacketBuffer(LiteXModule):
                                 commit_valid.eq(1),
                                 commit_start.eq(wr_frame_start),
                                 commit_beats.eq(wr_beat_cnt + 1),
-                                commit_keep.eq(self.sink.keep),
+                                commit_nb.eq(_keep_nb_m1(self.sink.keep)),
                             ),
                         ).Else(
                             wr_ptr.eq(wr_ptr + 1),
@@ -359,7 +384,7 @@ class PacketBuffer(LiteXModule):
             meta_fifo.sink.valid.eq(out_valid),
             meta_fifo.sink.start_ptr.eq(out_start),
             meta_fifo.sink.beat_count.eq(out_beats),
-            meta_fifo.sink.last_keep.eq(out_keep),
+            meta_fifo.sink.last_nb.eq(out_keep),
             meta_fifo.sink.meta_raw.eq(self.meta_in.raw_bits()),
             beats_added.eq(Mux(commit_valid, commit_beats, 0)),
         ]
@@ -397,7 +422,7 @@ class PacketBuffer(LiteXModule):
         rd_rem = Signal(beat_bits)
         rd_rem1 = Signal()      # == (rd_rem == 1), a flop updated with rd_rem
         rd_first = Signal()
-        rd_last_keep = Signal(16)
+        rd_last_nb = Signal(4)
         rd_draining = Signal()  # waiting for skid to drain last beat of current frame
 
         # Pipeline register matching 1-cycle BSRAM read latency
@@ -504,7 +529,7 @@ class PacketBuffer(LiteXModule):
             r1_valid.eq(issue_read),
             r1_first.eq(rd_first),
             r1_last.eq(rd_rem1),
-            r1_keep.eq(Mux(rd_rem1, rd_last_keep, 0xFFFF)),
+            r1_keep.eq(Mux(rd_rem1, _nb_m1_keep(rd_last_nb), 0xFFFF)),
 
             # 3-slot ring skid fed by (r1_valid, rd_port.dat_r)
             If(r1_valid,
@@ -542,7 +567,7 @@ class PacketBuffer(LiteXModule):
                 rd_first.eq(~rd_active),
             ),
             If(start_pop,
-                rd_last_keep.eq(meta_fifo.source.last_keep),
+                rd_last_nb.eq(meta_fifo.source.last_nb),
             ),
             rd_active.eq(Mux(rd_active, ~(can_issue & rd_rem1), start_pop)),
             If(rd_active,

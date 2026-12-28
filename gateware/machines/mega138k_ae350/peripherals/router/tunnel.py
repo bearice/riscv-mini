@@ -45,6 +45,7 @@ from litex.soc.interconnect import stream
 from gateware.machines.mega138k_ae350.peripherals.xgmac128 import mac128_layout
 from gateware.machines.mega138k_ae350.peripherals.router.layout import (
     L3_IPV6,
+    LEN_BITS,
     TUN_GRE,
     packet_meta_layout,
 )
@@ -54,14 +55,14 @@ from gateware.machines.mega138k_ae350.peripherals.router.tun_fifo import StoreFo
 KIND_IPIP = 0
 KIND_GRE = 1
 
-# per-frame side word, stored with every beat in the queue RAM (5 x 36-bit columns
-# with the 133-bit beat); template fields (kind, outer v6, Lh) are read again from
+# per-frame side word, stored with every beat in the queue RAM (34 bits next to the
+# 133-bit beat); template fields (kind, outer v6, Lh) are read again from
 # the template meta when the engine picks the frame up
 SIDE_FIELDS = [
     ('tun', 4),       # tun_id of the recirculated frame
     ('rc', 2),        # its recirc_cnt
     ('e', 8),         # X - Lh (signed)
-    ('out_len', 12),  # output frame length
+    ('out_len', LEN_BITS),  # output frame length
     ('encap', 1),
     ('iv6', 1),       # inner datagram is IPv6
     ('tmpl', 3),
@@ -138,15 +139,21 @@ class TunnelEngine(LiteXModule):
             tw.dat_w.eq(Mux(wr_q2, wr_data_q[64:128], wr_data_q[0:64])),
             tw.we.eq((wr_q | wr_q2) & (wr_adr_q[0:3] < HDR_WORDS)),
         ]
-        wt = wr_adr_q[3:6]
-        self.sync += If(wr_q & (wr_adr_q[0:3] == 7),
-            t_valid[wt].eq(wr_data_q[0] & ~wr_data_q[2] & (wr_data_q[8:15] <= 16 * HDR_WORDS)),
-            t_kind[wt].eq(wr_data_q[1]),
-            t_v6[wt].eq(wr_data_q[3]),
-            t_utun[wt].eq(wr_data_q[4:8]),
-            t_lh[wt].eq(wr_data_q[8:15]),
-            t_csum[wt].eq(wr_data_q[16:32]),
-        )
+        # Meta word writes: one registered enable per template, set together with
+        # wr_q, so each template's meta flops load on a flop instead of a decode of
+        # the registered address.
+        t_we = Signal(N_TMPL)
+        self.sync += t_we.eq(Mux(self.tmpl_wr_en & (self.tmpl_wr_adr[0:3] == 7),
+                                 1 << self.tmpl_wr_adr[3:6], 0))
+        for i in range(N_TMPL):
+            self.sync += If(t_we[i],
+                t_valid[i].eq(wr_data_q[0] & ~wr_data_q[2] & (wr_data_q[8:15] <= 16 * HDR_WORDS)),
+                t_kind[i].eq(wr_data_q[1]),
+                t_v6[i].eq(wr_data_q[3]),
+                t_utun[i].eq(wr_data_q[4:8]),
+                t_lh[i].eq(wr_data_q[8:15]),
+                t_csum[i].eq(wr_data_q[16:32]),
+            )
 
         # ------------------------------------------------------------------
         # Front: inner TTL rewrite (encap) + per-frame side word, two flop stages
@@ -201,7 +208,7 @@ class TunnelEngine(LiteXModule):
         # stage R: decode the arbiter meta, aligned with the rewriter input register
         encap = m.rw_op[0]
         ti = m.out_vlan[0:3]
-        r = Record([('x', 7), ('lh', 7), ('pkt_len', 12)]
+        r = Record([('x', 7), ('lh', 7), ('pkt_len', LEN_BITS)]
                    + [f for f in SIDE_FIELDS if f[0] not in ('e', 'out_len')])
         x_dec = Signal(7)
         self.comb += x_dec.eq(m.l4_offset + Mux(m.tunnel_type == TUN_GRE, Mux(m.gre_key, 8, 4), 0))
@@ -227,7 +234,7 @@ class TunnelEngine(LiteXModule):
         w_last = rw.source.last
         w = Record(SIDE_FIELDS)
         e_w = Signal((8, True))
-        len_w = Signal((14, True))
+        len_w = Signal((LEN_BITS + 1, True))
         self.comb += [e_w.eq(r.x - r.lh), len_w.eq(r.pkt_len + r.lh - r.x)]
         self.sync += [
             w.e.eq(e_w),
@@ -361,7 +368,7 @@ class TunnelEngine(LiteXModule):
         ]
         self.sync += [
             v_len.eq(fr.out_len - Mux(fr.v6, 54, 14)),
-            # one's-complement sum: no second end-around carry (out_len < 4096)
+            # one's-complement sum: no second end-around carry (out_len < 2**14)
             v_sum.eq((~fr_csum_t & 0xFFFF) + fr.out_len - 14 + Mux(fr.kind == KIND_IPIP, v_proto, 0)),
         ]
 
@@ -483,12 +490,20 @@ class TunnelEngine(LiteXModule):
             ]
             return st_n, fl_n, ix_n
 
+        # idx >= fr_skip as a lookup instead of a 3-bit carry-chain compare (which placed
+        # far from its operands on the header-enable cone): ge_mask[v] == (v >= fr_skip),
+        # loaded together with fr_skip, so the compare is ge_mask indexed by idx.
+        ge_mask = Signal(8, reset=0xFF)
+        self.sync += If(start, ge_mask.eq(Cat(*[e_q[0:3] <= v for v in range(8)])))
+
         def skip_done_next(q_fire):
             """idx > fr_skip of the next cycle from compares of this cycle's flops: a frame
             start loads fr_skip with idx unchanged (start and q_fire exclude each other), a
             last beat clears idx, any other consumed beat increments it (saturating at 7)."""
-            return Mux(start, idx > e_q[0:3],
-                       Mux(q_fire, ~qs.last & Mux(idx == 7, fr_skip != 7, idx >= fr_skip), skip_done))
+            gt_start = Array([e_q[0:3] < v for v in range(8)])[idx]     # idx > e_q[0:3]
+            ge_skip = Array([ge_mask[v] for v in range(8)])[idx]        # idx >= fr_skip
+            return Mux(start, gt_start,
+                       Mux(q_fire, ~qs.last & Mux(idx == 7, fr_skip != 7, ge_skip), skip_done))
 
         st_n, fl_n, ix_n = fsm_next(out_fire, qs_fire)
         self.sync += [

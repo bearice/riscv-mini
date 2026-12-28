@@ -26,6 +26,7 @@ from gateware.machines.mega138k_ae350.peripherals.router.layout import (
     L3_IPV4,
     L3_IPV6,
     L3_OTHER,
+    LEN_BITS,
     TUN_GRE,
     TUN_IPIP,
     TUN_NONE,
@@ -304,7 +305,7 @@ class PacketParser(LiteXModule):
         # Stage B: per-frame field extraction from stage-A flops
         # ------------------------------------------------------------------
         a = q_d
-        byte_acc = Signal(12)
+        byte_acc = Signal(LEN_BITS)
 
         # Latched per-frame parsed state
         r_bcast = Signal()
@@ -342,7 +343,7 @@ class PacketParser(LiteXModule):
         r_frag = Signal()        # IPv4 MF set or fragment offset != 0
         r_ip_sum = Signal(20)  # IPv4 header one's-complement sum (10 x 16-bit words)
         r_ip_len = Signal(17)
-        r_pkt_len = Signal(12)
+        r_pkt_len = Signal(LEN_BITS)
         r_inner_v6 = Signal()    # IPIP protocol 41 / GRE protocol 0x86DD
         r_gre_ok = Signal()      # supported GRE header at the L4 position
         r_gre_k = Signal()       # GRE key present
@@ -351,7 +352,7 @@ class PacketParser(LiteXModule):
 
         ip_fold1 = Signal(17)
         ip_fold2 = Signal(16)
-        l3_rx_len = Signal(12)
+        l3_rx_len = Signal(LEN_BITS)
         len_ok = Signal()
         self.comb += [
             ip_fold1.eq(r_ip_sum[0:16] + r_ip_sum[16:20]),
@@ -370,7 +371,7 @@ class PacketParser(LiteXModule):
             ),
         ]
 
-        total_len = Signal(12)
+        total_len = Signal(LEN_BITS)
         self.comb += total_len.eq(Mux(q_b[0], q_kb, byte_acc + q_kb))
 
         r_in_port = Signal(2, reset=port_id)

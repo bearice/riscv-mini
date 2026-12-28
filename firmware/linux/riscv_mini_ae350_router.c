@@ -103,7 +103,7 @@
 #define RTR_TUN_INNER_DROPS	0x68
 #define RTR_CMD_DATA4		0x6c
 
-#define RTR_ID_VALUE		0xae350d01u
+#define RTR_ID_VALUE		0xae350d02u	/* v2: jumbo frames */
 #define CMD_BUSY		BIT(0)
 #define CMD_DONE		BIT(1)
 
@@ -186,11 +186,14 @@
 
 #define N_PORTS			2
 #define RING			64u
-/* Buffer capacity: a multiple of 32 bytes, at most RouterDMA.mtu (header + 99 beats). */
-#define SLOT			1600u
-#define MAX_FRAME		(SLOT - HDR_LEN)	/* 1584, Ethernet header + payload, no FCS */
+/*
+ * Buffer capacity: a multiple of 32 bytes, at most RouterDMA.mtu (the header plus
+ * the longest frame the router carries, 577 beats: a 9216-byte frame and a tag).
+ */
+#define SLOT			9248u
+#define MAX_FRAME		(SLOT - HDR_LEN)	/* 9232, Ethernet header + payload, no FCS */
 #define MIN_FRAME		60u
-#define VIF_MAX_MTU		4095
+#define VIF_MAX_MTU		16383	/* 14-bit VIF MTU field */
 
 #define KEEPALIVE_MS		5000
 
@@ -803,7 +806,7 @@ static int rtr_poll(struct napi_struct *napi, int budget)
 		u32 prod = rtr_read(r, DMA_RX_PROD);
 		struct rtr_desc *desc;
 		unsigned int slot;
-		u32 len, dflags;
+		u32 len, dflags, synced;
 
 		if (r->rx_cons == prod)
 			break;
@@ -813,10 +816,12 @@ static int rtr_poll(struct napi_struct *napi, int budget)
 		dflags = READ_ONCE(desc->flags);
 		len = READ_ONCE(desc->length);
 
+		synced = 0;
 		if ((dflags & (DESC_OWN | DESC_DONE | DESC_ERROR)) == DESC_DONE &&
 		    len >= HDR_LEN + ETH_HLEN && len <= SLOT) {
 			dma_sync_single_for_cpu(r->dev, r->rx_bufs_dma + slot * SLOT,
 						len, DMA_FROM_DEVICE);
+			synced = len;
 			rtr_rx_one(r, slot, len);
 		} else {
 			r->rx_discards++;
@@ -824,8 +829,14 @@ static int rtr_poll(struct napi_struct *napi, int budget)
 
 		desc->length = 0;
 		desc->flags = DESC_OWN;
-		dma_sync_single_for_device(r->dev, r->rx_bufs_dma + slot * SLOT,
-					   SLOT, DMA_FROM_DEVICE);
+		/*
+		 * Hand back only what the CPU read: it never writes these buffers, and the
+		 * next frame's bytes are invalidated by the sync_for_cpu above, so a small
+		 * frame does not pay a whole 9 KiB slot of cache maintenance.
+		 */
+		if (synced)
+			dma_sync_single_for_device(r->dev, r->rx_bufs_dma + slot * SLOT,
+						   synced, DMA_FROM_DEVICE);
 		publish_desc(r, desc, r->rx_dma, slot);
 		r->rx_cons++;
 		rtr_write(r, DMA_RX_CONS, r->rx_cons);
@@ -986,7 +997,7 @@ static void rtr_vif_hw(struct rtr *r, int idx, const struct rtr_vif *v)
 		d[0] = 1 | ((v->port & 1) << 1) | ((u32)v->tagged << 2) | ((v->port >> 1) << 3) |
 		       ((u32)(v->vid & 0xfff) << 4) | ((u32)(idx + 1) << 16) |
 		       ((u32)v->vrf << 24) | ((u32)v->l3_en << 28);
-		d[1] = min_t(u32, v->mtu, VIF_MAX_MTU) | ((u32)v->tmpl << 12);
+		d[1] = min_t(u32, v->mtu, VIF_MAX_MTU) | ((u32)v->tmpl << 16);
 	}
 	rtr_tw(r, TABLE_VIF, idx, d);
 }

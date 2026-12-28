@@ -29,6 +29,8 @@ from gateware.machines.mega138k_ae350.peripherals.router.layout import (
     L3_ARP,
     L3_IPV4,
     L3_IPV6,
+    LEN_BITS,
+    MAX_FRAME_BEATS,
     MODE_BRIDGE_CROSS,
     MODE_DROP_ALL,
     MODE_L2_ARP_PUNT,
@@ -152,7 +154,8 @@ class _FrameArbiter(LiteXModule):
 class RouterTop(LiteXModule):
     """Dual-10G hardware router top-level integrating Parser, PktBuf, Crossbar, Rewriter & RouterDMA."""
 
-    ID_VALUE = 0xAE350D01  # Router v1 (Phase 1 skeleton + DDR3 RouterDMA)
+    # v2: jumbo frames (9232-byte frames, 14-bit lengths: VIF MTU, DMA header pkt_len)
+    ID_VALUE = 0xAE350D02
     # Caps: [7:0]=ports(2), [15:8]=pktbuf_kb(8), [23:16]=dma_hdr_bytes(16), [24]=dma_present(1)
     CAPS_VALUE = (1 << 24) | (16 << 16) | (8 << 8) | 2
     # Registered classification/lookup stages between parser meta and PacketBuffer commit
@@ -163,7 +166,12 @@ class RouterTop(LiteXModule):
     # PacketParser.LATENCY cycles after it, so the commit waits for both.
     COMMIT_DELAY = POLICY_STAGES + PacketParser.LATENCY - 1
 
-    def __init__(self, ram_bytes=1 << 30, min_address=0x100000, buf_depth_beats=512, tunnels=True):
+    def __init__(self, ram_bytes=1 << 30, min_address=0x100000, buf_depth_beats=2048, tunnels=True,
+                 max_frame_beats=MAX_FRAME_BEATS):
+        # max_frame_beats below MAX_FRAME_BEATS only for small simulation benches. A packet
+        # buffer admits a frame only with room for a maximum one, and both it and the RX
+        # frame FIFO in front are store-and-forward: 2048 beats keep back-to-back maximum
+        # frames at line rate (the next one starts while most of the previous is stored).
         # APB CSR interface (50 MHz sys domain, ROUTER_BASE = 0xF80D0000)
         self.off = Signal(12)
         self.wdata = Signal(32)
@@ -384,7 +392,8 @@ class RouterTop(LiteXModule):
             # arrives on one port, so the other pipe carries the recirculation load).
             # SFP1 RX and recirculation alternate frame by frame (round robin), so SFP1
             # waits at most one recirculated frame; recirculation is token-rate limited.
-            self.submodules.tun = tun = ClockDomainsRenamer('eth_xgmac')(TunnelEngine())
+            # Two maximum frames of reservation slack (below) plus one queued: 2048 beats
+            self.submodules.tun = tun = ClockDomainsRenamer('eth_xgmac')(TunnelEngine(queue_depth=2048))
             self.sync.eth_xgmac += [
                 tun.tmpl_wr_en.eq(req_fire & req_wr & (req_tid == TABLE_ENCAP)),
                 tun.tmpl_wr_adr.eq(tbl_req_cdc.source.addr[:6]),
@@ -502,7 +511,7 @@ class RouterTop(LiteXModule):
         for idx in range(2):
             parser = ClockDomainsRenamer('eth_xgmac')(PacketParser(port_id=idx))
             pktbuf = ClockDomainsRenamer('eth_xgmac')(
-                PacketBuffer(depth_beats=buf_depth_beats, max_frame_beats=99, meta_depth=32,
+                PacketBuffer(depth_beats=buf_depth_beats, max_frame_beats=max_frame_beats, meta_depth=32,
                              name_prefix=f'rtr_buf{idx}', commit_delay=self.COMMIT_DELAY)
             )
             setattr(self.submodules, f'parser{idx}', parser)
@@ -579,7 +588,7 @@ class RouterTop(LiteXModule):
                     # tunnels terminate only on frames that were never recirculated
                     ('l3tun', parser.l3tun_ok & (parser.meta.recirc_cnt == 0)),
                     ('rc', parser.meta.recirc_cnt),
-                    ('beats', (parser.meta.pkt_len + 15)[4:12]),
+                    ('beats', (parser.meta.pkt_len + 15)[4:LEN_BITS]),
                     ('tun_src', parser.tun_src),
                     ('tun_v6', parser.tun_v6),
                     ('tun_gre', parser.meta.tunnel_type == TUN_GRE),
@@ -725,6 +734,8 @@ class RouterTop(LiteXModule):
         s2b = {n: _sdelay(v, f's2_{n}', 3 + self.LPM_EXTRA) for n, v in x.items()}
         s2c = {n: _sreg(v, f's2c_{n}') for n, v in s2b.items()}
         s3 = {n: _sreg(v, f's3_{n}') for n, v in s2c.items()}
+        # TTL <= 1 compared at S2c and registered: the S3 decision reads one flop
+        s3_ttl_le1 = _sreg(s2c['ttl'] <= 1, 's3_ttl_le1', 1)
 
         # S2 (c+LATENCY+1): LPM result registered; nexthop ingress lookup (BSRAM, output at S2b)
         nh_lk = nexthop.ingress[0]
@@ -843,7 +854,7 @@ class RouterTop(LiteXModule):
                 ).Elif(rt_action == ROUTE_DROP,
                     act.eq(ACT_DROP),
                     preason.eq(PUNT_NONE),
-                ).Elif(s3['ttl'] <= 1,
+                ).Elif(s3_ttl_le1,
                     # Transit only: local delivery and drop routes are resolved above
                     act.eq(ACT_PUNT_CPU),
                     preason.eq(PUNT_TTL_EXPIRED),
@@ -932,7 +943,7 @@ class RouterTop(LiteXModule):
             ]
             d = Record([('out_vif', 8), ('out_vrf', 4), ('act', 3), ('preason', 4), ('rw_op', 3),
                         ('vlan_op', 2), ('out_vlan', 12), ('nh_id', 8)]
-                       + ([('tun', 4), ('beats', 8)] if tunnels else []))
+                       + ([('tun', 4), ('beats', LEN_BITS - 4)] if tunnels else []))
             assert len(d.raw_bits()) == len(dec)
             self.comb += d.raw_bits().eq(al)
             sh_valid, sh_act, sh_reason = sh[0], sh[1:4], sh[4:8]
@@ -989,7 +1000,7 @@ class RouterTop(LiteXModule):
             # commits at most one RECIRC frame every 2 cycles (RECIRC frames have >= 2
             # beats), so those are at most two frames: room for two maximum frames admits
             # any request. Lagging pops only make the flag conservative.
-            MAXB = 99
+            MAXB = max_frame_beats
             res_beats = Signal(max=tun.QUEUE_DEPTH + 1)
             res_frames = Signal(max=tun.QUEUE_FRAMES + 1)
             (w0, b0, g0), (w1, b1, g1) = tun_s4
@@ -1114,7 +1125,7 @@ class RouterTop(LiteXModule):
         # ------------------------------------------------------------------
         # Status & Counter CDC to 50 MHz sys domain
         # ------------------------------------------------------------------
-        buf_used_sys = [Signal(11) for _ in range(2)]
+        buf_used_sys = [Signal(len(b.used_beats)) for b in self.pkt_bufs]
         rx_ok_sys = [Signal(32) for _ in range(2)]
         rx_buf_drops_sys = [Signal(32) for _ in range(2)]
         rx_err_drops_sys = [Signal(32) for _ in range(2)]
@@ -1243,7 +1254,8 @@ class RouterTop(LiteXModule):
             0x00: Constant(self.ID_VALUE, 32),
             0x04: Constant(self.CAPS_VALUE, 32),
             0x08: Cat(port_mode_sys[0], Constant(0, 1), port_mode_sys[1], Constant(0, 1), arp_punt_sys),
-            0x0C: Cat(buf_used_sys[0], Constant(0, 5), buf_used_sys[1], Constant(0, 5)),
+            0x0C: Cat(buf_used_sys[0], Constant(0, 16 - len(buf_used_sys[0])),
+                      buf_used_sys[1], Constant(0, 16 - len(buf_used_sys[1]))),
             0x10: rx_ok_sys[0],
             0x14: rx_buf_drops_sys[0],
             0x18: rx_err_drops_sys[0],

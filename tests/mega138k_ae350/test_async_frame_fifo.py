@@ -8,6 +8,8 @@ from migen.sim import run_simulation
 from gateware.machines.mega138k_ae350.peripherals.xgmac128 import (
     XGMAC128RxFrameFIFOAsync, XGMAC128TxFrameFIFOAsync,
 )
+from gateware.machines.mega138k_ae350.peripherals.ethernet_sfp_10g import FRAME_FIFO_BEATS, RX_RESERVE_BEATS
+from gateware.machines.mega138k_ae350.peripherals.router.layout import MAX_FRAME_BEATS
 
 
 def _frames(lengths):
@@ -117,6 +119,46 @@ class TestAsyncFrameFIFO(unittest.TestCase):
             self.assertEqual(beats, frames[k][:len(beats)] if err else frames[k])
             seen.append(k)
         self.assertEqual(seen, sorted(set(seen)))
+
+    # Production depths (ethernet_sfp_10g.FRAME_FIFO_BEATS) with jumbo frames
+    def test_tx_jumbo_store_and_forward(self):
+        """A maximum frame between small ones reaches the MAC whole, with no bubble."""
+        lengths = [4, MAX_FRAME_BEATS, 1, 564, 5, MAX_FRAME_BEATS, 3]
+        frames = _frames(lengths)
+        dut = XGMAC128TxFrameFIFOAsync(depth=FRAME_FIFO_BEATS, wdomain='rtr', rdomain='eth_xgmac')
+        got, gaps = _run(dut, 'rtr', 'eth_xgmac', frames, 71, 64,
+                         w_bubble=lambda k, i: (k * 7 + i) % 5 == 2)
+        self.assertEqual([g for g, _ in got], frames)
+        self.assertEqual([e for _, e in got], [0] * len(frames))
+        self.assertEqual(gaps, 0, 'MAC saw a bubble inside a frame')
+
+    def test_rx_jumbo_under_stalls(self):
+        """Engine stalls: frames up to the reserve are delivered whole or dropped whole;
+        a longer one may also be truncated (marked bad), never corrupted or reordered."""
+        rnd = random.Random(11)
+        stalls = {n for n in range(20000) if rnd.random() < 0.45}
+        lengths = [MAX_FRAME_BEATS, 4, 564, 4, 4, MAX_FRAME_BEATS, 40, MAX_FRAME_BEATS, 5, 200]
+        frames, got, _ = self._rx(64, 59, lengths, r_stall=lambda n: n in stalls,
+                                  depth=FRAME_FIFO_BEATS, reserve=RX_RESERVE_BEATS)
+        seen = []
+        for beats, err in got:
+            k = beats[0] >> 16
+            self.assertEqual([b >> 16 for b in beats], [k] * len(beats))
+            if err:
+                self.assertGreater(len(frames[k]), RX_RESERVE_BEATS)
+                self.assertEqual(beats, frames[k][:len(beats)])
+            else:
+                self.assertEqual(beats, frames[k])
+            seen.append(k)
+        self.assertEqual(seen, sorted(set(seen)))
+        self.assertIn(0, seen)
+
+    def test_rx_jumbo_line_rate(self):
+        """Back-to-back maximum frames into the faster engine all arrive whole."""
+        frames, got, gaps = self._rx(64, 59, [MAX_FRAME_BEATS] * 3 + [4] * 3 + [MAX_FRAME_BEATS] * 2,
+                                     depth=FRAME_FIFO_BEATS, reserve=RX_RESERVE_BEATS)
+        self.assertEqual(got, [(f, 0) for f in frames])
+        self.assertEqual(gaps, 0)
 
 
 if __name__ == '__main__':

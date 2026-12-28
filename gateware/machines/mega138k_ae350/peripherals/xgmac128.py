@@ -950,15 +950,23 @@ class XGMAC128TX(LiteXModule):
         tail_d = Signal(128, reset_less=True)
         tail_c = Signal(16, reset_less=True)
 
+        # The framing mux selects on the length in 32-bit slices, each slice from its
+        # own preserved copy of s3_len (loaded with it from s2b_len), so no single
+        # length flop fans out to all 256 mux bits ahead of tail_d / txd.
         comb_d = Signal(256)
-        cases = {}
+        frames = {}
         for n in range(1, 17):
             n_idle = 32 - (13 + n)
             d_parts = [rem_d, s3_data[:8 * n], s3_fcs, Constant(XGMII_TERM, 8)]
             if n_idle > 0:
                 d_parts.append(Constant(int.from_bytes(bytes([XGMII_IDLE] * n_idle), "little"), 8 * n_idle))
-            cases[n] = comb_d.eq(Cat(*d_parts))
-        self.comb += Case(s3_len, cases)
+            frames[n] = Cat(*d_parts)
+        for k in range(8):
+            len_k = Signal(5, name=f"s3_len_mux{k}")
+            len_k.attr.add(("syn_preserve", 1))
+            self.sync += len_k.eq(s2b_len)
+            self.comb += Case(len_k, {n: comb_d[32 * k:32 * (k + 1)].eq(frames[n][32 * k:32 * (k + 1)])
+                                      for n in range(1, 17)})
 
         preamble_d = Constant(0xD5555555555555FB, 64)
         preamble_c = Constant(0x01, 8)
@@ -1268,6 +1276,12 @@ class Mac128AsyncFrameStore(LiteXModule):
         rd = Signal(aw + 1)
         ov = Signal()
         adv = Signal()
+        # rd + 1 and the Gray codes of rd and rd + 1 are kept as flops (loaded with rd),
+        # so the pointer update and the Gray pointer sent to the write side only select
+        # between flops: no incrementer or Gray conversion behind adv.
+        rd_p1 = Signal(aw + 1, reset=1)
+        rd_gray = Signal(aw + 1)
+        rd_p1_gray = Signal(aw + 1, reset=1)          # Gray code of 1 is 1
         sync_r = getattr(self.sync, rdomain)
         self.comb += [
             adv.eq((rd != com_r) & (~ov | self.source.ready)),
@@ -1276,9 +1290,14 @@ class Mac128AsyncFrameStore(LiteXModule):
         ]
         sync_r += [
             com_r.eq(com_r_c),
-            If(adv, rd.eq(rd + 1)),
+            If(adv,
+                rd.eq(rd_p1),
+                rd_p1.eq(rd_p1 + 1),
+                rd_gray.eq(rd_p1_gray),
+                rd_p1_gray.eq(_bin2gray(rd_p1 + 1)),
+            ),
             If(adv, ov.eq(1)).Elif(self.source.ready, ov.eq(0)),
-            rd_g_w_src.eq(_bin2gray(Mux(adv, rd + 1, rd))),
+            rd_g_w_src.eq(Mux(adv, rd_p1_gray, rd_gray)),
         ]
         o_nb_m1 = rp.dat_r[128:132]
         keep = Signal(16)
