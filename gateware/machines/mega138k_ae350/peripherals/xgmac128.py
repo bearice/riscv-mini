@@ -665,14 +665,33 @@ class XGMAC128RX(LiteXModule):
         ]
 
 
-class XGMAC128TX(LiteXModule):
-    """128-bit 10GBASE-R XGMII Transmitter (78.125 MHz) with 3-stage pipelined CRC & framing.
+def tx_dic_schedule(rot, q):
+    """Stage 0 schedule after a frame's last beat, in 4-byte units.
 
-    Pipeline stages (every stage <= 6 LUT levels, easily > 130 MHz on GW5AST-138B):
-      Stage 0: Pad FSM (registers incoming stream, pads short frames to >= 60B).
+    ``rot`` is the frame's payload rotation r / 4 (payload byte 0 on lane r, /S/ on
+    lane (r + 8) mod 16) and ``q`` = (dic + n) // 4 for the deficit idle count ``dic``
+    and the last beat's n bytes. The next /S/ goes to 4 * floor((T + 12 + dic) / 4)
+    for the /T/ position T (IEEE 802.3 46.3.1.4 DIC: IPG 9..15 bytes, average 12),
+    the new dic is (dic + n) mod 4. Returns (idle beats before the next first beat,
+    next rotation)."""
+    return (rot + q + 6) // 4 - 1, (rot + 2 + q) % 4
+
+
+class XGMAC128TX(LiteXModule):
+    """128-bit 10GBASE-R XGMII Transmitter (78.125 MHz) with pipelined CRC & framing.
+
+    Frames start on any 4-byte lane (0, 4, 8, 12) with a deficit idle count, so
+    back-to-back frames leave an IPG of 9..15 bytes averaging 12: full line rate for
+    every frame length (a 16-byte start alignment loses up to 12.5% at 64 bytes).
+
+    Pipeline stages (every stage <= 6 LUT levels):
+      Stage 0: Pad FSM (registers incoming stream, pads short frames to >= 60B) and
+               DIC schedule: idle beats after each frame and the next rotation.
       Stage 1: Full 16B CRC-32 update + tail 8B->4B CRC-32.
-      Stage 2: Tail 2B->1B CRC-32 -> registered ``fcs_q``.
-      Stage 3: XGMII preamble/payload/FCS/term/IFG assembly using registered ``fcs_q``.
+      Stage 2: Tail 2B->1B CRC-32 -> registered ``s3_fcs``.
+      Stage 3: 33-lane framing window of one beat: preamble / payload rotated to its
+               lane / FCS / term / idle, from registered one-hot lane selects.
+      Stage 4: merge with the carry word (previous window's upper half) -> XGMII.
     """
     def __init__(self):
         self.sink = stream.Endpoint(mac128_layout())
@@ -683,7 +702,7 @@ class XGMAC128TX(LiteXModule):
         self.tx_bytes = Signal(32)
 
         # ------------------------------------------------------------------
-        # Stage 0: Input register + automatic padding to >= 60 bytes + IFG gap
+        # Stage 0: Input register + automatic padding to >= 60 bytes + DIC schedule
         # ------------------------------------------------------------------
         # keep is unary (1 << n) - 1 for n in 1..16; popcount in 4-bit chunks
         # avoids a 16-input equality tree on the critical input path.
@@ -717,10 +736,37 @@ class XGMAC128TX(LiteXModule):
         need_pad_this = Signal()
         self.comb += [
             need_pad_more.eq(beat_idx < 3),
-            need_pad_this.eq((beat_idx == 3) & (keep_cnt < 12)),
+            # keep_cnt < 12; keep is unary, so that is keep[11] clear.
+            need_pad_this.eq((beat_idx == 3) & ~self.sink.keep[11]),
         ]
         eff_last_len = Signal(5)
         self.comb += eff_last_len.eq(Mux(need_pad_this, Constant(12, 5), keep_cnt))
+
+        # DIC schedule (tx_dic_schedule), in 4-byte units: ``rot`` is the payload
+        # rotation of the next frame (reset: /S/ on lane 0), ``dic`` the deficit idle
+        # count. Both advance at each last beat; ``s1_rot`` holds the frame's rotation
+        # from its first beat. q = (dic + n) // 4 counts the thresholds 4j - dic
+        # (j = 1..4) the last beat's byte count n reaches; keep is unary, so n >= k is
+        # keep[k - 1] and q needs no popcount. A padded last beat has n = 12.
+        rot = Signal(2, reset=2)
+        dic = Signal(2)
+        s1_rot = Signal(2)
+        thr = [Signal(name=f"dic_thr{j}") for j in range(4)]
+        for j in range(4):
+            self.comb += Case(dic, {d: thr[j].eq(self.sink.keep[4 * (j + 1) - d - 1]) for d in range(4)})
+        q_last = Signal(3)
+        self.comb += q_last.eq(Mux(need_pad_this, 3, (thr[0] + thr[1]) + (thr[2] + thr[3])))
+        bub_last, rot_n_last = Signal(2), Signal(2)
+        bub_pad, rot_n_pad = Signal(2), Signal(2)
+        self.comb += [
+            Case(Cat(rot, q_last), {rr | (qq << 2): [bub_last.eq(tx_dic_schedule(rr, qq)[0]),
+                                                     rot_n_last.eq(tx_dic_schedule(rr, qq)[1])]
+                                    for rr in range(4) for qq in range(5)}),
+            Case(rot, {rr: [bub_pad.eq(tx_dic_schedule(rr, 3)[0]), rot_n_pad.eq(tx_dic_schedule(rr, 3)[1])]
+                       for rr in range(4)}),
+        ]
+        dic_n_last = Signal(2)
+        self.comb += dic_n_last.eq(dic + Mux(need_pad_this, 0, keep_cnt[:2]))
 
         in_fsm = FSM(reset_state="IDLE")
         self.submodules.in_fsm = in_fsm
@@ -745,6 +791,7 @@ class XGMAC128TX(LiteXModule):
                 NextValue(s1_last, 0),
                 NextValue(s1_data, masked_data),
                 NextValue(s1_len, 16),
+                NextValue(s1_rot, rot),
                 NextValue(beat_idx, 1),
                 If(self.sink.last,
                     NextState("PAD"),
@@ -774,11 +821,15 @@ class XGMAC128TX(LiteXModule):
                 ).Else(
                     NextValue(s1_last, 1),
                     NextValue(s1_len, eff_last_len),
-                    # Reserve 1 or 2 idle bubbles after last beat for Stage 3 TAIL + IFG.
-                    # If eff_last_len in 4..7 -> 1 bubble (TAIL fits >=12B idles).
-                    # Otherwise (1..3 -> IFG; 8..16 -> TAIL + IFG) -> 2 bubbles.
-                    NextValue(gap_cnt, Mux((eff_last_len >= 4) & (eff_last_len <= 7), 1, 2)),
-                    NextState("GAP"),
+                    # 0..2 idle beats before the next frame's first beat (DIC schedule).
+                    NextValue(rot, rot_n_last),
+                    NextValue(dic, dic_n_last),
+                    NextValue(gap_cnt, bub_last),
+                    If(bub_last == 0,
+                        NextState("IDLE"),
+                    ).Else(
+                        NextState("GAP"),
+                    ),
                 ),
             ),
         )
@@ -795,7 +846,9 @@ class XGMAC128TX(LiteXModule):
             ).Else(
                 NextValue(s1_last, 1),
                 NextValue(s1_len, 12),
-                NextValue(gap_cnt, 2),  # len=12 -> TAIL + IFG = 2 bubbles
+                # n = 12 keeps dic; always >= 1 idle beat.
+                NextValue(rot, rot_n_pad),
+                NextValue(gap_cnt, bub_pad),
                 NextState("GAP"),
             ),
         )
@@ -838,9 +891,11 @@ class XGMAC128TX(LiteXModule):
         s2_data_rem64 = Signal(64)
         s2_crc_full16 = Signal(32)
         s2_err = Signal()
+        s2_rot = Signal(2)
 
         self.sync += [
             s2_valid.eq(s1_valid),
+            s2_rot.eq(s1_rot),
             s2_err.eq(s1_err),
             s2_first.eq(s1_first),
             s2_last.eq(s1_last),
@@ -875,9 +930,11 @@ class XGMAC128TX(LiteXModule):
         s2b_data_rem = Signal(32)
         s2b_crc_full16 = Signal(32)
         s2b_err = Signal()
+        s2b_rot = Signal(2)
 
         self.sync += [
             s2b_valid.eq(s2_valid),
+            s2b_rot.eq(s2_rot),
             s2b_err.eq(s2_err),
             s2b_first.eq(s2_first),
             s2b_last.eq(s2_last),
@@ -912,100 +969,179 @@ class XGMAC128TX(LiteXModule):
             s3_fcs.eq(Mux(s2b_err, crc_final, ~crc_final)),
         ]
 
-        # Stage 3 control words that depend only on the beat flags and length,
-        # registered here from the stage 2b values that s3_valid / s3_first / s3_last
-        # / s3_len are loaded from (all unconditionally, all resetting to 0), so each
-        # equals on every cycle what it replaces, a combinational function of those
-        # stage 3 registers (0 for their reset state). The last beat's lane control
-        # is a thermometer of the length (lanes from 12 + n up are control) that
-        # synthesis built as a ripple chain behind the s3_len decode into tail_c
-        # (9 LUT levels). The decode reads its own copy of the length, so the CRC
-        # tail muxes on s2b_len see no extra load.
+        # ------------------------------------------------------------------
+        # Stage 3 lane selects, registered from the stage 2b beat flags, length and
+        # rotation (own preserved copies, so the CRC tail muxes on s2b_len see no
+        # extra load). A beat's 33-lane framing window starts at lane 0 of the word
+        # it is merged into: payload byte i of the beat on lane r + i (r = 4 * rot),
+        # and on the last beat (n bytes, p = r + n) the FCS on lanes p..p+3, /T/ on
+        # lane p + 4 (lane 32 = lane 0 of the word after next, only for r=12, n=16)
+        # and idle above it. A first beat with r >= 8 also carries the preamble on
+        # lanes r - 8 .. r - 1; with r < 8 its /S/ word goes out one cycle earlier.
+        # Frames are >= 4 beats (padding), so no beat is both first and last.
+        # ------------------------------------------------------------------
         s2b_len_ctl = Signal(5)
-        s2b_len_ctl.attr.add(("syn_preserve", 1))
-        self.sync += s2b_len_ctl.eq(s2_len)
-        s3_c_lo = Signal(3)    # txc lanes 13..15 of the last beat (lanes 0..12 are data)
-        s3_c_hi = Signal(16)   # txc of the tail beat (lanes 16..31)
-        s3_tail = Signal()     # s3_valid & ~s3_first & s3_last & (s3_len > 3)
-        c_cases = {}
-        for n in range(1, 17):
-            c_val = ((1 << (32 - (12 + n))) - 1) << (12 + n)
-            c_cases[n] = [s3_c_lo.eq((c_val >> 13) & 0x7), s3_c_hi.eq((c_val >> 16) & 0xFFFF)]
-        c_cases["default"] = [s3_c_lo.eq(0), s3_c_hi.eq(0)]
+        s2b_rot_ctl = Signal(2)
+        for sig in (s2b_len_ctl, s2b_rot_ctl):
+            sig.attr.add(("syn_preserve", 1))
+        self.sync += [s2b_len_ctl.eq(s2_len), s2b_rot_ctl.eq(s2_rot)]
+        p_ctl = Signal(6)
+        self.comb += p_ctl.eq(Cat(Constant(0, 2), s2b_rot_ctl) + s2b_len_ctl)
+
+        s3_fat = Signal(29)    # FCS byte 0 on lane l
+        s3_tat = Signal(33)    # /T/ on lane l
+        s3_iat = Signal(32)    # idle on lane l
+        s3_pre0 = Signal()     # first beat, r = 8: preamble on lanes 0..7
+        s3_pre4 = Signal()     # first beat, r = 12: preamble on lanes 4..11
         self.sync += [
-            Case(s2b_len_ctl, c_cases),
-            # len > 3 for the 5-bit length is any of bits 2..4 (an OR, not a compare)
-            s3_tail.eq(s2b_valid & ~s2b_first & s2b_last
-                       & (s2b_len_ctl[2] | s2b_len_ctl[3] | s2b_len_ctl[4])),
+            *[s3_fat[l].eq(s2b_last & (p_ctl == l)) for l in range(29)],
+            *[s3_tat[l].eq(s2b_last & (p_ctl + 4 == l)) for l in range(33)],
+            *[s3_iat[l].eq(s2b_last & (p_ctl + 4 < l)) for l in range(32)],
+            s3_pre0.eq(s2b_first & (s2b_rot_ctl == 2)),
+            s3_pre4.eq(s2b_first & (s2b_rot_ctl == 3)),
+        ]
+        # Rotation one-hot, one preserved copy per 4 window lanes (each copy feeds
+        # <= 32 data bits instead of one flop fanning out to all 256).
+        s3_rsel = []
+        for g in range(8):
+            rs = Signal(4, name=f"s3_rsel{g}")
+            rs.attr.add(("syn_preserve", 1))
+            self.sync += [rs[rr].eq(s2b_rot_ctl == rr) for rr in range(4)]
+            s3_rsel.append(rs)
+
+        preamble = [XGMII_START] + [ETH_PREAMBLE] * 6 + [ETH_SFD]
+        win_d = []
+        win_c = []
+        for l in range(33):
+            terms = []
+            for rr in range(4):
+                i = l - 4 * rr
+                if 0 <= i < 16 and l < 32:
+                    terms.append(Replicate(s3_rsel[l // 4][rr], 8) & s3_data[8 * i:8 * (i + 1)])
+            for k in range(4):
+                if 0 <= l - k < 29:
+                    terms.append(Replicate(s3_fat[l - k], 8) & s3_fcs[8 * k:8 * (k + 1)])
+            terms.append(Replicate(s3_tat[l], 8) & XGMII_TERM)
+            ctl = [s3_tat[l]]
+            if l < 32:
+                terms.append(Replicate(s3_iat[l], 8) & XGMII_IDLE)
+                ctl.append(s3_iat[l])
+            if l < 8:
+                terms.append(Replicate(s3_pre0, 8) & preamble[l])
+            if 4 <= l < 12:
+                terms.append(Replicate(s3_pre4, 8) & preamble[l - 4])
+            if l == 0:
+                ctl.append(s3_pre0)
+            if l == 4:
+                ctl.append(s3_pre4)
+            win_d.append(reduce(or_, terms))
+            win_c.append(reduce(or_, ctl))
+
+        # Window registers. Lanes outside the frame are don't-care (stage 4 takes
+        # them from the carry word or overwrites them), so they load every cycle
+        # with no CE and no reset.
+        f_lo_d = Signal(128, reset_less=True)
+        f_lo_c = Signal(16, reset_less=True)
+        f_hi_d = Signal(128, reset_less=True)
+        f_hi_c = Signal(16, reset_less=True)
+        f_tovf = Signal()
+        self.sync += [
+            f_lo_d.eq(Cat(*win_d[:16])),
+            f_lo_c.eq(Cat(*win_c[:16])),
+            f_hi_d.eq(Cat(*win_d[16:32])),
+            f_hi_c.eq(Cat(*win_c[16:32])),
+            f_tovf.eq(s3_tat[32]),
+        ]
+
+        # Stage 4 merge selects, per 4-lane group g, registered here:
+        #  - window beat: group from the carry word below the frame's first new lane
+        #    b (r, or r - 8 for a first beat with r >= 8), from the window above;
+        #  - /S/ word (next stage 3 beat is a first beat with r < 8, /S/ on lane
+        #    o = r + 8): carry below o, preamble from o (o = 12: the rest of the
+        #    preamble goes into the carry word);
+        #  - otherwise the carry word (frame tail / idle).
+        # The schedule guarantees the carry word holds only idle at and above b / o.
+        s3_rot = Signal(2)
+        self.sync += s3_rot.eq(s2b_rot)
+        b_q = Signal(2)
+        self.comb += b_q.eq(Mux(s3_first & s3_rot[1], s3_rot - 2, s3_rot))
+        sword = Signal()
+        self.comb += sword.eq(s2b_valid & s2b_first & ~s2b_rot[1])
+        o_q = Signal(2)
+        self.comb += o_q.eq(Cat(s2b_rot[0], 1))     # o = 8 (2) or 12 (3)
+        m_pb = Signal(4, reset=0xF)     # out of reset: the (idle) carry word
+        m_f = Signal(4)
+        m_pre = Signal(4)
+        m_o12 = Signal()
+        # carry <- window upper half; one preserved copy per 4-lane group (36 loads)
+        m_pbn_f = [Signal(name=f"m_pbn_f{g}") for g in range(4)]
+        for sig in m_pbn_f:
+            sig.attr.add(("syn_preserve", 1))
+        m_pbn_pre = Signal()    # carry <- preamble tail (o = 12)
+        self.sync += [
+            *[m_pb[g].eq(Mux(s3_valid, g < b_q, ~sword | (g < o_q))) for g in range(4)],
+            *[m_f[g].eq(s3_valid & (g >= b_q)) for g in range(4)],
+            *[m_pre[g].eq(~s3_valid & sword & (g >= o_q)) for g in range(4)],
+            m_o12.eq(s2b_rot[0]),
+            *[sig.eq(s3_valid) for sig in m_pbn_f],
+            m_pbn_pre.eq(~s3_valid & sword & s2b_rot[0]),
         ]
 
         # ------------------------------------------------------------------
-        # Stage 3: Pure XGMII framing & tail assembly using registered s3_fcs
+        # Stage 4: XGMII word = carry word merged with the window / preamble.
         # ------------------------------------------------------------------
-        rem_d = Signal(64)
-        tail_pending = Signal()
-        # Read only while tail_pending, which is set exactly in the cycle after they
-        # were loaded under the same condition; so they load every cycle instead,
-        # with no CE and no reset (unobservable otherwise).
-        tail_d = Signal(128, reset_less=True)
-        tail_c = Signal(16, reset_less=True)
-
-        # The framing mux selects on the length in 32-bit slices, each slice from its
-        # own preserved copy of s3_len (loaded with it from s2b_len), so no single
-        # length flop fans out to all 256 mux bits ahead of tail_d / txd.
-        comb_d = Signal(256)
-        frames = {}
-        for n in range(1, 17):
-            n_idle = 32 - (13 + n)
-            d_parts = [rem_d, s3_data[:8 * n], s3_fcs, Constant(XGMII_TERM, 8)]
-            if n_idle > 0:
-                d_parts.append(Constant(int.from_bytes(bytes([XGMII_IDLE] * n_idle), "little"), 8 * n_idle))
-            frames[n] = Cat(*d_parts)
-        for k in range(8):
-            len_k = Signal(5, name=f"s3_len_mux{k}")
-            len_k.attr.add(("syn_preserve", 1))
-            self.sync += len_k.eq(s2b_len)
-            self.comb += Case(len_k, {n: comb_d[32 * k:32 * (k + 1)].eq(frames[n][32 * k:32 * (k + 1)])
-                                      for n in range(1, 17)})
-
-        preamble_d = Constant(0xD5555555555555FB, 64)
-        preamble_c = Constant(0x01, 8)
-        idle_128d = Constant(0x07070707070707070707070707070707, 128)
-        idle_16c = Constant(0xFFFF, 16)
+        pb_d = Signal(128, reset=0x07070707070707070707070707070707)
+        pb_c = Signal(16, reset=0xFFFF)
+        pb_tovf = Signal()
+        # Preamble lanes of an /S/ word: o = 8 -> lanes 8..15, o = 12 -> lanes 12..15.
+        pre_d = [None] * 16
+        pre_c = [None] * 16
+        for l in range(8, 16):
+            if l < 12:
+                pre_d[l], pre_c[l] = Constant(preamble[l - 8], 8), Constant(int(l == 8), 1)
+            else:
+                pre_d[l] = Mux(m_o12, Constant(preamble[l - 12], 8), Constant(preamble[l - 8], 8))
+                pre_c[l] = m_o12 if l == 12 else Constant(0, 1)
+        out_d = []
+        out_c = []
+        for l in range(16):
+            g = l // 4
+            dt = [Replicate(m_pb[g], 8) & pb_d[8 * l:8 * (l + 1)],
+                  Replicate(m_f[g], 8) & f_lo_d[8 * l:8 * (l + 1)]]
+            ct = [m_pb[g] & pb_c[l], m_f[g] & f_lo_c[l]]
+            if pre_d[l] is not None:
+                dt.append(Replicate(m_pre[g], 8) & pre_d[l])
+                ct.append(m_pre[g] & pre_c[l])
+            out_d.append(reduce(or_, dt))
+            out_c.append(reduce(or_, ct))
+        # Carry word for the next cycle.
+        pbn_d = []
+        pbn_c = []
+        for l in range(16):
+            if l < 4:
+                tail = Mux(pb_tovf, Constant(XGMII_TERM, 8), Constant(XGMII_IDLE, 8)) if l == 0 \
+                    else Constant(XGMII_IDLE, 8)
+                rest = Mux(m_pbn_pre, Constant(preamble[l + 4], 8), tail)
+                rest_c = ~m_pbn_pre
+            else:
+                rest, rest_c = Constant(XGMII_IDLE, 8), Constant(1, 1)
+            pbn_d.append(Mux(m_pbn_f[l // 4], f_hi_d[8 * l:8 * (l + 1)], rest))
+            pbn_c.append(Mux(m_pbn_f[l // 4], f_hi_c[l], rest_c))
+        self.sync += [
+            self.txd.eq(Cat(*out_d)),
+            self.txc.eq(Cat(*out_c)),
+            pb_d.eq(Cat(*pbn_d)),
+            pb_c.eq(Cat(*pbn_c)),
+            pb_tovf.eq(m_pbn_f[0] & f_tovf),
+        ]
 
         # The byte counter adds a registered increment (one cycle late) so the
-        # 32-bit adder is not chained behind the s3_len framing decode.
+        # 32-bit adder is not chained behind the length decode.
         tx_bytes_inc = Signal(5)
-        self.sync += self.tx_bytes.eq(self.tx_bytes + tx_bytes_inc)
         self.sync += [
-            tail_pending.eq(~tail_pending & s3_tail),
-            tail_d.eq(comb_d[128:256]),
-            tail_c.eq(s3_c_hi),
-            tx_bytes_inc.eq(0),
-            If(tail_pending,
-                self.txd.eq(tail_d),
-                self.txc.eq(tail_c),
-            ).Elif(s3_valid,
-                If(s3_first,
-                    self.txd.eq(Cat(preamble_d, s3_data[:64])),
-                    self.txc.eq(Cat(preamble_c, Constant(0, 8))),
-                    rem_d.eq(s3_data[64:128]),
-                    tx_bytes_inc.eq(16),
-                ).Elif(~s3_last,
-                    self.txd.eq(Cat(rem_d, s3_data[:64])),
-                    self.txc.eq(0),
-                    rem_d.eq(s3_data[64:128]),
-                    tx_bytes_inc.eq(16),
-                ).Else(
-                    self.txd.eq(comb_d[:128]),
-                    self.txc.eq(Cat(Constant(0, 13), s3_c_lo)),
-                    self.tx_frames.eq(self.tx_frames + 1),
-                    tx_bytes_inc.eq(s3_len + 4),
-                ),
-            ).Else(
-                self.txd.eq(idle_128d),
-                self.txc.eq(idle_16c),
-            ),
+            self.tx_bytes.eq(self.tx_bytes + tx_bytes_inc),
+            tx_bytes_inc.eq(Mux(s3_valid, Mux(s3_last, s3_len + 4, 16), 0)),
+            If(s3_valid & s3_last, self.tx_frames.eq(self.tx_frames + 1)),
         ]
 
 
@@ -1123,9 +1259,9 @@ class XGMAC128RxFrameFIFO(LiteXModule):
 class XGMAC128TxFrameFIFO(LiteXModule):
     """Frame-level store-and-forward FIFO in front of XGMAC128TX.
 
-    XGMII has no way to pause inside a frame: XGMAC128TX emits idle on any
-    mid-frame ``valid`` bubble, which the link partner sees as a truncated
-    (fragment/CRC-error) frame. A frame is therefore released only once its last
+    XGMII has no way to pause inside a frame: a mid-frame ``valid`` bubble makes
+    XGMAC128TX send a corrupt frame (the bubble beat goes out inside the frame,
+    which the link partner drops on the FCS). A frame is therefore released only once its last
     beat is in the FIFO, so the MAC always reads it back-to-back. Frames longer
     than ``depth - 8`` beats (never produced by this design) fall back to
     cut-through instead of deadlocking.
@@ -1198,8 +1334,19 @@ class Mac128AsyncFrameStore(LiteXModule):
     The write side advances a *committed* pointer at a frame's last beat (or when
     ``commit`` is pulsed); only the committed pointer crosses to the read side, so
     the reader sees a frame once all of it is stored and then reads it back to back
-    at its own clock, whichever side is faster. Pointers cross as Gray codes through
-    two-flop synchronizers (one bit changes per step).
+    at its own clock, whichever side is faster.
+
+    The committed pointer jumps by a whole frame, so it cannot cross as a Gray code:
+    several bits change at once and a synchronizer can capture a mix of old and new
+    bits for a cycle. The reader stops while its read pointer equals the committed
+    one, so a mixed value that happened to equal it stalled the read for a cycle
+    inside a frame (seen on the board as a 16-byte hole near the frame end, an FCS
+    error at the link partner). It therefore crosses as a held bus with a toggle
+    handshake: the write side loads ``com_x`` and toggles ``com_req`` only after the
+    previous value was acknowledged, the read side samples ``com_x`` once the
+    synchronized toggle arrives (``com_x`` has then been stable for the synchronizer
+    delay) and returns the toggle. Frames committed while a transfer is in flight go
+    with the next one. The read pointer still crosses as a Gray code (it moves by one).
 
     The write side has no backpressure of its own: ``sink.ready`` is 1 and the owner
     must keep ``sink.valid`` low when ``level_w`` says the store is full. ``level_w``
@@ -1229,7 +1376,12 @@ class Mac128AsyncFrameStore(LiteXModule):
         nb_m1 = Signal(4)
         wr = Signal(aw + 1)
         com = Signal(aw + 1)
-        com_g = Signal(aw + 1)
+        com_x = Signal(aw + 1)          # wdomain: held while a transfer is in flight
+        com_req = Signal()              # wdomain toggle
+        com_ack = Signal()              # rdomain toggle
+        com_ack_w = Signal()
+        self.specials += MultiReg(com_ack, com_ack_w, wdomain)
+        self._com_x, self._com_req, self._com_ack, self._com_ack_w = com_x, com_req, com_ack, com_ack_w
         rd_g_w = Signal(aw + 1)
         self.specials += MultiReg(rd_g_w_src := Signal(aw + 1), rd_g_w, wdomain)
         rd_w = _gray2bin(self, rd_g_w)
@@ -1265,13 +1417,16 @@ class Mac128AsyncFrameStore(LiteXModule):
                 If(self.commit, com.eq(wr)),
                 self.level_w.eq(lvl_0),
             ),
-            com_g.eq(_bin2gray(com)),
+            If((com_req == com_ack_w) & (com_x != com),
+                com_x.eq(com),
+                com_req.eq(~com_req),
+            ),
         ]
 
         # Read side
-        com_g_r = Signal(aw + 1)
-        self.specials += MultiReg(com_g, com_g_r, rdomain)
-        com_r_c = _gray2bin(self, com_g_r)
+        com_req_r = Signal()
+        self.specials += MultiReg(com_req, com_req_r, rdomain)
+        self._com_req_r = com_req_r
         com_r = Signal(aw + 1)
         rd = Signal(aw + 1)
         ov = Signal()
@@ -1289,7 +1444,10 @@ class Mac128AsyncFrameStore(LiteXModule):
             rp.re.eq(adv),
         ]
         sync_r += [
-            com_r.eq(com_r_c),
+            If(com_req_r != com_ack,
+                com_r.eq(com_x),
+                com_ack.eq(com_req_r),
+            ),
             If(adv,
                 rd.eq(rd_p1),
                 rd_p1.eq(rd_p1 + 1),

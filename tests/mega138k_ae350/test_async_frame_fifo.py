@@ -16,8 +16,12 @@ def _frames(lengths):
     return [[(k << 16) | i for i in range(n)] for k, n in enumerate(lengths)]
 
 
-def _run(dut, wdomain, rdomain, frames, wper, rper, *, w_bubble=None, r_stall=None,
-         nonstall=False, ifg=2, tail=1500):
+def _run(dut, wdomain, rdomain, frames, wper, rper, **kw):
+    return _run_with(dut, wdomain, rdomain, frames, wper, rper, **kw)
+
+
+def _run_with(dut, wdomain, rdomain, frames, wper, rper, *, w_bubble=None, r_stall=None,
+              nonstall=False, ifg=2, tail=1500, extra=None):
     """Write ``frames`` in ``wdomain``; read in ``rdomain``. Returns
     (frames read [(beats, error)], number of mid-frame read gaps)."""
     out, gaps = [], [0]
@@ -62,8 +66,10 @@ def _run(dut, wdomain, rdomain, frames, wper, rper, *, w_bubble=None, r_stall=No
             elif cur and not stall:
                 gaps[0] += 1
 
-    run_simulation(dut, {wdomain: [writer()], rdomain: [reader()]},
-                   clocks={wdomain: wper, rdomain: rper})
+    gens = {wdomain: [writer()], rdomain: [reader()]}
+    for dom, g in (extra or {}).items():
+        gens[dom] += g
+    run_simulation(dut, gens, clocks={wdomain: wper, rdomain: rper})
     return out, gaps[0]
 
 
@@ -159,6 +165,49 @@ class TestAsyncFrameFIFO(unittest.TestCase):
                                      depth=FRAME_FIFO_BEATS, reserve=RX_RESERVE_BEATS)
         self.assertEqual(got, [(f, 0) for f in frames])
         self.assertEqual(gaps, 0)
+
+    def test_commit_pointer_crosses_as_held_bus(self):
+        """The committed pointer jumps by a whole frame, so it must not cross as a Gray
+        code (a synchronizer can catch a mix of old and new bits; on the board that
+        stalled the MAC read inside a frame). It crosses as a bus held for a toggle
+        handshake: it never changes while a transfer is in flight, and the read side
+        only samples it after it has been stable for a read-clock cycle."""
+        lengths = [95, 4, 95, 95, 5, 60, 95, 4, 4, 4, 95, 1, 95]
+        frames = _frames(lengths)
+        for wper, rper in ((59, 64), (64, 59)):
+            dut = XGMAC128TxFrameFIFOAsync(depth=256, wdomain='rtr', rdomain='eth_xgmac')
+            st = dut.store
+            errs = []
+            hist = []
+
+            @passive
+            def wmon():
+                prev = None
+                while True:
+                    x, req, ackw = (yield st._com_x), (yield st._com_req), (yield st._com_ack_w)
+                    if prev is not None and prev[1] != prev[2] and x != prev[0]:
+                        errs.append(f'com_x changed in flight {prev[0]} -> {x}')
+                    prev = (x, req, ackw)
+                    yield
+
+            @passive
+            def rmon():
+                last = None
+                while True:
+                    x, req_r, ack = (yield st._com_x), (yield st._com_req_r), (yield st._com_ack)
+                    if req_r != ack:
+                        hist.append(x)
+                        if last != x:
+                            errs.append(f'sampled com_x {x} not stable (was {last})')
+                    last = x
+                    yield
+
+            got, gaps = _run_with(dut, 'rtr', 'eth_xgmac', frames, wper, rper,
+                                  extra={'rtr': [wmon()], 'eth_xgmac': [rmon()]})
+            self.assertEqual([g for g, _ in got], frames)
+            self.assertEqual(gaps, 0)
+            self.assertEqual(errs, [])
+            self.assertGreater(len(hist), 3)
 
 
 if __name__ == '__main__':

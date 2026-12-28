@@ -656,5 +656,115 @@ class TestXGMAC128ShortIPG(unittest.TestCase):
                 self.assertEqual((data, err), (want, 0), f"IPG {ipg}: frame {idx}")
 
 
+def _decode_tx_stream(words):
+    """Parse raw XGMII (data, ctrl) 128-bit words into [(s_pos, t_pos, frame)] (frame
+    without FCS), asserting the framing: /S/ on a 4-byte lane, exact preamble, valid
+    FCS, only idle between /T/ and the next /S/."""
+    seq = []
+    for d, c in words:
+        for i in range(16):
+            seq.append(((d >> (8 * i)) & 0xFF, (c >> i) & 1))
+    out = []
+    pos = 0
+    while pos < len(seq):
+        b, c = seq[pos]
+        if c and b == XGMII_IDLE:
+            pos += 1
+            continue
+        assert c and b == XGMII_START, f"byte {pos}: {b:#x}/{c} outside a frame"
+        assert pos % 4 == 0, f"/S/ at byte {pos} not 4-byte aligned"
+        pre = seq[pos + 1:pos + 8]
+        assert pre == [(ETH_PREAMBLE, 0)] * 6 + [(ETH_SFD, 0)], f"preamble at {pos}"
+        end = pos + 8
+        while seq[end][1] == 0:
+            end += 1
+        assert seq[end] == (XGMII_TERM, 1), f"frame at {pos} ends with {seq[end]}"
+        body = bytes(x for x, _ in seq[pos + 8:end])
+        assert zlib.crc32(body[:-4]).to_bytes(4, "little") == body[-4:], f"FCS of frame at {pos}"
+        out.append((pos, end, body[:-4]))
+        pos = end + 1
+    return out
+
+
+class TestXGMAC128TxDIC(unittest.TestCase):
+    """XGMAC128TX: 4-byte /S/ alignment with a deficit idle count (line rate)."""
+
+    def _run(self, frames, gap_after=None):
+        """Drive frames into XGMAC128TX (``gap_after[k]`` source idle cycles after
+        frame k, default back to back) and return the decoded XGMII frames."""
+        from gateware.machines.mega138k_ae350.peripherals.xgmac128 import XGMAC128TX
+        dut = XGMAC128TX()
+        words = []
+        done = []
+
+        def src():
+            yield
+            for k, f in enumerate(frames):
+                for off in range(0, len(f), 16):
+                    chunk = f[off:off + 16]
+                    yield dut.sink.valid.eq(1)
+                    yield dut.sink.data.eq(int.from_bytes(chunk, "little"))
+                    yield dut.sink.keep.eq((1 << len(chunk)) - 1)
+                    yield dut.sink.last.eq(int(off + 16 >= len(f)))
+                    yield
+                    while not (yield dut.sink.ready):
+                        yield
+                yield dut.sink.valid.eq(0)
+                for _ in range(gap_after[k] if gap_after else 0):
+                    yield
+            yield dut.sink.valid.eq(0)
+            for _ in range(16):
+                yield
+            done.append(1)
+
+        @passive
+        def mon():
+            while True:
+                words.append(((yield dut.txd), (yield dut.txc)))
+                yield
+
+        run_simulation(dut, [src(), mon()])
+        self.assertTrue(done)
+        return _decode_tx_stream(words)
+
+    @staticmethod
+    def _dic_positions(frames):
+        """Reference /S/ positions of back-to-back frames relative to the first."""
+        pos, dic, ref = 0, 0, []
+        for f in frames:
+            ref.append(pos)
+            t = pos + 8 + max(len(f), 60) + 4
+            pos, dic = 4 * ((t + 12 + dic) // 4), (t + 12 + dic) % 4
+        return ref
+
+    def test_back_to_back_dic_line_rate(self):
+        """Every last-beat length, padding and rotation combination: frames leave
+        intact, /S/ positions follow the DIC exactly (IPG 9..15, mean 12)."""
+        lengths = []
+        for rep in range(4):
+            lengths += [60 + ((n * 7 + rep * 5) % 64) for n in range(64)]
+        lengths += [14, 33, 59, 1514, 61, 9014, 62, 1515, 63, 1516, 64, 1517, 65]
+        frames = [_make_frame(n, (n * 3 + i) & 0xFF) for i, n in enumerate(lengths)]
+        got = self._run(frames)
+        self.assertEqual([g[2] for g in got], [f + bytes(max(0, 60 - len(f))) for f in frames])
+        s0 = got[0][0]
+        self.assertEqual([g[0] - s0 for g in got], self._dic_positions(frames))
+        gaps = [b[0] - a[1] for a, b in zip(got, got[1:])]
+        self.assertGreaterEqual(min(gaps), 9)
+        self.assertLessEqual(max(gaps), 15)
+        self.assertAlmostEqual(sum(gaps) / len(gaps), 12, delta=3 / len(gaps))
+
+    def test_source_gaps_keep_min_ipg(self):
+        """Idle source cycles between frames only stretch the gap; frames stay intact
+        and no IPG drops below 9."""
+        lengths = [60 + ((n * 11) % 70) for n in range(48)] + [1514, 60, 9014, 61]
+        frames = [_make_frame(n, (n + 7 * i) & 0xFF) for i, n in enumerate(lengths)]
+        gap_after = [(i * 5) % 4 for i in range(len(frames))]
+        got = self._run(frames, gap_after)
+        self.assertEqual([g[2] for g in got], frames)
+        gaps = [b[0] - a[1] for a, b in zip(got, got[1:])]
+        self.assertGreaterEqual(min(gaps), 9)
+
+
 if __name__ == "__main__":
     unittest.main()
