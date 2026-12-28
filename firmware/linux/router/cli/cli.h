@@ -104,6 +104,10 @@ void op_complete(const struct strv *words, const char *partial, struct strv *can
 void phys_names(struct strv *out);
 void ifl_names(const struct node *conf, struct strv *out);
 
+/* ---- optics.c: SFP+ module EEPROM/diagnostics through ethtool -m (SFF-8472) ---- */
+int optics_show(FILE *out, const char *ifname);			/* show interfaces diagnostics optics */
+int optics_inventory(const char *ifname, char *buf, size_t n);	/* one-line module description */
+
 /* ---- edit.c ---- */
 typedef void (*complete_fn)(const char *line, size_t cursor, struct strv *cands, struct strv *helps,
 			    char **common);

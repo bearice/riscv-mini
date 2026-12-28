@@ -69,7 +69,7 @@ class RouterCliTest(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.binary = Path(cls.tmp.name) / 'cli'
         subprocess.run(['cc', '-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-DCLI_NO_CRYPT',
-                        '-o', str(cls.binary), *sorted(str(p) for p in SRC.glob('*.c'))], check=True)
+                        '-o', str(cls.binary), *sorted(str(p) for p in SRC.glob('*.c')), '-lm'], check=True)
 
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()

@@ -46,6 +46,7 @@
 #include <linux/etherdevice.h>
 #include <linux/ethtool.h>
 #include <linux/hashtable.h>
+#include <linux/i2c.h>
 #include <linux/if_vlan.h>
 #include <linux/inetdevice.h>
 #include <linux/interrupt.h>
@@ -223,6 +224,7 @@ struct rtr_port {
 	bool up;
 	bool force_punt;	/* an upper needs unicast for other MACs */
 	bool l3_offload;	/* ethtool private flag */
+	struct device_node *sfp_i2c;	/* module EEPROM bus, or NULL */
 };
 
 enum { FAM4, FAM6, N_FAM };
@@ -2949,6 +2951,95 @@ static void rtr_get_drvinfo(struct net_device *ndev, struct ethtool_drvinfo *inf
 	info->n_priv_flags = ARRAY_SIZE(rtr_priv_flags);
 }
 
+/* ------------------------------------------------------------ SFP module */
+
+/*
+ * SFF-8472 module memory on the cage's TWI branch (riscv-mini,sfp-i2c): the
+ * A0h ID EEPROM at 0x50 and the A2h diagnostics at 0x51. There is no module
+ * presence pin; an empty cage NACKs (-ENXIO).
+ */
+#define SFP_I2C_A0		0x50
+#define SFP_I2C_A2		0x51
+#define SFP_DIAGMON		92
+#define SFP_DIAGMON_ADDRMODE	BIT(2)	/* A2h needs an address change: not A2 */
+#define SFP_SFF8472_COMPLIANCE	94
+/* Bytes per read: some modules misbehave on longer ones (as drivers/net/phy/sfp.c). */
+#define SFP_READ_CHUNK		16u
+
+static int rtr_sfp_read(struct rtr_port *p, bool a2, unsigned int offset, u8 *buf, unsigned int len)
+{
+	u16 addr = a2 ? SFP_I2C_A2 : SFP_I2C_A0;
+	struct i2c_adapter *adap;
+	int ret = 0;
+
+	if (!p->sfp_i2c)
+		return -EOPNOTSUPP;
+	adap = of_get_i2c_adapter_by_node(p->sfp_i2c);
+	if (!adap)
+		return -ENODEV;
+	while (len) {
+		unsigned int n = min_t(unsigned int, len, SFP_READ_CHUNK);
+		u8 pointer = offset;
+		struct i2c_msg msgs[2] = {
+			{ .addr = addr, .len = 1, .buf = &pointer },
+			{ .addr = addr, .flags = I2C_M_RD, .len = n, .buf = buf },
+		};
+
+		ret = i2c_transfer(adap, msgs, ARRAY_SIZE(msgs));
+		if (ret != ARRAY_SIZE(msgs)) {
+			ret = ret < 0 ? ret : -EIO;
+			break;
+		}
+		ret = 0;
+		offset += n;
+		buf += n;
+		len -= n;
+	}
+	i2c_put_adapter(adap);
+	return ret;
+}
+
+static int rtr_get_module_info(struct net_device *ndev, struct ethtool_modinfo *modinfo)
+{
+	struct rtr_port *p = netdev_priv(ndev);
+	u8 ext[3];	/* diagnostic monitoring type .. SFF-8472 compliance */
+	int ret;
+
+	ret = rtr_sfp_read(p, false, SFP_DIAGMON, ext, sizeof(ext));
+	if (ret)
+		return ret;
+	if (ext[SFP_SFF8472_COMPLIANCE - SFP_DIAGMON] && !(ext[0] & SFP_DIAGMON_ADDRMODE)) {
+		modinfo->type = ETH_MODULE_SFF_8472;
+		modinfo->eeprom_len = ETH_MODULE_SFF_8472_LEN;
+	} else {
+		modinfo->type = ETH_MODULE_SFF_8079;
+		modinfo->eeprom_len = ETH_MODULE_SFF_8079_LEN;
+	}
+	return 0;
+}
+
+/* Offsets 0-255 are A0h, 256-511 A2h. */
+static int rtr_get_module_eeprom(struct net_device *ndev, struct ethtool_eeprom *ee, u8 *data)
+{
+	struct rtr_port *p = netdev_priv(ndev);
+	unsigned int first = ee->offset, last = ee->offset + ee->len, n;
+	int ret;
+
+	if (!ee->len || last > ETH_MODULE_SFF_8472_LEN)
+		return -EINVAL;
+	if (first < ETH_MODULE_SFF_8079_LEN) {
+		n = min_t(unsigned int, last, ETH_MODULE_SFF_8079_LEN) - first;
+		ret = rtr_sfp_read(p, false, first, data, n);
+		if (ret)
+			return ret;
+		first += n;
+		data += n;
+	}
+	if (first < last)
+		return rtr_sfp_read(p, true, first - ETH_MODULE_SFF_8079_LEN, data, last - first);
+	return 0;
+}
+
 static const struct ethtool_ops rtr_ethtool_ops = {
 	.get_drvinfo		= rtr_get_drvinfo,
 	.get_link		= ethtool_op_get_link,
@@ -2958,6 +3049,8 @@ static const struct ethtool_ops rtr_ethtool_ops = {
 	.get_ethtool_stats	= rtr_get_ethtool_stats,
 	.get_priv_flags		= rtr_get_priv_flags,
 	.set_priv_flags		= rtr_set_priv_flags,
+	.get_module_info	= rtr_get_module_info,
+	.get_module_eeprom	= rtr_get_module_eeprom,
 };
 
 /* ---------------------------------------------------------------- netdev */
@@ -3131,10 +3224,16 @@ static int rtr_alloc_rings(struct rtr *r)
 	return 0;
 }
 
+static void rtr_put_node(void *np)
+{
+	of_node_put(np);
+}
+
 static int rtr_add_port(struct rtr *r, unsigned int index)
 {
 	struct net_device *ndev;
 	struct rtr_port *p;
+	int ret;
 
 	ndev = devm_alloc_etherdev(r->dev, sizeof(*p));
 	if (!ndev)
@@ -3152,6 +3251,13 @@ static int rtr_add_port(struct rtr *r, unsigned int index)
 	/* Leave room for one 802.1Q tag on VLAN subinterfaces. */
 	ndev->max_mtu = MAX_FRAME - ETH_HLEN - VLAN_HLEN;
 	eth_hw_addr_set(ndev, r->station_mac);
+	/* Resolved to an adapter per access: the router never waits for I2C. */
+	p->sfp_i2c = of_parse_phandle(r->dev->of_node, "riscv-mini,sfp-i2c", index);
+	if (p->sfp_i2c) {
+		ret = devm_add_action_or_reset(r->dev, rtr_put_node, p->sfp_i2c);
+		if (ret)
+			return ret;
+	}
 	r->ports[index] = p;
 	return 0;
 }

@@ -384,6 +384,28 @@ static int cmd_show_interfaces(struct ctx *c)
 	return 0;
 }
 
+static int cmd_optics(struct ctx *c)
+{
+	struct strv names = { 0 };
+	int shown = 0;
+
+	phys_names(&names);
+	for (int i = 0; i < names.n; i++) {
+		size_t len = strlen(names.v[i]);
+
+		/* every port by default; xe0 and its units (xe0.30) select one */
+		if (c->pos ? strncmp(c->pos, names.v[i], len) || (c->pos[len] && c->pos[len] != '.')
+			   : strncmp(names.v[i], "xe", 2))
+			continue;
+		optics_show(c->out, names.v[i]);
+		shown++;
+	}
+	if (c->pos && !shown)
+		fprintf(c->out, "error: device %s not found\n", c->pos);
+	sv_free(&names);
+	return 0;
+}
+
 /* ------------------------------------------------------------------ routes */
 
 static const char *table_name(const struct node *conf, const struct links *l, unsigned table, int fam,
@@ -1101,6 +1123,14 @@ static int cmd_hardware(struct ctx *c)
 
 		if (d)
 			fprintf(c->out, "%-20s%-20s%s\n", l.v[i].name, l.v[i].has_mac ? mac_str(l.v[i].mac, mac) : "", d);
+		if (d && !strncmp(l.v[i].name, "xe", 2)) {
+			char xcvr[160], item[24];
+
+			snprintf(item, sizeof(item), "  Xcvr %s", l.v[i].name + 2);
+			if (optics_inventory(l.v[i].name, xcvr, sizeof(xcvr)))
+				snprintf(xcvr, sizeof(xcvr), "not present");
+			fprintf(c->out, "%-20s%-20s%s\n", item, "", xcvr);
+		}
 	}
 	links_free(&l);
 	free(model);
@@ -1394,6 +1424,8 @@ static const struct opcmd cmds[] = {
 	{ "show chassis hardware", "Show installed hardware components", NULL, 0, NULL, cmd_hardware },
 	{ "show configuration", "Show current configuration", "<path>", P_REST, NULL, cmd_show_config },
 	{ "show interfaces", "Show interface information", "<interface-name>", P_IFACE, o_ifs, cmd_show_interfaces },
+	{ "show interfaces diagnostics", "Show interface diagnostics information", NULL, 0, NULL, NULL },
+	{ "show interfaces diagnostics optics", "Show SFP+ transceiver optical diagnostics", "<interface-name>", P_IFACE, NULL, cmd_optics },
 	{ "show ipv6", "Show IP version 6 information", NULL, 0, NULL, NULL },
 	{ "show ipv6 neighbors", "Show IPv6 neighbor cache", "<address>", P_DEST, o_arp, cmd_nd },
 	{ "show log", "Show contents of log files", NULL, 0, NULL, NULL },

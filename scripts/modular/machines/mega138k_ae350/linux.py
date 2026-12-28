@@ -48,6 +48,7 @@ def build(store, run, args, dry):
     recipe = {str(p.relative_to(store.root)):file_hash(p) for p in
               [port/'init.c', port/'riscv_mini_ae350_audio.c', port/'riscv_mini_ae350_sd.c',
                port/'riscv_mini_ae350_eth.c', port/'riscv_mini_ae350_router.c', port/'riscv_mini_ae350_sysctl.c',
+               port/'riscv_mini_ae350_i2c.c',
                port/'riscv_mini_ae350_router_lpm.h',
                port/'riscv_mini_ae350_fb.c',
                port/'riscv_mini_ae350_regs.h', port/'ae350_gfx3d_uapi.h',

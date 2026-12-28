@@ -388,6 +388,7 @@ C 驱动使用同一份常量，并用这个模型做交叉测试：随机路由
 | `ip route` / `ip -6 route` | 每条路由的 `offload`/`trap` 标志 |
 | `ethtool -S xe0` / `xe1` | 端口计数（收帧、缓冲丢弃、错误丢弃、策略丢弃）、按原因分类的上送计数、隧道队列/引擎丢弃、RouterDMA 计数 |
 | debugfs `ae350-router/` | `state`：VIF、LPM、nexthop、隧道、路由记录的影子表；LPM 各级装载率、stash/TCAM 占用、cuckoo 搬移和插入失败计数；长度级；abort 状态与原因；硬件端口模式、隧道丢弃计数、fence 计数、按原因分类的上送计数。`control`：写 `reload` 触发重新全量装载 |
+| `ethtool -m xe0` / `xe1`；CLI `show interfaces diagnostics optics` | 光模块的 A0h/A2h（SFF-8472）内容：厂商、型号、序列号、类型，以及温度、供电电压、偏置电流、收发光功率、告警标志和门限。经 Dock TWI mux 的支路 0/1 读取（DT `riscv-mini,sfp-i2c`，驱动见[管理总线](management.md#linux-驱动)）。每次访问时才查找 I2C adapter，路由器驱动的 probe 不等 I2C；空笼子返回 `ENXIO` |
 | `dmesg` | 资源用尽、abort、不可 offload 的隧道和接口 |
 
 硬件没有按 VIF 或按路由的计数器，硬件转发的包不计入 VLAN 子接口和隧道 netdev 的统计。
@@ -510,7 +511,7 @@ r70 位流从 SRAM 运行，内核内嵌 BusyBox initramfs。`ip6tnl`、`ip6gre`
 
 ### 操作命令
 
-`show version`（含正在运行的软件版本和槽）、`show interfaces [名字] [terse|brief|detail|extensive|descriptions]`、`show route [前缀] [table X] [exact]`、`show route summary|instance|forwarding-table`（Hardware 列显示 offload/trap）、`show arp`、`show ipv6 neighbors`、`show system commit|memory|processes|storage|uptime`、`show log messages`、`show chassis hardware`、`show pfe state|statistics traffic`、`clear arp`、`clear ipv6 neighbors`、`ping`/`traceroute [routing-instance X]`、`file list|show`、`request pfe reload`、`start shell`。软件和存储命令见第 18 节。
+`show version`（含正在运行的软件版本和槽）、`show interfaces [名字] [terse|brief|detail|extensive|descriptions]`、`show route [前缀] [table X] [exact]`、`show route summary|instance|forwarding-table`（Hardware 列显示 offload/trap）、`show arp`、`show ipv6 neighbors`、`show system commit|memory|processes|storage|uptime`、`show log messages`、`show chassis hardware`（含每个 SFP+ 笼子的 `Xcvr` 行：类型、厂商、型号、序列号）、`show interfaces diagnostics optics [xe0|xe1]`（Junos 格式的光模块诊断）、`show pfe state|statistics traffic`、`clear arp`、`clear ipv6 neighbors`、`ping`/`traceroute [routing-instance X]`、`file list|show`、`request pfe reload`、`start shell`。软件和存储命令见第 18 节。
 
 ### 板上验证（2026-12-23，r70）
 
