@@ -682,13 +682,14 @@ r70 位流从 SRAM 运行，内核内嵌 BusyBox initramfs。`ip6tnl`、`ip6gre`
 3. U7：BIOS 的硬件 ABI 变了（旧 1290707343），JTAG RELOAD 后 ROM 停在 `BL>`。先 `board run` 这个 BIOS，再 `board bios-install`（`20261228T111135008394Z-board-ae350-bios-install`），回读一致。
 4. 从 Flash 无人干预启动（`board verify --suite autoboot --reload-from-flash --router-test`，`20261228T111152833331Z-board-ae350-autoboot`）：U-Boot `booting slot-b`、`watchdog armed (120 s)`，路由器驱动 probe，slot-b 确认为 active，`--router-test` 通过。
 5. 在这个系统上重跑 `tput.sh`：巨型帧互通 20/20；TCP MTU 9000 9.88/9.89 Gbps，MSS 1460 9.39/9.41，4 流 9.41；路由器丢弃和主机 CRC 都是 0；pktgen 1518 字节 400 万帧全部转发。
+6. 随后在这个系统（slot-b）里再执行一次 `request system software add`，把同一个包装进 slot-a（`build/sweep/sd/software-add-slot-a-r2.log`）。`request system reboot` 后 2.5 秒出现 ROM banner，U-Boot `booting slot-a`、看门狗开启，slot-a 确认为 active，`Last reset: software`；巨型帧互通 20/20。
 
 SD 的 boot.bin 没有换（仍是 U-Boot `caf4cc`）。新构建的 U-Boot（`a45a6e`）只多了 U-Boot 自己不用的 I2C 设备树节点，Linux 用的是槽里的 DTB。
 
 ### 已知限制
 
-- 现在 U4 是 gateware `96c94d5b688c`，U7 是 BIOS `2e9871c9adde`，SD 的 boot.bin 是 U-Boot `caf4cc`，slot-b（active）是 `2026.12.28-23d06fa`，slot-a 是 `2026.12.25-12740e3`。
-- **回滚到 slot-a 时没有 SFP 口：** 路由器 ID 变成 v2（`0xae350d02`），slot-a 的旧驱动 probe 时会拒绝（`-ENODEV`），只剩 fxp0。要恢复成能回滚的状态，需要把新软件包也装进 slot-a。
+- 现在 U4 是 gateware `96c94d5b688c`，U7 是 BIOS `2e9871c9adde`，SD 的 boot.bin 是 U-Boot `caf4cc`，slot-a（active）和 slot-b 都是 `2026.12.28-23d06fa`。
+- 路由器 ID 变成 v2（`0xae350d02`）后，v1 的软件包（`12740e3` 及更早）在这个位流上 probe 时会被拒绝（`-ENODEV`），只剩 fxp0，不能再作回滚目标。
 - 之前的部署：
   - roll4（2026-12-25）：U4 `20261225T124935627418Z-board-ae350-update`，U7 `20261225T125341654564Z-board-ae350-bios-install`。
   - r70：U4 `20261223T052050294503Z-board-ae350-update`，U7 `20261223T052513276004Z-board-ae350-bios-install`，autoboot `20261223T052603135362Z-board-ae350-autoboot`。
