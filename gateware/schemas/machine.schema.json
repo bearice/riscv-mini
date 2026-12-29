@@ -95,8 +95,7 @@
         }
       },
       "required": [
-        "sys",
-        "video"
+        "sys"
       ],
       "additionalProperties": false
     },
@@ -237,12 +236,7 @@
           "minLength": 1
         }
       },
-      "required": [
-        "video",
-        "audio",
-        "microphones",
-        "ws2812"
-      ],
+      "required": [],
       "additionalProperties": false
     },
     "gpio": {
@@ -688,6 +682,10 @@
                 "type": "string",
                 "minLength": 1
               },
+              "ethernet": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_]*$"
+              },
               "sfp0": {
                 "type": "string",
                 "pattern": "^[a-z][a-z0-9_]*$"
@@ -706,10 +704,6 @@
               }
             },
             "required": [
-              "video",
-              "audio",
-              "microphones",
-              "ws2812",
               "fan",
               "cpu_jtag",
               "boot_flash"
@@ -1394,6 +1388,9 @@
         "replicate_resources": {
           "type": "boolean"
         },
+        "gfx2d": {
+          "type": "boolean"
+        },
         "gfx3d_perf_counters": {
           "type": "boolean"
         },
@@ -1431,6 +1428,16 @@
           "minimum": 0,
           "maximum": 3000,
           "multipleOf": 100
+        },
+        "loopback_depth": {
+          "enum": [
+            4,
+            8,
+            16
+          ]
+        },
+        "sfp_rx_monitor": {
+          "type": "boolean"
         }
       },
       "required": [

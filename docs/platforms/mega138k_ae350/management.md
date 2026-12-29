@@ -57,6 +57,24 @@ nix develop --command python scripts/mini.py board bus-suite --build <gateware-r
 
 下游地址响应只说明该选择值下有设备 ACK，不代表已枚举/验收该分支所有功能。TX DDC 的 EDID 读取与 HPD 查询现由 [video BSP](video.md#edid-与-hpd) 提供；实板读取、RX EDID slave/HPD、时钟配置和摄像头控制需分别验收。
 
+## Linux 驱动
+
+`firmware/linux/riscv_mini_ae350_i2c.c`（`CONFIG_I2C_AE350`，自动选中 `I2C_MUX`；内核同时打开 `I2C_CHARDEV`）包含两个平台驱动：
+
+- `riscv-mini,ae350-i2c`（`i2c@f0a00000`）：轮询方式的 ATCIIC100 主机。每个 `i2c_msg` 是一次控制器事务（START、地址、数据，最后一条消息带 STOP），同一次传输中的消息之间用 repeated START。SETUP 用 DT 的 `riscv-mini,pclk-frequency`（APB 即 sys 时钟，`AE350_FABRIC_HZ` = 50 MHz）和 `clock-frequency`（默认 100 kHz）计算，公式与 BSP 相同。单条消息最多 255 字节；零长度读、10 位地址和 `I2C_M_RECV_LEN` 不支持。
+- `riscv-mini,ae350-twi-mux`（`i2c-mux@f0700000`）：`i2c-parent` 指向上面的控制器，每个子节点 `i2c@<支路>` 成为一个 adapter：0 = SFP0（xe0），1 = SFP1（xe1），3 = HDMI TX DDC（板上实测该支路还有 0x60 的 MS5351 时钟芯片，Linux 不要写它）。驱动只通过 DoutClear/DoutSet 改 GPIO 位 20–22，probe 时把这三位设为输出。GPIO 页不独占映射，因为 LED 和按键也在这一页。
+
+路由器驱动通过 `riscv-mini,sfp-i2c` 找到两个 SFP 支路，提供 `ethtool -m xe0|xe1`（见[路由器控制面](router-linux-control-plane.md#13-可观测性)）。
+
+ATCIIC100 的行为（2026-12-28 用 JTAG 系统总线访问实测）：
+
+- 主机模式下，ADDRHIT（粘滞位）表示地址得到 ACK。地址被 NACK 时 CMPL 置位、ADDRHIT 为 0；如果 CTRL 要求 STOP，控制器仍会发出 STOP。
+- 读事务结束时 ACK 位为 0，因为主机对最后一个字节回 NACK。所以不能在事务结束后用 ADDRHIT 和 ACK 同时为 1 来判断读的地址应答；BSP 的紧循环能看到中间状态，所以没出问题。
+- 4 字节 FIFO 收满或发空时，控制器拉低 SCL 等待软件，所以长读不需要紧循环，驱动在轮询间隙睡眠。
+- 不带 STOP 的事务失败后，总线保持 BUSY、SCL 为低。单独发一个只含 STOP 位的 phase 就能释放总线。
+
+板上验证（2026-12-28，r13 SRAM 启动）：两个驱动正常 probe，生成 i2c-0（控制器）和 i2c-1/2/3（支路 0/1/3）。`i2cdetect -y 1` 和 `-y 2` 在 0x50/0x51 有应答，`-y 3` 只有 0x60。`ethtool -m xe0` 读完 512 字节用时 0.42 s，内容与 JTAG 读出的一致（xe0 是 Intel FTLX8571D3BCVIT1 SN MY80LGD，xe1 是 AFBR-709DMZ-IN2 SN AD174430NKX）。对没有应答的地址，`i2cget` 返回 `ENXIO`。两个方向线速负载下，两只模块报告的 VCC 从 3.12 V 降到 3.07 V，负载结束后回到 3.12 V（SFP+ 规范下限 3.135 V）。
+
 ## 接口依据与验收
 
 - [Winbond W25Q128JV 数据手册](https://www.winbond-electronics.com/pdf-7d/w25q128jvsjq.pdf)：QE、易失状态更新、`03h` 与 `6Bh` 时序。

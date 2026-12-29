@@ -14,6 +14,8 @@ CORE = ('system', 'bios', 'bootloader', 'hal-sdk', 'cpu', 'soc-description', 'ga
 BACKENDS = {'cpu-gcb':'cpu_gcb', 'cpu-qualification':'cpu_qualification', 'matrix':'matrix',
             'linux':'linux', 'busybox':'busybox', 'uboot':'uboot', 'opensbi':'opensbi',
             'payload':'payload', 'doom':'doom', 'gwbasic':'gwbasic', 'nyancat':'nyancat'}
+# Targets one machine's backend owns outright; there is no 20K fallback.
+MACHINE_TARGETS = {'router-package': ('router_package', 'mega138k_ae350')}
 
 
 def backend_module(machine, name):
@@ -28,7 +30,7 @@ def backend_module(machine, name):
 
 def add_targets(parser):
     sub = parser.add_subparsers(dest='target', required=True)
-    for name in (*CORE, *BACKENDS, 'machine-description'):
+    for name in (*CORE, *BACKENDS, *MACHINE_TARGETS, 'machine-description'):
         target = sub.add_parser(name)
         target.add_argument('--machine', choices=machines.MACHINES,
                             help='Machine selection; omitted means the original 20K')
@@ -53,6 +55,8 @@ def add_targets(parser):
             if name in ('system', 'bios'):
                 target.add_argument('--source', type=Path, help='Application source; default resident BIOS')
             else: target.set_defaults(source=None)
+        elif name in MACHINE_TARGETS:
+            getattr(arguments, MACHINE_TARGETS[name][0])(target)
         else:
             getattr(arguments, BACKENDS[name])(target)
 
@@ -77,8 +81,11 @@ def execute(store, run, args):
             run.finish(plan=True)
             return None
         args.resolved_machine_snapshot = snapshot
+    if args.target in MACHINE_TARGETS and machine != MACHINE_TARGETS[args.target][1]:
+        raise ValueError(args.target + ' requires --machine ' + MACHINE_TARGETS[args.target][1])
     if machine != machines.PRIMARY:
         return machines.execute(store, run, args, dry)
+
     if args.target == 'machine-description':
         raise ValueError('P0 machine-description requires --machine ' + machines.AE350
                          + '; 20K uses its existing soc-description')

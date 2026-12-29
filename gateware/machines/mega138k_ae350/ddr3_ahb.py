@@ -115,6 +115,21 @@ def _equal(left, right):
     width = len(left)
     return ~_or_tree([left[index] ^ right[index] for index in range(width)])
 
+
+def _entry_states(fsm, target):
+    """States whose actions contain ``NextState(target)``."""
+    def enters(node):
+        if isinstance(node, NextState):
+            return node.state == target
+        if isinstance(node, If):
+            return enters(node.t) or enters(node.f)
+        if isinstance(node, Case):
+            return any(enters(body) for body in node.cases.values())
+        if isinstance(node, (list, tuple)):
+            return any(enters(item) for item in node)
+        return False
+    return {state for state, body in fsm.actions.items() if enters(body)}
+
 # write, size, addr, wdata, unused, line, line_data, line_mask
 REQ_WIDTH = 1 + 3 + 32 + 64 + 1 + 1 + 256 + 32
 RESP_WIDTH = 256 + 1
@@ -177,8 +192,12 @@ class DDR3AHB(LiteXModule):
     def __init__(self, bus, ui, ready_i, base=0x2000, size=1 << 30,
                  response_timeout=200_000, ui_timeout=1 << 18, fifo_cls=None,
                  accepted_i=None, end_burst_i=None, lookahead=None, perf=True,
-                 prefetch=False):
+                 prefetch=False, trace_recorder=False):
+        # trace_recorder: also keep the last write/read handshake (address, mask,
+        # data, returned block) for JTAG debugging. The handshake counters
+        # rec_w_n / rec_r_n (image ABI) are always present.
         assert bus.data_width in (32, 64)
+        self.trace_recorder = trace_recorder
         self.bus = bus
         self.base = base
         self.size = size
@@ -196,6 +215,11 @@ class DDR3AHB(LiteXModule):
         self.n_read = Signal(16)
         self.n_write = Signal(16)
         self.n_error = Signal(16)
+        # Debug-only error counter: the FSM raises a one-cycle pulse and the count
+        # advances from a register, off the response decode path.
+        n_error_inc = Signal()
+        n_error_inc_q = Signal()
+        self.sync += [n_error_inc_q.eq(n_error_inc), self.n_error.eq(self.n_error + n_error_inc_q)]
         # Mem-domain line hits, and cycles this adapter presents HREADY low.
         # Both wrap. They are exported beside the image ABI, not inside it.
         self.n_rline_hit = Signal(32)
@@ -239,6 +263,11 @@ class DDR3AHB(LiteXModule):
         is_write = Signal()
         tsize = Signal(3)
         lifetime = Signal(max=response_timeout + 2)
+        life_clr = Signal(); life_inc = Signal()
+        life_hit = Signal(reset=int(response_timeout == 0))
+        self.sync += If(life_clr, lifetime.eq(0), life_hit.eq(int(response_timeout == 0))
+            ).Elif(life_inc, lifetime.eq(lifetime + 1),
+                   life_hit.eq(lifetime == max(response_timeout - 1, 0) if response_timeout else 0))
         resp_data = Signal(64)
         resp_error = Signal()
         resp_hold = Signal()
@@ -365,7 +394,7 @@ class DDR3AHB(LiteXModule):
         peek_same_buffer = Signal()
         for predicate in (peek_expected,peek_same_line,peek_same_buffer):
             predicate.attr.update({('syn_keep',1),('syn_preserve',1)})
-        wbuf_data = Signal(256)
+        wbuf_data = Signal(256, reset_less=True)  # qualified by wbuf_strb / wbuf_valid
         wbuf_strb = Signal(32)
         wbuf_block = Signal(27)
         wbuf_addr_blk = Signal(27)
@@ -376,6 +405,7 @@ class DDR3AHB(LiteXModule):
         write_merge = Signal()
         write_busy = Signal()
         must_flush = Signal()
+        must_flush.attr.add(('syn_keep', 1))
         retire = Signal()
         commit_addr = Signal(32)
         same_control = Signal()
@@ -466,9 +496,14 @@ class DDR3AHB(LiteXModule):
         # makes the pin match that state on arrival: DATA is already low, and
         # EARLY/COMPLETE are already high. Using the current level instead
         # would leave the pin high through DATA and complete the beat early.
+        # ready_sel is the level a state would load if no line flush is due.
+        # must_flush (peek address compare) enters only this last term rather
+        # than the FSM decode: expected -> compare -> FSM -> HREADY was 10 LUTs.
         ready_d = Signal()
+        ready_sel = Signal()
+        ready_sel.attr.add(('syn_keep', 1))
         ready_q = Signal(reset=1)
-        self.sync += ready_q.eq(ready_d)
+        self.sync += ready_q.eq(ready_d | (ready_sel & ~must_flush))
         # IDLE ends a burst; BUSY is allowed to retain its context. A decoder
         # passes the master's real IDLE indication because slave HTRANS is gated.
         end_burst = end_burst_i if end_burst_i is not None else ((bus.trans == 0) & bus.readyout)
@@ -542,7 +577,7 @@ class DDR3AHB(LiteXModule):
                 ),
                 NextValue(is_write, src_write),
                 NextValue(tsize, src_size),
-                NextValue(lifetime, 0),
+                life_clr.eq(1),
                 If(self.write_fault & ~src_bad,
                     NextValue(self.write_fault, 0),
                     NextValue(saved_wdata, 0),
@@ -550,7 +585,7 @@ class DDR3AHB(LiteXModule):
                     NextState("REJECT1"),
                 ).Elif(src_bad,
                     NextValue(self.write_fault, 0),
-                    NextValue(self.n_error, self.n_error + 1),
+                    n_error_inc.eq(1),
                     NextValue(saved_wdata, 0),
                     *[NextValue(s, 0) for s in saved_wdata_q],
                     NextState("REJECT1"),
@@ -563,17 +598,15 @@ class DDR3AHB(LiteXModule):
             ]
 
         decode_saved = Signal()
+        # P4: owned_* follow the bus whenever no transfer is owned (CE = ~owned).
+        self.sync += If(~owned, owned_addr.eq(bus.addr), owned_write.eq(bus.write),
+                        owned_size.eq(bus.size), owned_burst.eq(bus.burst),
+                        owned_prot.eq(bus.prot), owned_trans.eq(bus.trans))
 
         def accept_bus():
             # Separate phase ownership from validation and burst arithmetic.
             # This also keeps flush/response decisions off the metadata enables.
             return [
-                NextValue(owned_trans, bus.trans),
-                NextValue(owned_addr, bus.addr),
-                NextValue(owned_write, bus.write),
-                NextValue(owned_size, bus.size),
-                NextValue(owned_burst, bus.burst),
-                NextValue(owned_prot, bus.prot),
                 NextValue(decode_saved, 0),
                 NextState("DECODE"),
             ]
@@ -588,12 +621,6 @@ class DDR3AHB(LiteXModule):
             # the FSM whenever ~owned & ~decode_saved & ~saved_wdata.
             return [
                 NextValue(owned, 1),
-                NextValue(owned_addr, bus.addr),
-                NextValue(owned_write, bus.write),
-                NextValue(owned_size, bus.size),
-                NextValue(owned_burst, bus.burst),
-                NextValue(owned_prot, bus.prot),
-                NextValue(owned_trans, bus.trans),
             ]
 
         if bus.data_width == 64:
@@ -641,8 +668,6 @@ class DDR3AHB(LiteXModule):
         # Its acceptance pulse is authoritative; a directly connected master
         # instead uses this slave's own HREADY address handshake.
         incoming = accepted_i if accepted_i is not None else (bus.trans[1] & bus.readyout)
-        wdata64 = Signal(64)
-        self.comb += wdata64.eq(bus.wdata)
         drain = Signal(max=max(10, 4 * ui_timeout + 2))
         # A closing beat reports the failure as its own HRESP. An idle flush
         # has already acknowledged its beats, so the next access reports it.
@@ -652,7 +677,7 @@ class DDR3AHB(LiteXModule):
                 NextValue(chain, 0),
                 NextValue(rline_valid, 0),
                 NextValue(self.error_sticky, 1),
-                NextValue(self.n_error, self.n_error + 1),
+                n_error_inc.eq(1),
                 If(retire,
                     NextState("ERROR1"),
                 ).Else(
@@ -665,22 +690,19 @@ class DDR3AHB(LiteXModule):
         self.comb += bus.readyout.eq(ready_q)
         # ADDRESS is ready only when it will actually accept. flush of the line
         # decision is the compare from the previous cycle, which is must_flush
-        # while that previous state is still running.
-        def address_level(owned_next, pending_next):
-            return ~pending_next & ~must_flush & ~owned_next
+        # while that previous state is still running. A state entering ADDRESS
+        # loads ready_sel; must_flush cancels it only at the pin register.
+        def address_ready(owned_next, pending_next):
+            return ready_sel.eq(~pending_next & ~owned_next)
         fsm.act("ADDRESS",
+            # Level for staying here: no owned, visible or pending transfer.
+            # The If chain below picks the state; ready_q masks this with
+            # ~must_flush, so the flush compare stays off the FSM decode.
+            address_ready(owned | bus.trans[1], pending),
             # A dirty line must reach DRAM before a new transfer is accepted.
             # BUSY and an in-block sequential write keep the buffer open.
             # An owned transfer waits here with HREADY low, then runs from its
             # captured phase rather than the live bus.
-            If(~owned,
-                NextValue(owned_addr, bus.addr),
-                NextValue(owned_write, bus.write),
-                NextValue(owned_size, bus.size),
-                NextValue(owned_burst, bus.burst),
-                NextValue(owned_prot, bus.prot),
-                NextValue(owned_trans, bus.trans),
-            ),
             If(must_flush,
                If(bus.trans[1] & ~owned, NextValue(owned, 1)),
                NextValue(retire, 0),
@@ -696,8 +718,6 @@ class DDR3AHB(LiteXModule):
                NextValue(decode_saved, 0),
                NextState("DECODE"),
                ready_d.eq(0),
-            ).Else(
-               ready_d.eq(1),
             ),
         )
         fsm.act("DATA",
@@ -726,18 +746,22 @@ class DDR3AHB(LiteXModule):
                 NextState("WBUF"),
                 ready_d.eq(0),
             ).Else(
-                req.din.eq(Cat(is_write, tsize, addr, wdata64, Constant(0, 1),
+                # A read request carries no data: every write reaches DDR as a
+                # full-line COMMIT (line=1), so uidata is only consumed for line=0
+                # writes, which never occur. Zeros keep HWDATA (straight from the
+                # CPU macro) off the FIFO input.
+                req.din.eq(Cat(is_write, tsize, addr, Constant(0, 64), Constant(0, 1),
                                Constant(0, 1 + 256 + 32))),
                 req.we.eq(1),
                 NextValue(retire, 1),
-                NextValue(lifetime, lifetime + 1),
+                life_inc.eq(1),
                 If(req.writable,
-                    NextValue(lifetime, 0),
+                    life_clr.eq(1),
                     NextState("WAIT"),
                     ready_d.eq(0),
-                ).Elif(lifetime == response_timeout,
+                ).Elif(life_hit,
                     NextValue(self.error_sticky, 1),
-                    NextValue(self.n_error, self.n_error + 1),
+                    n_error_inc.eq(1),
                     NextState("ERROR1"),
                     ready_d.eq(0),
                 ).Else(
@@ -780,11 +804,11 @@ class DDR3AHB(LiteXModule):
                 *note_fault(),
             ).Elif(req.writable,
                 NextValue(self.wbuf_valid, 0),
-                NextValue(lifetime, 0),
+                life_clr.eq(1),
                 NextState("WAIT"),
             ).Else(
-                NextValue(lifetime, lifetime + 1),
-                If(lifetime == response_timeout, *note_fault()),
+                life_inc.eq(1),
+                If(life_hit, *note_fault()),
             ),
         )
         # HRDATA is sampled only on read completion. Keep the registered
@@ -798,12 +822,12 @@ class DDR3AHB(LiteXModule):
                 ready_d.eq(0),
             ).Else(
                 NextState("ADDRESS"),
-                ready_d.eq(address_level(owned, pending)),
+                address_ready(owned, pending),
             ),
         )
         fsm.act("WAIT",
             If(bus.trans[1] & ~owned & ~retire, *capture()),
-            NextValue(lifetime, lifetime + 1),
+            life_inc.eq(1),
             If(resp.readable,
                 If(resp.dout[256],
                     resp.re.eq(1),
@@ -820,7 +844,7 @@ class DDR3AHB(LiteXModule):
                         resp.re.eq(1),
                         NextState("ADDRESS"),
                         # retire is 0 in this branch, so a visible transfer is owned.
-                        ready_d.eq(address_level(owned | bus.trans[1], pending)),
+                        address_ready(owned | bus.trans[1], pending),
                     ),
                 ).Else(
                     # Data can be captured even when the line will be invalid.
@@ -844,10 +868,10 @@ class DDR3AHB(LiteXModule):
                         resp.re.eq(1),
                         NextValue(rline_valid, 0),
                         NextState("ADDRESS"),
-                        ready_d.eq(address_level(owned | bus.trans[1], pending)),
+                        address_ready(owned | bus.trans[1], pending),
                     ),
                 ),
-            ).Elif(lifetime == response_timeout,
+            ).Elif(life_hit,
                 *note_fault(),
                 ready_d.eq(0),
             ).Else(
@@ -867,7 +891,7 @@ class DDR3AHB(LiteXModule):
                 ready_d.eq(0),
             ).Else(
                 NextState("ADDRESS"),
-                ready_d.eq(address_level(owned, pending)),
+                address_ready(owned, pending),
             ),
         )
         fsm.act("REJECT1",
@@ -883,7 +907,7 @@ class DDR3AHB(LiteXModule):
                 ready_d.eq(0),
             ).Else(
                 NextState("ADDRESS"),
-                ready_d.eq(address_level(owned, pending)),
+                address_ready(owned, pending),
             ),
         )
         fsm.act("ERROR1",
@@ -930,7 +954,7 @@ class DDR3AHB(LiteXModule):
                 If(self.ui_idle_sys,
                     NextValue(self.recovering, 0),
                     NextState("ADDRESS"),
-                    ready_d.eq(address_level(owned | bus.trans[1], pending | incoming)),
+                    address_ready(owned | bus.trans[1], pending | incoming),
                 ).Elif(drain >= 4 * ui_timeout,
                     NextValue(self.recovery_failed, 1),
                     If(pending | incoming,
@@ -987,7 +1011,7 @@ class DDR3AHB(LiteXModule):
                                 self.rec_w_n, self.rec_r, self.rec_r_blk,
                                 self.rec_r_sel, self.rec_r_n),
                       idle_out=self.ui_idle_ddr, data_width=bus.data_width, pending_out=self.ui_pending_ddr,
-                      perf=perf, prefetch=prefetch))
+                      perf=perf, prefetch=prefetch, trace=trace_recorder))
         self.specials += MultiReg(self.ui_idle_ddr, self.ui_idle_sys, "sys")
 
 
@@ -999,7 +1023,7 @@ class _UIEngine(LiteXModule):
     ``ClockDomainsRenamer`` that puts it in the ``ddr`` domain.
     """
     def __init__(self, ui, req, resp, base, ui_timeout, recorder=None, idle_out=None, data_width=64, pending_out=None,
-                 perf=True, prefetch=False):
+                 perf=True, prefetch=False, trace=True):
         # Write snoop from the DDR arbiter: a write to block snoop_blk was
         # accepted (from any port) two cycles ago.
         self.snoop_valid = Signal()
@@ -1011,7 +1035,14 @@ class _UIEngine(LiteXModule):
         line = Signal()
         line_data = Signal(256)
         line_mask = Signal(32)
-        rd_block = Signal(256)
+        rd_block = Signal(256, reset_less=True)
+        # rd_block holds no unpushed demand beat. Four preserved copies, one
+        # per 64-bit slice: GowinSynthesis does not replicate a register for
+        # syn_maxfan when its loads are CE pins.
+        rd_free = [Signal(reset=1, name=f"ddr3ahb_ui_rd_free{k}") for k in range(4)]
+        for _s in rd_free:
+            _s.attr.add(("syn_preserve", 1))
+        rd_release = Signal()
         # Next-block read prefetch (one block). After a read of block B that
         # continues a sequential stream (B == previous read + 1, or a
         # prefetch hit), the read of B + 1 is issued right behind B's. A
@@ -1036,6 +1067,7 @@ class _UIEngine(LiteXModule):
         loaded = Signal()                       # first cycle of SEND
         hit = Signal()
         from_pf = Signal()                      # PUSH serves the buffer (no command)
+        from_pf.attr.add(("syn_maxfan", 32))    # selects PUSH's 256-bit response data
         counter = Signal(max=ui_timeout + 2)
         timed_out = Signal(reset=0)
         self.state = uistate = OneHotFSM(reset_state="IDLE")
@@ -1075,27 +1107,38 @@ class _UIEngine(LiteXModule):
             # (ui.wr_data_mask is only valid while SEND is active, so derive it
             # from the registered byte address and size instead).
             rec_r_ev = Signal(reset=0)
-            rec_r_q = Signal(32, reset_less=True)
+            rec_w_ev = Signal(reset=0)
             self.sync += [
-                If(ui.cmd_en & ui.cmd_ready & (ui.cmd == 0),
-                   rec_w.eq(Cat(ui.cmd, ui.addr)),
-                   rec_w_mask.eq(~wr_bytes),
-                   rec_w_data.eq(ui.wr_data[0:64]),
-                   rec_w_n.eq(rec_w_n + 1),
-                ),
-                # Read handshake recorded one cycle late: the command fire is
-                # a long arbiter cone and must not drive 32 clock enables.
+                # Handshakes recorded one cycle late: the command fire is a long
+                # arbiter cone and must not drive the recorder clock enables.
+                rec_w_ev.eq(ui.cmd_en & ui.cmd_ready & (ui.cmd == 0)),
                 rec_r_ev.eq(ui.cmd_en & ui.cmd_ready & (ui.cmd != 0)),
-                rec_r_q.eq(Cat(ui.cmd, ui.addr)),
-                If(rec_r_ev, rec_r.eq(rec_r_q)),
-                If(ui.rd_data_valid,
-                   rec_r_blk.eq(ui.rd_data),
-                   # First-beat lane only. The external status window publishes
-                   # the low 32 bits of this beat at the existing offset.
-                   rec_r_sel.eq((ui.rd_data >> lane_shift)[0:64]),
-                   rec_r_n.eq(rec_r_n + 1),
-                ),
+                If(rec_w_ev, rec_w_n.eq(rec_w_n + 1)),
+                If(ui.rd_data_valid, rec_r_n.eq(rec_r_n + 1)),
             ]
+            if trace:
+                rec_r_q = Signal(32, reset_less=True)
+                rec_w_q = Signal(32, reset_less=True)
+                rec_w_mask_q = Signal(32, reset_less=True)
+                rec_w_data_q = Signal(64, reset_less=True)
+                self.sync += [
+                    rec_w_q.eq(Cat(ui.cmd, ui.addr)),
+                    rec_w_mask_q.eq(~wr_bytes),
+                    rec_w_data_q.eq(ui.wr_data[0:64]),
+                    If(rec_w_ev,
+                       rec_w.eq(rec_w_q),
+                       rec_w_mask.eq(rec_w_mask_q),
+                       rec_w_data.eq(rec_w_data_q),
+                    ),
+                    rec_r_q.eq(Cat(ui.cmd, ui.addr)),
+                    If(rec_r_ev, rec_r.eq(rec_r_q)),
+                    If(ui.rd_data_valid,
+                       rec_r_blk.eq(ui.rd_data),
+                       # First-beat lane only. The external status window publishes
+                       # the low 32 bits of this beat at the existing offset.
+                       rec_r_sel.eq((ui.rd_data >> lane_shift)[0:64]),
+                    ),
+                ]
         write_accept = Signal()
         self.comb += write_accept.eq(is_write & ui.cmd_ready & ui.wr_data_rdy
                                      & uistate.ongoing("SEND"))
@@ -1109,17 +1152,42 @@ class _UIEngine(LiteXModule):
         blk_inc.attr.add(("syn_keep", 1))
         self.comb += blk_inc.eq(offset[5:31] + 1)
         self.sync += pf_next.eq(blk_inc)
+        # The request fields follow the queue head in every IDLE cycle (they
+        # are read only after IDLE), so their load enable is a register that
+        # mirrors the IDLE state instead of a decode of the other states.
+        # Six preserved copies of about 64 loads each: GowinSynthesis does
+        # not replicate a register for syn_maxfan when its loads are CE pins.
+        # Their set and clear terms (after the state actions below) are the
+        # IDLE transitions, from the state flops and registers.
+        # before_entering/before_leaving compared the whole next-state
+        # vector, which put the response FIFO flags of PUSH/WPUSH/FAIL in
+        # front of these enables.
+        in_idle = [Signal(reset=1, name=f"ddr3ahb_ui_idle{k}") for k in range(6)]
+        for _s in in_idle:
+            _s.attr.add(("syn_preserve", 1))
+        idle_go = Signal()      # IDLE -> SEND
+        pfsend_end = Signal()   # PFSEND leaves, to WAITDATA or IDLE
+        done_pf = Signal()      # DONE -> PFSEND rather than IDLE
+        self.comb += [idle_go.eq(req.readable & (outstanding == 0)),
+                      pfsend_end.eq(ui.cmd_ready | timed_out),
+                      done_pf.eq(want_pf & ~pf_fly & bool(prefetch))]
+        req_line_data = req.dout[_REQ_LINE_DATA]
+        self.sync += [
+            If(in_idle[0],
+                is_write.eq(req.dout[0]),
+                uisize.eq(req.dout[1:4]),
+                uiaddr.eq(req.dout[4:36]),
+                line.eq(req.dout[_REQ_LINE]),
+                line_mask.eq(req.dout[_REQ_LINE_MASK]),
+                m_pf.eq(req_blk == pf_blk),
+                m_seq.eq(req_blk == last_p1),
+            ),
+            If(in_idle[1], uidata.eq(req.dout[36:100])),
+            *[If(in_idle[2 + k], line_data[64 * k:64 * (k + 1)].eq(req_line_data[64 * k:64 * (k + 1)]))
+              for k in range(4)],
+        ]
         uistate.act("IDLE",
-            If(req.readable & (outstanding == 0),
-                NextValue(is_write, req.dout[0]),
-                NextValue(uisize, req.dout[1:4]),
-                NextValue(uiaddr, req.dout[4:36]),
-                NextValue(uidata, req.dout[36:100]),
-                NextValue(line, req.dout[_REQ_LINE]),
-                NextValue(line_data, req.dout[_REQ_LINE_DATA]),
-                NextValue(line_mask, req.dout[_REQ_LINE_MASK]),
-                NextValue(m_pf, req_blk == pf_blk),
-                NextValue(m_seq, req_blk == last_p1),
+            If(idle_go,
                 NextState("SEND"),
             ),
         )
@@ -1165,19 +1233,41 @@ class _UIEngine(LiteXModule):
                     If(arr_pf,
                         pf_fly.eq(0), pf_kill.eq(0),
                         pf_valid.eq(~pf_kill & ~kill),
-                        pf_data.eq(ui.rd_data),
                     ).Elif(kill,
                         pf_valid.eq(0),
                         If(pf_fly, pf_kill.eq(1)),
                     ),
                 ),
             ]
+            # pf_data loads on every prefetch arrival, also one in a pf_fire
+            # cycle (only a stray beat can do that: PFSEND starts with no
+            # prefetch in flight). Such a block is never served: pf_fire
+            # clears pf_valid, only a later arrival outside pf_fire sets it
+            # again and reloads pf_data, PUSH serves the buffer only after
+            # PFWAIT saw pf_valid, and pf_fire cannot occur in PFWAIT or PUSH.
+            # The 256 clock enables then come from four preserved copies of
+            # k0 (64 loads each), not from the PFSEND/cmd_ready decode.
+            pf_k0 = [Signal(name=f"ddr3ahb_ui_pf_k0_{k}") for k in range(4)]
+            for _s in pf_k0:
+                _s.attr.add(("syn_preserve", 1))
+            self.sync += [
+                *[If(ui.rd_data_valid, _s.eq(Mux(k_push & (kcnt == 1), pf_fire, k1))
+                  ).Elif(k_push & (kcnt == 0), _s.eq(pf_fire)) for _s in pf_k0],
+                *[If(ui.rd_data_valid & pf_k0[k],
+                     pf_data[64 * k:64 * (k + 1)].eq(ui.rd_data[64 * k:64 * (k + 1)]))
+                  for k in range(4)],
+            ]
         # Demand data arriving outside WAITDATA (while a prefetch is issued
         # or after a timeout) is kept until the FSM takes it.
         self.sync += [
-            loaded.eq(uistate.ongoing("IDLE") & req.readable & (outstanding == 0)),
-            If(arr_dem & ~uistate.ongoing("WAITDATA"),
-               rd_block.eq(ui.rd_data), dem_rdy.eq(1)),
+            loaded.eq(uistate.ongoing("IDLE") & idle_go),
+            If(arr_dem & ~uistate.ongoing("WAITDATA"), dem_rdy.eq(1)),
+            # rd_block samples rd_data until a demand beat arrives and holds
+            # it until PUSH (or QUARANTINE) has consumed it; at most one
+            # demand read is in flight.
+            *[If(rd_free[k], rd_block[64 * k:64 * (k + 1)].eq(ui.rd_data[64 * k:64 * (k + 1)]))
+              for k in range(4)],
+            *[If(rd_release, _s.eq(1)).Elif(arr_dem, _s.eq(0)) for _s in rd_free],
         ]
         self.comb += hit.eq(~is_write & m_pf & (pf_valid | pf_fly) & ~pf_kill)
         if idle_out is not None:
@@ -1207,7 +1297,7 @@ class _UIEngine(LiteXModule):
         # Issue the prefetch read of pf_next. Abandoned on timeout.
         uistate.act("PFSEND",
             ui.cmd_en.eq(1),
-            If(ui.cmd_ready | timed_out,
+            If(pfsend_end,
                 NextValue(want_pf, 0),
                 If(pf_ret_wait, NextState("WAITDATA")).Else(NextState("IDLE")),
             ),
@@ -1216,7 +1306,6 @@ class _UIEngine(LiteXModule):
         # If it was invalidated meanwhile, read DDR instead.
         uistate.act("PFWAIT",
             If(pf_valid,
-                NextValue(rd_block, pf_data),
                 NextValue(from_pf, 1),
                 NextState("PUSH"),
             ).Elif(~pf_fly,
@@ -1253,7 +1342,6 @@ class _UIEngine(LiteXModule):
         )
         uistate.act("WAITDATA",
             If(arr_dem,
-                NextValue(rd_block, ui.rd_data),
                 NextState("PUSH"),
             ).Elif(dem_rdy,
                 NextValue(dem_rdy, 0),
@@ -1263,9 +1351,10 @@ class _UIEngine(LiteXModule):
             ),
         )
         uistate.act("PUSH",
-            resp.din.eq(Cat(rd_block, Constant(0, 1))),
+            resp.din.eq(Cat(Mux(from_pf, pf_data, rd_block), Constant(0, 1))),
             resp.we.eq(1),
             If(resp.writable,
+                rd_release.eq(~from_pf),
                 NextValue(last_p1, pf_next),
                 NextValue(from_pf, 0),
                 If(~from_pf, NextValue(outstanding, outstanding - 1)),
@@ -1288,6 +1377,7 @@ class _UIEngine(LiteXModule):
         )
         uistate.act("QUARANTINE",
             If(arr_dem | dem_rdy,
+                rd_release.eq(1),
                 NextValue(dem_rdy, 0),
                 NextValue(outstanding, 0),
                 NextState("DONE"),
@@ -1296,11 +1386,19 @@ class _UIEngine(LiteXModule):
         # After a hit, prefetch the block after it.
         uistate.act("DONE",
             req.re.eq(1),
-            If(want_pf & ~pf_fly & bool(prefetch),
+            If(done_pf,
                 NextValue(pf_ret_wait, 0),
                 NextState("PFSEND"),
             ).Else(NextState("IDLE")),
         )
+        # Only PFSEND and DONE enter IDLE. Placed after every state action so
+        # the state encoding is unchanged.
+        if _entry_states(uistate, "IDLE") != {"PFSEND", "DONE"}:
+            raise AssertionError("_UIEngine: update the in_idle set term")
+        idle_set = ((uistate.ongoing("PFSEND") & pfsend_end & ~pf_ret_wait)
+                    | (uistate.ongoing("DONE") & ~done_pf))
+        idle_clr = uistate.ongoing("IDLE") & idle_go
+        self.sync += [If(idle_set, _s.eq(1)).Elif(idle_clr, _s.eq(0)) for _s in in_idle]
         # Debug counters (read through the GFX3D perf window): read commands,
         # read busy cycles (SEND to response push), reads of the block after
         # / equal to the previous read's block, and write commands.

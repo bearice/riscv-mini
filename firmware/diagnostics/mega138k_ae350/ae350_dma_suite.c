@@ -515,16 +515,16 @@ static void handshake(void) {
     uint32_t level = 0;
     for (uint32_t i = 0; i < 20000u; i++) {
         level = W(AE350_DMA_SVC_BASE + 0x20u);
-        if (level == 16u) break;
+        if (level == AE350_LOOPBACK_DEPTH) break;
     }
     slot[HS_FULL] = level;
-    if (level != 16u || ae350_dma_busy(0) == 0u) errors |= 16u;
+    if (level != AE350_LOOPBACK_DEPTH || ae350_dma_busy(0) == 0u) errors |= 16u;
     uint32_t first = W(AE350_LOOPBACK_DATA);
     for (volatile uint32_t i = 0; i < 2000u; i++) __asm__ volatile("nop");
     level = W(AE350_DMA_SVC_BASE + 0x20u);
     uint32_t next = level != 0u ? W(AE350_LOOPBACK_DATA) : 0u;
     slot[HS_ORDER] = (first == 0x72000000u ? 1u : 0u) | (next == 0x72000001u ? 2u : 0u);
-    if (level != 16u || slot[HS_ORDER] != 3u) errors |= 32u;
+    if (level != AE350_LOOPBACK_DEPTH || slot[HS_ORDER] != 3u) errors |= 32u;
     int drained = ae350_dma_abort_drain(0);
     slot[HS_STOPPED] = (drained == AE350_DMA_OK && ae350_dma_busy(0) == 0u) ? 1u : 0u;
     if (slot[HS_STOPPED] != 1u) errors |= 64u;

@@ -172,6 +172,8 @@ def bench():
     for _ in range(3):yield
     yield dut.source.valid.eq(0);yield
     assert (yield from rd(0x84))==0
+    # The PHY reset/link drop takes far longer than the RX quiet window.
+    for _ in range(520):yield
     yield from wr(0x80,2)
     assert (yield from rd(0x84))==0
     # Dynamic IODELAY tap updates require DMA stopped & drained and tap <= 240.
@@ -223,6 +225,98 @@ def bench():
     assert (yield from rd(0x44)) == 2 and (yield from rd(0x48)) == 2 and (yield from rd(0x64)) == 1
     yield from wr(0x78, 0)
     assert (yield from rd(0x7c)) == 0x11223344,'locked first bad frame overwritten'
+    # A frame that starts around an accepted reset (beat at the ok sample, valid bubble
+    # at the commit cycle) must be dropped through its last; its suffix must never be
+    # published as a frame. A later frame must still be received normally.
+    accepted=0
+    for disabled in (False,True):
+      for gap in range(1,5):
+        # disabled: the straddling frame's first beat is discarded (RX off) at admission
+        yield from wr(0x80,0 if disabled else 1)
+        desc(BASE+0x100,BASE+0x4000,0);put(BASE+0x4000,b'\xa5'*64)
+        yield dut.off.eq(0x80);yield dut.wdata.eq(3);yield dut.write.eq(1);yield dut.selected.eq(1)
+        yield
+        for i in range(gap):
+            yield dut.source.valid.eq(i==gap-1);yield dut.source.data.eq(0xc0de0000|i)
+            yield dut.source.be.eq(15);yield dut.source.last.eq(0);yield
+        ok=(yield dut.ok)
+        yield dut.source.valid.eq(0);yield dut.commit.eq(1);yield
+        yield dut.commit.eq(0);yield dut.selected.eq(0)
+        # Re-enable (reset disables the DMA) before the suffix resumes.
+        if ok:yield from wr(0x80,1)
+        for i in range(15):
+            yield dut.source.valid.eq(1);yield dut.source.data.eq(0x5afe0000|i)
+            yield dut.source.be.eq(15);yield dut.source.last.eq(i==14);yield
+        yield dut.source.valid.eq(0);yield dut.source.last.eq(0)
+        for _ in range(60):yield
+        if not ok:
+            yield from wr(0x80,3);yield from wr(0x80,1);continue
+        accepted+=1
+        assert (yield from rd(0x9c))==0,('reset-straddling frame suffix published',gap,disabled)
+        payload=bytes((i*13+gap)&255 for i in range(60))
+        for i in range(0,60,4):
+            yield dut.source.valid.eq(1);yield dut.source.data.eq(int.from_bytes(payload[i:i+4],'little'))
+            yield dut.source.be.eq(15);yield dut.source.last.eq(i+4>=60);yield
+        yield dut.source.valid.eq(0);yield dut.source.last.eq(0)
+        yield from wait(0x9c,1)
+        assert get(BASE+0x4000,60)==payload,('RX after reset',gap,disabled)
+    assert accepted,'no reset accepted'
+    # An accepted frame aborted upstream (MAC/PHY reset: no last ever) keeps the DMA
+    # busy only until the RX quiet window expires; then a reset is admitted, restarts
+    # assembly, and the next frame is received intact.
+    yield from wr(0x80,1)
+    desc(BASE+0x100,BASE+0x4000,0);put(BASE+0x4000,b'\xa5'*64)
+    for i in range(3):
+        yield dut.source.valid.eq(1);yield dut.source.data.eq(0xab0de000|i)
+        yield dut.source.be.eq(15);yield dut.source.last.eq(0);yield
+    yield dut.source.valid.eq(0);yield
+    assert (yield from rd(0x84))&1,'open accepted frame not busy'
+    for _ in range(520):yield
+    assert not ((yield from rd(0x84))&1),'aborted accepted frame still busy after quiet window'
+    yield from wr(0x80,2);yield from wr(0x80,1)
+    payload=bytes((i*29+5)&255 for i in range(60))
+    for i in range(0,60,4):
+        yield dut.source.valid.eq(1);yield dut.source.data.eq(int.from_bytes(payload[i:i+4],'little'))
+        yield dut.source.be.eq(15);yield dut.source.last.eq(i+4>=60);yield
+    yield dut.source.valid.eq(0);yield dut.source.last.eq(0)
+    yield from wait(0x9c,1)
+    assert get(BASE+0x4000,60)==payload,'RX after aborted accepted frame'
+    yield from wr(0xa0,1)
+    # Same abort, then a ring swap without a reset: the aborted prefix must have been
+    # retired, so the replacement ring receives exactly the new frame.
+    drops=yield from rd(0x40)
+    for i in range(3):
+        yield dut.source.valid.eq(1);yield dut.source.data.eq(0xab0de100|i)
+        yield dut.source.be.eq(15);yield dut.source.last.eq(0);yield
+    yield dut.source.valid.eq(0);yield
+    for _ in range(520):yield
+    assert (yield from rd(0x40))==drops+1,'aborted frame not counted as a drop'
+    yield from wr(0x80,0)
+    yield from wr(0x8c,BASE+0x200)
+    desc(BASE+0x200+32,BASE+0x5000,0);put(BASE+0x5000,b'\xa5'*96)
+    yield from wr(0x80,1)
+    payload=bytes((i*31+9)&255 for i in range(60))
+    for i in range(0,60,4):
+        yield dut.source.valid.eq(1);yield dut.source.data.eq(int.from_bytes(payload[i:i+4],'little'))
+        yield dut.source.be.eq(15);yield dut.source.last.eq(i+4>=60);yield
+    yield dut.source.valid.eq(0);yield dut.source.last.eq(0)
+    yield from wait(0x9c,2)
+    words=struct.unpack('<8I',get(BASE+0x200+32,32))
+    assert words[2]==60,('replacement ring length',words)
+    assert get(BASE+0x5000,60)==payload,'replacement ring data'
+    # A reset landing anywhere around the quiet-retirement edge counts the aborted
+    # (discarded) prefix exactly once.
+    yield from wr(0x80,0)
+    for wait_cycles in range(500,516):
+        drops=yield from rd(0x40)
+        for i in range(3):
+            yield dut.source.valid.eq(1);yield dut.source.data.eq(0xed9e0000|i)
+            yield dut.source.be.eq(15);yield dut.source.last.eq(0);yield
+        yield dut.source.valid.eq(0)
+        for _ in range(wait_cycles):yield
+        yield from wr(0x80,2)
+        for _ in range(520):yield
+        assert (yield from rd(0x40))==drops+1,('drop count at retire edge',wait_cycles,(yield from rd(0x40))-drops)
     yield from wr(0x80,0)
 
 put(BASE+0xc00,b'\x3c'*32)

@@ -1,0 +1,68 @@
+#!/bin/sh
+# AE350 router loader: the initramfs built into the kernel. It finds the system
+# image (rootfs.squashfs), mounts it read-only under a tmpfs overlay and
+# switches to it.
+#
+#  - Development boot: the BIOS loaded the squashfs as the initrd; the kernel
+#    saved it as /initrd.image.
+#  - SD boot: U-Boot passed ae350.slot=slot-a|slot-b; the image is
+#    BOOT:/<slot>/rootfs.squashfs (BOOT = the FAT partition labelled BOOT).
+#
+# On failure it stops at a shell on the console with the reason.
+/bin/busybox --install -s /bin
+export PATH=/bin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+
+fail() {
+    echo "loader: $*"
+    echo "loader: dropping to a shell; 'exec switch_root /newroot /init' continues by hand"
+    exec setsid cttyhack sh
+}
+
+slot=
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in
+        ae350.slot=*) slot=${arg#ae350.slot=} ;;
+    esac
+done
+
+if [ -f /initrd.image ]; then
+    image=/initrd.image
+    echo "loader: system image from the initrd ($(stat -c %s /initrd.image) bytes)"
+else
+    [ -n "$slot" ] || slot=slot-a
+    case "$slot" in
+        slot-a|slot-b) ;;
+        *) fail "bad ae350.slot=$slot" ;;
+    esac
+    boot=
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        boot=$(findfs LABEL=BOOT 2>/dev/null) && break
+        sleep 1
+    done
+    [ -n "$boot" ] || fail "no partition labelled BOOT"
+    mount -t vfat -o ro,noatime "$boot" /boot || fail "cannot mount BOOT ($boot)"
+    image=/boot/$slot/rootfs.squashfs
+    [ -f "$image" ] || fail "missing $image"
+    echo "loader: system image $slot/rootfs.squashfs from $boot"
+fi
+
+mount -t squashfs -o loop,ro "$image" /lower || fail "cannot mount $image"
+mount -t tmpfs -o mode=755 tmpfs /rw || fail "cannot mount the overlay tmpfs"
+mkdir -p /rw/upper /rw/work
+mount -t overlay overlay -o lowerdir=/lower,upperdir=/rw/upper,workdir=/rw/work /newroot ||
+    fail "cannot mount the overlay"
+
+# Hand the mounts to the system: the image and the writable layer stay visible.
+mkdir -p /newroot/run/system/image /newroot/run/system/rw /newroot/boot
+mount --move /lower /newroot/run/system/image
+mount --move /rw /newroot/run/system/rw
+mountpoint -q /boot && mount --move /boot /newroot/boot
+echo "${slot:-initrd}" > /newroot/run/system/slot
+mount --move /dev /newroot/dev
+mount --move /sys /newroot/sys
+mount --move /proc /newroot/proc
+exec switch_root /newroot /init

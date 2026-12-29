@@ -47,8 +47,11 @@ def _need(failures, ok, message):
         failures.append(message)
 
 
-def judge(words, pc, mcause, load, image_bytes):
-    """Return a list of failures. An empty list is a suite pass."""
+def judge(words, pc, mcause, load, image_bytes, loopback_depth):
+    """Return a list of failures. An empty list is a suite pass.
+
+    ``loopback_depth`` is the selected hardware's loopback FIFO depth
+    (memory-map ``capabilities.loopback_depth``): the handshake case fills it."""
     failures = []
     if len(words) != WORDS:
         return ['result block is %d words, not %d' % (len(words), WORDS)]
@@ -94,7 +97,8 @@ def judge(words, pc, mcause, load, image_bytes):
     _need(failures, named['hs_errors'] == 0, 'handshake errors %#x' % named['hs_errors'])
     _need(failures, named['hs_matched'] == 4, 'handshake matches %d' % named['hs_matched'])
     _need(failures, named['hs_acks'] == 4, 'handshake acks %d' % named['hs_acks'])
-    _need(failures, named['hs_full'] == 16, 'handshake full level %d' % named['hs_full'])
+    _need(failures, named['hs_full'] == loopback_depth, 'handshake full level %d, expected %d' % (
+        named['hs_full'], loopback_depth))
     _need(failures, named['hs_order'] == 3, 'handshake order bits %#x' % named['hs_order'])
     _need(failures, named['hs_reuse'] == 0x73000001, 'handshake reuse %#x' % named['hs_reuse'])
     _need(failures, named['hs_rx'] == 0x74000002, 'handshake rx %#x' % named['hs_rx'])

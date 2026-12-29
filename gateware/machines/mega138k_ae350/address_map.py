@@ -66,6 +66,28 @@ DMA_SVC_BASE = CSR_BASE + 16384
 
 SENSE_BASE = CSR_BASE + 28672
 
+# System control page: watchdog and software system reset (peripherals/sysctl.py).
+# Found through the device tree, like the Ethernet/SFP/router pages; not in the
+# sysinfo device table.
+SYSCTL_BASE = CSR_BASE + 4096
+SYSCTL_ID = 0xae350704
+SYSCTL_CAP = 3                    # bit0 watchdog, bit1 system reset
+SYSCTL_WDT_CTRL = 0x10            # RW bit0 enable
+SYSCTL_WDT_TIMEOUT = 0x14         # RW milliseconds, 1..0xffffff; a write reloads
+SYSCTL_WDT_KICK = 0x18            # W SYSCTL_KICK_KEY reloads the counter
+SYSCTL_WDT_REMAINING = 0x1c       # R milliseconds left
+SYSCTL_RESET = 0x20               # W SYSCTL_RESET_KEY resets the whole system
+SYSCTL_RESET_CAUSE = 0x24         # R cause of the last reset, see SYSCTL_CAUSE_*
+SYSCTL_KICK_KEY = 0x6b69636b      # "kick"
+SYSCTL_RESET_KEY = 0x72737421     # "rst!"
+SYSCTL_CAUSE_POWER_ON = 0
+SYSCTL_CAUSE_KEY = 1
+SYSCTL_CAUSE_WATCHDOG = 2
+SYSCTL_CAUSE_SOFTWARE = 3
+# Absolute addresses for the U-Boot environment (no arithmetic there).
+SYSCTL_WDT_CTRL_ADDR = SYSCTL_BASE + SYSCTL_WDT_CTRL
+SYSCTL_WDT_TIMEOUT_ADDR = SYSCTL_BASE + SYSCTL_WDT_TIMEOUT
+
 WS2812_BASE = 4161208320
 
 IO_BASE = 4161273856
@@ -86,6 +108,9 @@ CSR_PAGE_BYTES = 4096
 ETH_BASE = 0xf80a0000
 SFP_BASE = 0xf80b0000
 GFX2D_BASE = 0xf80c0000
+ROUTER_BASE = 0xf80d0000
+ROUTER_ID = 0xae350d02
+EXT_INT_ROUTER = 11
 GFX2D_ID = 0xae350601
 GFX2D_CAP_FILL_RECT = 1 << 0
 GFX2D_CAP_COPY_AREA = 1 << 1
@@ -299,8 +324,6 @@ EXT_AHB_BASE = 3892314112
 EXT_AHB_SIZE = 128 << 20
 
 LOOPBACK_DATA = 3892641792
-
-LOOPBACK_DEPTH = 16
 
 DMAC_BASE = 4039114752
 
@@ -621,6 +644,10 @@ OS_DTB_BYTES = 0x00010000
 # reserved-memory nodes into the Linux tree loaded at os.dtb.
 OS_FIRMWARE_FDT_BASE = OS_DTB_BASE + OS_DTB_BYTES
 OS_FIRMWARE_FDT_BYTES = 0x00010000
+# Initrd the BIOS loads for a development boot (the router's rootfs.squashfs);
+# Linux keeps it reserved until the loader has copied it out.
+OS_INITRD_BASE = 0x10000000
+OS_INITRD_BYTES = 0x04000000
 OS_KERNEL_ALIGN = 0x00400000  # Sv32 Linux maps the kernel with 4 MiB pages
 OS_PAGE_OFFSET = 0xc0000000   # must equal CONFIG_PAGE_OFFSET
 OS_VMALLOC_BYTES = 0x20000000  # Linux Sv32: half of the 1 GiB kernel VA space
@@ -653,6 +680,7 @@ DDR_LAYOUT = (
     ('os.uboot', OS_UBOOT_BASE, OS_UBOOT_BYTES, ('bios', 'os')),
     ('os.dtb', OS_DTB_BASE, OS_DTB_BYTES, ('bios', 'os')),
     ('os.firmware-fdt', OS_FIRMWARE_FDT_BASE, OS_FIRMWARE_FDT_BYTES, ('os',)),
+    ('os.initrd', OS_INITRD_BASE, OS_INITRD_BYTES, ('bios', 'os')),
 )
 
 class AddressMap:
@@ -672,6 +700,22 @@ class AddressMap:
         self.USER_FLASH_BYTES = machine.board.resources[
             machine.devices.flash
         ].size_bytes
+        # Optional peripherals resolved from machine.json.
+        self.VIDEO_PRESENT = int(bool(getattr(machine.devices, 'video', None)))
+        self.AUDIO_PRESENT = int(bool(getattr(machine.devices, 'audio', None) and getattr(machine.devices, 'microphones', ())))
+        self.WS2812_PRESENT = int(bool(getattr(machine.devices, 'ws2812', None)))
+        self.USB_PRESENT = int(machine.clocks.usb is not None)
+        # Onboard RGMII management port (RTL8211). Off frees ~2.7k FFs and
+        # ~28 block RAMs; the CSR page then reads as zero so firmware probes
+        # see no PHY instead of a bus error.
+        self.ETH_PRESENT = int(bool(getattr(machine.devices, 'ethernet', None)))
+        self.GFX2D_PRESENT = int(bool(getattr(machine.rtl, 'gfx2d', True)))
+        # Loopback FIFO depth (DMA service +0x24 reports it). The DMA suite's
+        # first handshake case queues four words, so four is the minimum.
+        self.LOOPBACK_DEPTH = machine.rtl.loopback_depth
+        # XGMII character counters at SFP +0x40/+0x80; without them those words
+        # read as zero and SFP global status bit 8 is clear.
+        self.SFP_RX_MONITOR = int(bool(machine.rtl.sfp_rx_monitor))
         # The SFP+ controller is built only when the machine binds both cages.
         self.SFP_PRESENT = int(
             bool(
@@ -690,7 +734,10 @@ class AddressMap:
         self.GPIO_IRQ_MASK = gpio['irq_mask']
         self.ROM_CODE_BYTES = self.ROM_SIZE
         sfp_window = (
-            (('sfp-csr', self.SFP_BASE, 4096, 'SFP-10GBASE-R-controller'),)
+            (
+                ('sfp-csr', self.SFP_BASE, 4096, 'SFP-10GBASE-R-controller'),
+                ('router-csr', self.ROUTER_BASE, 4096, 'dual-10G-hardware-router'),
+            )
             if self.SFP_PRESENT
             else ()
         )
@@ -708,8 +755,8 @@ class AddressMap:
             ('dlm', self.DLM_BASE, self.DLM_SIZE, 'hard-local-memory'),
             ('platform-csr', self.CSR_BASE, self.CSR_SIZE, 'implemented'),
             ('periph-csr', 4160815104, 524288, 'audio-mic-video-ws2812-board-io'),
-            ('ethernet-csr', self.ETH_BASE, 4096, 'PHY-management-and-DDR-DMA-ring'),
-        ) + sfp_window + (
+        ) + ((('ethernet-csr', self.ETH_BASE, 4096, 'PHY-management-and-DDR-DMA-ring'),)
+             if self.ETH_PRESENT else ()) + sfp_window + (
             (
                 'ext-ahb',
                 self.EXT_AHB_BASE,
@@ -734,36 +781,7 @@ class AddressMap:
         twi_res = self.machine.board.resources[self.machine.devices.twi_mux]
         sd_res = self.machine.board.resources[self.machine.devices.sd]
 
-        return dict(
-            ethernet_management=dict(
-                csr=self.ETH_BASE,
-                clock_hz=25000000,
-                backend='clause22-mdio+liteeth-dma-ring',
-                packets=dict(
-                    clock_hz=self.machine.clocks.ethernet_tx,
-                    mtu=1530,
-                    id_offset=0x10,
-                    version=2,
-                    data_width=32,
-                    tx_storage_clock_hz=self.FABRIC_HZ,
-                    descriptor_bytes=32,
-                    ring_max=256,
-                    irq=self.EXT_INT_ETHERNET,
-                    io_delays='PHY-TX-RX-2ns',
-                    rx_data_delay_ps=self.machine.rtl.ethernet_rx_delay_ps,
-                    rx_timing='routed-ddr-input-v1',
-                    tx_timing='routed-ddr-skew-v1',
-                    transport='DDR-descriptor-rings',
-                ),
-            ),
-            usb=dict(
-                csr=self.USB_BASE,
-                clock_hz=self.machine.clocks.usb,
-                speed='full',
-                backend='OHCI-Wishbone-DDR',
-                irq=14,
-                diagnostic_offsets=[0x100, 0x104, 0x108],
-            ),
+        info = dict(
             cpu='ae350-rv32imac',
             image_version=1,
             load=self.DDR_CODE,
@@ -810,7 +828,82 @@ class AddressMap:
                 ),
                 pins={name: list(sig.pins) for name, sig in sd_res.signals.items()},
             ),
-            video=dict(
+            memories=self.WINDOWS,
+            reserved=self.SUBRANGES,
+            registers=dict(
+                ddr_status=self.STATUS_ADDR,
+                calib_cycles=self.CALIB_CYCLES_ADDR,
+                reads=self.READ_COUNT_ADDR,
+                writes=self.WRITE_COUNT_ADDR,
+                write_trace=self.WRITE_TRACE_ADDR,
+                read_trace=self.READ_TRACE_ADDR,
+                gpio=self.GPIO_BASE,
+                ws2812=self.WS2812_BASE,
+                board_io=self.IO_BASE,
+                sense=self.SENSE_BASE,
+                sysctl=self.SYSCTL_BASE,
+                plic=self.PLIC_BASE,
+            ),
+            gpio=dict(
+                leds=list(binding['led_bits']),
+                buttons=list(binding['button_bits']),
+                inject=binding['inject_bit'],
+                irq_mask=binding['irq_mask'],
+                led_active_low=[int(item) for item in binding['led_active_low']],
+                button_active_low=[int(item) for item in binding['button_active_low']],
+            ),
+            loader=dict(
+                max_bytes=self.DDR_CODE_MAX,
+                stack_top=self.PAYLOAD_STACK_TOP,
+            ),
+            uart=dict(base=self.UART_BASE, baud=115200),
+            capabilities=dict(
+                atomics='none',
+                cache='write-back',
+                loader='ae350-20k-frame-v1',
+                dmac='exported-unproven',
+                ext_ahb='loopback',
+                loopback_depth=self.LOOPBACK_DEPTH,
+                fabric_reader='RGB565-scanout' if self.VIDEO_PRESENT else 'none',
+                board_io='led-register-and-hard-gpio-inputs',
+                ws2812='shared-core' if self.WS2812_PRESENT else 'none',
+                fan='pwm-percent-25khz',
+                temperature='die-quarter-degree',
+            ),
+        )
+        if self.ETH_PRESENT:
+            info['ethernet_management'] = dict(
+                csr=self.ETH_BASE,
+                clock_hz=25000000,
+                backend='clause22-mdio+liteeth-dma-ring',
+                packets=dict(
+                    clock_hz=self.machine.clocks.ethernet_tx,
+                    mtu=1530,
+                    id_offset=0x10,
+                    version=2,
+                    data_width=32,
+                    tx_storage_clock_hz=self.FABRIC_HZ,
+                    descriptor_bytes=32,
+                    ring_max=256,
+                    irq=self.EXT_INT_ETHERNET,
+                    io_delays='PHY-TX-RX-2ns',
+                    rx_data_delay_ps=self.machine.rtl.ethernet_rx_delay_ps,
+                    rx_timing='routed-ddr-input-v1',
+                    tx_timing='routed-ddr-skew-v1',
+                    transport='DDR-descriptor-rings',
+                ),
+            )
+        if self.USB_PRESENT:
+            info['usb'] = dict(
+                csr=self.USB_BASE,
+                clock_hz=self.machine.clocks.usb,
+                speed='full',
+                backend='OHCI-Wishbone-DDR',
+                irq=14,
+                diagnostic_offsets=[0x100, 0x104, 0x108],
+            )
+        if self.VIDEO_PRESENT:
+            info['video'] = dict(
                 csr=self.VIDEO_BASE,
                 width=640,
                 height=480,
@@ -835,19 +928,18 @@ class AddressMap:
                 memory='round-robin-single-outstanding-DDR3-UI',
                 abi=self.ABI_VERSION,
                 registers=self.VIDEO_REGS,
-            ),
-            gfx2d=dict(
+            )
+        if self.GFX2D_PRESENT:
+            info['gfx2d'] = dict(
                 csr=self.GFX2D_BASE,
                 abi=self.ABI_VERSION,
-                # ABI-level capability set: part of image_abi(), so it stays
-                # fixed. Builds without the shader clear CAP_SHADER/CAP_LUT
-                # in the runtime CAP register, which drivers probe.
                 cap=self.GFX2D_CAP,
                 irq=self.EXT_INT_GFX2D,
                 registers=self.GFX2D_REGS,
                 stage=1,
-            ),
-            audio=dict(
+            )
+        if self.AUDIO_PRESENT:
+            info['audio'] = dict(
                 pins=self.io.audio_binding(),
                 sample_rate=48000,
                 tx=dict(
@@ -877,48 +969,21 @@ class AddressMap:
                     pcm='mono-s24-in-s32-le',
                     abi=self.ABI_VERSION,
                 ),
-            ),
-            memories=self.WINDOWS,
-            reserved=self.SUBRANGES,
-            registers=dict(
-                ddr_status=self.STATUS_ADDR,
-                calib_cycles=self.CALIB_CYCLES_ADDR,
-                reads=self.READ_COUNT_ADDR,
-                writes=self.WRITE_COUNT_ADDR,
-                write_trace=self.WRITE_TRACE_ADDR,
-                read_trace=self.READ_TRACE_ADDR,
-                gpio=self.GPIO_BASE,
-                ws2812=self.WS2812_BASE,
-                board_io=self.IO_BASE,
-                sense=self.SENSE_BASE,
-                plic=self.PLIC_BASE,
-            ),
-            gpio=dict(
-                leds=list(binding['led_bits']),
-                buttons=list(binding['button_bits']),
-                inject=binding['inject_bit'],
-                irq_mask=binding['irq_mask'],
-                led_active_low=[int(item) for item in binding['led_active_low']],
-                button_active_low=[int(item) for item in binding['button_active_low']],
-            ),
-            loader=dict(
-                max_bytes=self.DDR_CODE_MAX,
-                stack_top=self.PAYLOAD_STACK_TOP,
-            ),
-            uart=dict(base=self.UART_BASE, baud=115200),
-            capabilities=dict(
-                atomics='none',
-                cache='write-back',
-                loader='ae350-20k-frame-v1',
-                dmac='exported-unproven',
-                ext_ahb='loopback',
-                fabric_reader='RGB565-scanout',
-                board_io='led-register-and-hard-gpio-inputs',
-                ws2812='shared-core',
-                fan='pwm-percent-25khz',
-                temperature='die-quarter-degree',
-            ),
-        )
+            )
+        if self.SFP_PRESENT:
+            info['sfp'] = dict(
+                csr=self.SFP_BASE,
+                ports=['sfp0', 'sfp1'],
+                rx_monitor=bool(self.SFP_RX_MONITOR),
+            )
+            info['router'] = dict(
+                csr=self.ROUTER_BASE,
+                id=self.ROUTER_ID,
+                irq=self.EXT_INT_ROUTER,
+                ports=['sfp0', 'sfp1'],
+                dma_hdr_bytes=16,
+            )
+        return info
 
     def image_abi(self):
         import json
@@ -968,6 +1033,7 @@ class AddressMap:
             ('irq', self.IRQ_BASE),
             ('dma-service', self.DMA_SVC_BASE),
             ('sense', self.SENSE_BASE),
+            ('sysctl', self.SYSCTL_BASE),
         ):
             if not self.CSR_BASE <= base < base + 4096 <= self.CSR_BASE + self.CSR_SIZE:
                 errors.append(name + ' page escapes the platform CSR window')
@@ -1106,6 +1172,7 @@ class AddressMap:
                 dtb=self.OS_DTB_BASE,
                 uboot=[self.OS_UBOOT_BASE, self.OS_UBOOT_BYTES],
                 firmware_fdt=[self.OS_FIRMWARE_FDT_BASE, self.OS_FIRMWARE_FDT_BYTES],
+                initrd=[self.OS_INITRD_BASE, self.OS_INITRD_BYTES],
                 page_offset=self.OS_PAGE_OFFSET,
                 vmalloc=[
                     self.OS_PAGE_OFFSET - self.OS_VMALLOC_BYTES,

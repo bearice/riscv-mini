@@ -38,6 +38,7 @@ AE350_CLOSURE = (
     'gateware/machines/mega138k_ae350/peripherals/ethernet_dma.py',
     'gateware/machines/mega138k_ae350/peripherals/ethernet_rgmii.py',
     'gateware/machines/mega138k_ae350/peripherals/ethernet_sfp_10g.py',
+    'gateware/machines/mega138k_ae350/peripherals/xgmac128.py',
     'gateware/machines/mega138k_ae350/peripherals/sfp_bridge.py',
     'gateware/vendor/gowin_gw5ast/sfp_pll_156m/gowin_pll.v',
     'gateware/vendor/gowin_gw5ast/sfp_mac_10g/Ten_Giga_Ethernet_MAC.v',
@@ -75,6 +76,7 @@ AE350_CLOSURE = (
     'gateware/machines/mega138k_ae350/machine.json',
     'gateware/machines/mega138k_ae350/peripherals/board_io.py',
     'gateware/machines/mega138k_ae350/peripherals/board_sense.py',
+    'gateware/machines/mega138k_ae350/peripherals/sysctl.py',
     'gateware/machines/mega138k_ae350/peripherals/audio.py',
     'gateware/machines/mega138k_ae350/peripherals/video.py',
     'gateware/machines/mega138k_ae350/peripherals/gfx2d.py',
@@ -83,9 +85,31 @@ AE350_CLOSURE = (
     'gateware/machines/mega138k_ae350/peripherals/gfx3d_raster.py',
     'gateware/machines/mega138k_ae350/peripherals/gfx3d_tmem.py',
     'gateware/machines/mega138k_ae350/peripherals/gfx3d_cmd.py',
+    'gateware/machines/mega138k_ae350/peripherals/gfx3d_readahead.py',
     'gateware/machines/mega138k_ae350/fabric.py',
     'gateware/machines/mega138k_ae350/soc.py',
     'gateware/machines/mega138k_ae350/ports.py',
+    'gateware/machines/mega138k_ae350/cdc_lean.py',
+    'gateware/machines/mega138k_ae350/onehot_fsm.py',
+    'gateware/stable_names.py',
+    'gateware/devices/gpio/activity.py',
+    'gateware/devices/video/__init__.py',
+    'gateware/devices/video/hdmi/__init__.py',
+    'gateware/machines/mega138k_ae350/peripherals/router/__init__.py',
+    'gateware/machines/mega138k_ae350/peripherals/router/hash_lpm.py',
+    'gateware/machines/mega138k_ae350/peripherals/router/layout.py',
+    'gateware/machines/mega138k_ae350/peripherals/router/lpm_model.py',
+    'gateware/machines/mega138k_ae350/peripherals/router/nexthop_table.py',
+    'gateware/machines/mega138k_ae350/peripherals/router/parser.py',
+    'gateware/machines/mega138k_ae350/peripherals/router/pkt_buffer.py',
+    'gateware/machines/mega138k_ae350/peripherals/router/priority.py',
+    'gateware/machines/mega138k_ae350/peripherals/router/rewriter.py',
+    'gateware/machines/mega138k_ae350/peripherals/router/router_dma.py',
+    'gateware/machines/mega138k_ae350/peripherals/router/router_top.py',
+    'gateware/machines/mega138k_ae350/peripherals/router/tun_cam.py',
+    'gateware/machines/mega138k_ae350/peripherals/router/tun_fifo.py',
+    'gateware/machines/mega138k_ae350/peripherals/router/tunnel.py',
+    'gateware/machines/mega138k_ae350/peripherals/router/vif_table.py',
 )
 
 AE350_SCRIPTS = (
@@ -344,14 +368,19 @@ def rtl(store, run, cpu, boot, board, component, plan=False, synthesize=False, p
                               dlm=dict(base=ae350_map.DLM_BASE, size=ae350_map.DLM_SIZE)),
                 ddr=False, fabric_peripherals=False, fr_apb_base=0xf8000000))
         else:
-            from gateware.machines.mega138k_ae350.video_modes import MODES, pll_config
-            video_actual = dict(pixel_hz=pll_config(MODES[0].pixel_hz)['actual_hz'])
-            video_actual['serializer_hz'] = video_actual['pixel_hz'] * 5
+            clocks_info = dict(sys_hz=machine_config.clocks.sys, cpu_hz=machine_config.clocks.cpu)
+            if machine_config.clocks.video is not None:
+                from gateware.machines.mega138k_ae350.video_modes import MODES, pll_config
+                video_actual = dict(pixel_hz=pll_config(MODES[0].pixel_hz)['actual_hz'])
+                video_actual['serializer_hz'] = video_actual['pixel_hz'] * 5
+                clocks_info.update(
+                    requested=dict(pixel_hz=machine_config.clocks.video,
+                                   serializer_hz=machine_config.clocks.video * 5),
+                    actual=video_actual,
+                )
             write(work / 'memory-map.json', dict(
                 ethernet=ae350_map.interface().get('ethernet_management',{}),
-                clocks=dict(requested=dict(pixel_hz=machine_config.clocks.video,
-                                           serializer_hz=machine_config.clocks.video * 5),
-                            actual=video_actual),
+                clocks=clocks_info,
                 memories=dict(rom=dict(base=ae350_map.ROM_BASE, size=ae350_map.ROM_SIZE,
                                        implementation='SDK-Flash-U4-offset-0x600000'),
                               ilm=dict(base=ae350_map.ILM_BASE, size=ae350_map.ILM_SIZE),

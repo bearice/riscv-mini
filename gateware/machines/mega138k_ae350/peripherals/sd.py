@@ -11,6 +11,7 @@ from litex.soc.interconnect import stream, wishbone
 from litex.soc.interconnect.csr import CSR, CSRStorage, CSRStatus
 from gateware.machines.mega138k_ae350.peripherals.sd_phy import SDPHY
 from gateware.vendor.litesdcard.sdcore import SDCore
+from gateware.machines.mega138k_ae350.sd_cdc import name_memory
 from litex.soc.interconnect.ahb import AHBInterface
 from gateware.machines.mega138k_ae350.peripherals.audio import AudioData
 from gateware.machines.mega138k_ae350 import address_map as amap
@@ -80,6 +81,7 @@ class SDTransport(LiteXModule):
         self.comb += phy.datar.source.connect(self.receive_pipe.sink)
         self.core = SDCore(SimpleNamespace(cmdw=SimpleNamespace(sink=self.command_pipe.sink),cmdr=SimpleNamespace(sink=self.responses.sink,source=self.responses.source),dataw=phy.dataw,
             datar=SimpleNamespace(sink=self.read_requests.sink,source=self.receive_pipe.source)),buffered_data=True)
+        name_memory(self.core.data_read_fifo, 'ae350_sd_rd_fifo')
         self.comb += [self.read_requests.reset.eq(self.core.fsm.ongoing('IDLE')),
                       self.read_buffer.reset.eq(self.core.fsm.ongoing('IDLE')),
                       self.receive_pipe.reset.eq(self.core.fsm.ongoing('IDLE'))]

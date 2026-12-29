@@ -4,12 +4,16 @@
 #include <limits.h>
 static FATFS volume;
 static unsigned mounted;
+static int mount_result;
 static struct {FIL file;unsigned used,writable;} handles[6];
+/* FatFs result of the last mount attempt; -1: refused while files are open. */
+int bios_mount_result(void) {return mount_result;}
 int bios_mount(void) {
     if(mounted && !ae350_sd_status())return 0;
-    for(unsigned i=0;i<6;i++)if(handles[i].used)return -1;
+    for(unsigned i=0;i<6;i++)if(handles[i].used) {mount_result=-1;return -1;}
     mounted=0;f_mount(0,"",0);
-    if(f_mount(&volume,"",1)!=FR_OK)return -1;
+    mount_result=f_mount(&volume,"",1);
+    if(mount_result!=FR_OK)return -1;
     mounted=1;return 0;
 }
 int bios_unmount(void) {

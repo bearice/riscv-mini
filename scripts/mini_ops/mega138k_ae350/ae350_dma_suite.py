@@ -33,6 +33,10 @@ def perform(args):
         image = ae350_image.build(payload, abi)
         (op.path / 'image.bin').write_bytes(image)
         fs = root / 'gateware/impl/pnr/project.fs'
+        # The handshake case fills the loopback FIFO: take its depth from the
+        # selected hardware's machine description (16 before it was an option).
+        from modular.machines.mega138k_ae350.ae350 import machine_for_cpu
+        loopback_depth = machine_for_cpu(store, manifest['dependencies']['cpu']).rtl.loopback_depth
         op.report.update(artifact=ref, fs_sha256=file_hash(fs), rom_build_id=build_id,
                          payload_artifact=payload_ref, payload_sha256=file_hash(payload_file(payload_root)),
                          payload_bytes=len(payload), flash_written=False,
@@ -68,7 +72,7 @@ def perform(args):
         words = [int.from_bytes(raw[i:i + 4], 'little') for i in range(0, len(raw), 4)]
         pc = cpu.register(0x7b1)
         mcause = cpu.register(0x342)
-        failures = judge(words, pc, mcause, amap.DDR_CODE, len(payload))
+        failures = judge(words, pc, mcause, amap.DDR_CODE, len(payload), loopback_depth)
         op.record('results', stage=hex(stage), polls=polls[:40],
                   pc=hex(pc), mcause=hex(mcause), **observe(words))
         op.record('assertions', failures=failures, passed=not failures)

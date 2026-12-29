@@ -571,6 +571,9 @@ static int ae350_eth_probe(struct platform_device *pdev)
 	if (!ndev)
 		return -ENOMEM;
 	SET_NETDEV_DEV(ndev, dev);
+	/* Onboard management port; the SFP+ router ports are xe0 and xe1
+	 * (riscv_mini_ae350_router.c). */
+	strscpy(ndev->name, "fxp0", IFNAMSIZ);
 	priv = netdev_priv(ndev);
 	priv->ndev = ndev;
 	priv->dev = dev;

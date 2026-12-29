@@ -96,7 +96,11 @@ def native(store, source, output, layout, dtb, log, payload=None):
         # FW_PAYLOAD=y also lists upstream's test payload, which needs atomics.
         firmware = output/'platform/generic/firmware'
         goals = [str(firmware/'fw_payload.elf'), str(firmware/'fw_payload.bin')]
-    command += ['FW_FDT_PATH='+str(dtb)]
+        # U-Boot's control FDT travels inside fw_payload.
+        command += ['FW_FDT_PATH='+str(dtb)]
+    # fw_jump takes the DTB the BIOS loaded into os.dtb (a1): an embedded copy
+    # would be relocated over it and lose /chosen (initrd range, bootargs).
+    # The build still compiles mega138k_ae350.dtb and delivers it beside fw_jump.bin.
     # OpenSBI tracks neither flags nor a moved source tree; objects from another command are stale.
     stamp = output/'.mini-native-command'
     if not stamp.exists() or stamp.read_text() != '\n'.join(command):

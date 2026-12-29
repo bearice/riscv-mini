@@ -509,16 +509,31 @@ static void usb_storage_test(int readonly)
 static void network_test(const char *host)
 {
     long fd=call(198,2,2,0,0,0,0); if(fd<0) die("IPv4 socket");
-    char req[40]={0}; const char name[]="eth0";
+    /* "network HOST [PORT [IFACE]]": IFACE defaults to the RGMII port, fxp0 on
+     * AE350 (the SFP+ router ports are xe0/xe1)
+     * and eth0 elsewhere. */
+    char req[40]={0},name[16]="eth0",path[48];
+    { long probe=open_file("/sys/class/net/fxp0",0);
+      if(probe>=0) { close_file(probe); name[0]='f'; name[1]='x'; name[2]='p'; name[3]='0'; } }
+    const char *iface=host; unsigned spaces=0;
+    while(*iface && spaces<2) if(*iface++==' ') spaces++;
+    if(spaces==2) {
+        unsigned n=0; while(iface[n] && n+1<sizeof(name)) { name[n]=iface[n]; n++; } name[n]=0;
+        if(!n || iface[n]) die("interface name");
+    }
     for(unsigned i=0;i<sizeof(name);i++) req[i]=name[i];
+    { const char a[]="/sys/class/net/",b[]="/carrier"; unsigned n=0;
+      for(unsigned i=0;a[i];i++) path[n++]=a[i];
+      for(unsigned i=0;name[i];i++) path[n++]=name[i];
+      for(unsigned i=0;i<sizeof(b);i++) path[n++]=b[i]; }
     *(unsigned short *)(req+16)=2; req[20]=169; req[21]=254; req[22]=20; req[23]=20;
     if(ioctl_file(fd,0x8916,req)) die("IPv4 address");
     req[20]=255; req[21]=255; req[22]=0; req[23]=0;
     if(ioctl_file(fd,0x891c,req) || ioctl_file(fd,0x8913,req)) die("IPv4 netmask/flags");
     *(unsigned short *)(req+16)|=1; if(ioctl_file(fd,0x8914,req)) die("netdev up");
     char carrier[8];
-    for(unsigned i=0;i<80;i++) { load_file("/sys/class/net/eth0/carrier",carrier,sizeof(carrier)); if(carrier[0]=='1') break; delay_ms(100); }
-    if(carrier[0]!='1') die("Ethernet PHY link");
+    for(unsigned i=0;i<80;i++) { load_file(path,carrier,sizeof(carrier)); if(carrier[0]=='1') break; delay_ms(100); }
+    if(carrier[0]!='1') die("network link");
     unsigned char address[16]={2,0,0xb6,0x4a}; /* port 46666 in network byte order */
     for(unsigned i=0;i<4;i++) {
         unsigned n=0; if(*host<'0' || *host>'9') die("host IPv4 syntax");
@@ -529,7 +544,7 @@ static void network_test(const char *host)
     if(*host==' ') {
         peer_port=0; host++;
         while(*host>='0' && *host<='9') peer_port=peer_port*10+*host++-'0';
-        if(*host || !peer_port || peer_port>65535) die("host UDP port");
+        if((*host && *host!=' ') || !peer_port || peer_port>65535) die("host UDP port");
     }
     address[2]=peer_port>>8; address[3]=peer_port;
     long long timeout[2]={3,0};
@@ -542,6 +557,7 @@ static void network_test(const char *host)
         if(n!=sizeof(received) || checksum(sent,sizeof(sent))!=checksum(received,sizeof(received))) { text("UDP recv errno="); number(-n); text("\n"); die("UDP echo"); }
     }
     close_file(fd); read_file("/proc/net/dev");
+    text("network interface "); text(name); text("\n");
     text("SELFTEST Ethernet-IRQ/ring-DMA/IPv4/UDP-32x1000 PASS\n");
 }
 void mini_main(long *stack)
@@ -573,7 +589,7 @@ void mini_main(long *stack)
     read_file("/proc/interrupts");
     read_file("/proc/tty/driver/serial");
 #endif
-    text("Commands: help, uname, mem, cpu, uptime, test, irqs, serial, fb, fbstat, devices, usb, usb-readonly, dmesg, network HOST, reboot\n");
+    text("Commands: help, uname, mem, cpu, uptime, test, irqs, serial, fb, fbstat, devices, usb, usb-readonly, dmesg, network HOST [PORT [IFACE]], reboot\n");
     for (;;) {
         char command[64]; unsigned n = 0; char c;
         text("linux-mini> ");

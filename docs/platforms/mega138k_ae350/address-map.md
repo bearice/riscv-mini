@@ -34,7 +34,7 @@ ROM 保持0x80000000是本项目的启动选择，并非硬核复位向量不可
 | 基址 | 预留大小 | 用途 |
 | --- | --- | --- |
 | 0xf8000000 | 4KiB | SYSINFO：平台ID、ABI、构建ID、能力、设备表入口 |
-| 0xf8001000 | 4KiB | 时钟/复位：各域配置频率、测量值/有效位、允许的软件复位 |
+| 0xf8001000 | 4KiB | 系统控制（sysctl）：看门狗、软件整机复位、上次复位原因，见下文。各域频率测量尚未实现 |
 | 0xf8002000 | 4KiB | fabric IRQ聚合：pending、mask、ack、来源诊断 |
 | 0xf8003000 | 4KiB | DDR/互连诊断：校准、超时、首错、仲裁与观测 |
 | 0xf8004000 | 4KiB | DMA fabric服务：端点能力、握手映射、仲裁QoS/错误；不复制硬DMAC通道寄存器 |
@@ -54,6 +54,30 @@ ROM 保持0x80000000是本项目的启动选择，并非硬核复位向量不可
 | 0xf80a0000 | 4KiB | Ethernet：PHY 管理、MAC 状态与 DDR DMA 描述符环；实板 RX CRC 尚未解决 |
 | 0xf80c0000 | 4KiB | GFX2D / GFX3D：2D 块加速、4 级可编程着色器（`+0x000..+0x0B8`）与 3D 三角形光栅/透视/Z CSR（`+0x100..+0x188`） |
 | 0xf80c1000–0xfbffffff | 其余空间 | 后续外设保留 |
+
+### 系统控制页（0xf8001000）
+
+`gateware/machines/mega138k_ae350/peripherals/sysctl.py`。软件经 DTS 节点 `riscv-mini,ae350-sysctl` 找到它，不进 SYSINFO 设备表。
+
+| 偏移 | 名称 | 说明 |
+| --- | --- | --- |
+| 0x00 / 0x04 / 0x08 | ID / ABI / CAP | `0xae350704`；CAP bit0 看门狗、bit1 整机复位 |
+| 0x10 | WDT_CTRL | bit0 使能；写 1 时从 TIMEOUT 重装。其余位必须为 0 |
+| 0x14 | WDT_TIMEOUT | 毫秒，1..0xffffff；写入即重装。复位值 120000 |
+| 0x18 | WDT_KICK | 只写，`0x6b69636b`（"kick"）重装 |
+| 0x1c | WDT_REMAINING | 只读，剩余毫秒 |
+| 0x20 | RESET | 只写，`0x72737421`（"rst!"）立即整机复位 |
+| 0x24 | RESET_CAUSE | 只读：0 上电/重新配置，1 RESET 键，2 看门狗，3 软件 |
+
+键值错误或越界的写入返回总线错误，不改变状态。看门狗每次复位后关闭。
+
+看门狗超时和软件复位都走 RESET 键的路径（复位请求按上升沿触发：sysctl 页的请求要等 sys 域恢复、被它自己的复位清掉之后才会重新生效，否则 PLL 一放开就会被再次压住）：复位请求同步进无复位的 `input` 域（50 MHz 晶振），重装 RESET 键计数器，把 fabric PLL（sys/cpu，即 AE350 核和全部 fabric 外设）、DDR PLL、路由 PLL（rtr、10G MAC，有 SFP 时）和 HDMI PLL（有视频时）一起压住约 1.3 ms；RGMII PLL 随 sys 复位重启。FPGA 不重新配置，启动从 Flash ROM 重新开始。AE350 硬核自带的 ATCWDT200 没有启用：它只复位 CPU，fabric DMA 主设备和 DDR 会继续运行。复位原因记在 `input` 域，复位后读 RESET_CAUSE 得到。
+
+DDR PLL 也要压住：mem 域和 AE350 的 DDR 端口跑在 DDR 控制器输出的 UI 时钟上。只给控制器 `rst_n`、PLL 和内存时钟照常运行时，在 Linux 运行中（有 DDR 流量）复位，复位后的第一次 DDR 读约一半得到总线错误（ROM `ERR TRAP mcause=5`），而控制器报告校准已完成（8 次中 4 次）。压住 DDR PLL 后 8 次全部正常。这时 DDR 时钟停下，PLL_INIT 重新搜索锁定（hold 结束后还要数毫秒）。控制器是同步复位：它的 `rst_n`（~sys 复位）只在自己时钟停着时为低，所以并不重新初始化，而是冻结，PLL 重新锁定后带着原来的校准继续运行（实测热复位后校准完成信号一直为 1）。这与 FPGA 配置后的冷启动不同。
+
+因此 CPU 放行（`clock.DDRRelease`）要求：本次 sys 复位之后先看到同步后的 DDR PLL 锁定或校准完成为低（热复位时是 PLL_INIT 搜索期间的锁定），之后两者都为高并持续 5000 个 sys 周期（100 µs，留给 DRAM DLL 在时钟恢复后重新锁定，512 tCK）。只看电平会在 DDR 时钟还停着时放开 CPU：实测热复位后 `calib_cycles`（0xf8003004）为 0。修正后它记录复位到放行的周期数，热复位后应约等于 PLL_INIT 搜索加 settle 的时间，不为 0。250 ms 的校准看门狗照常兜底：超时也会放开 CPU，STATUS bit2 置位，ROM 判定 DDR 不可用。
+
+`hold` 是 `input` 域的寄存器，不直接接管脚：短于一个输入周期的毛刺不会到达任何 PLL 复位（DDR PLL 的 PLL_INIT 在复位上异步清零），否则计数器和原因寄存器根本看不到它。因此每次复位都是完整并有记录的 hold；RESET 键经两级同步生效，比管脚晚 3 个输入周期。配置开始时板上的复位网络可能还没充好电，键线仍处于按下电平；这属于上电复位，原因仍是 0。只有在上电 hold 结束且键线保持松开之后的按下才记为 1，所以上电沿上的抖动仍记为上电复位。
 
 HDMI CSR控制帧地址，但像素流由fabric专用DDR reader读取；它不要求像素数据每帧经过APB，也不默认长期占用硬DMAC通道。LCD相关槽不建立。
 

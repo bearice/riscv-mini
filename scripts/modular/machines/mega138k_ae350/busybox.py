@@ -1,4 +1,4 @@
-"""Build the AE350 TinyCore-style RV32IMFD (no-A) Xfbdev + OpenGL/GLX rootfs."""
+"""Build the AE350 RV32IMFD (no-A) rootfs: Xfbdev + OpenGL/GLX, Tiny Core desktop, or router."""
 import gzip
 import hashlib
 import json
@@ -107,6 +107,37 @@ DESKTOP_SOURCES = {
     ),
 }
 
+# Router profile: no X11; full iproute2, ethtool, dropbear, e2fsprogs and the Junos-style cli.
+# The system is a squashfs (rootfs.squashfs, one per A/B slot); the kernel embeds only a
+# small loader initramfs (loader.cpio) that mounts it under a tmpfs overlay.
+ROUTER_SOURCES = {
+    'libmnl-1.0.5.tar.bz2': (
+        'https://www.netfilter.org/projects/libmnl/files/libmnl-1.0.5.tar.bz2',
+        '274b9b919ef3152bfb3da3a13c950dd60d6e2bcd54230ffeca298d03b40d0525',
+    ),
+    'iproute2-6.18.0.tar.xz': (
+        'https://www.kernel.org/pub/linux/utils/net/iproute2/iproute2-6.18.0.tar.xz',
+        '6ba520e1975e4c50dc931eeae91ea37c198b8a173744885f8895b84325f9d456',
+    ),
+    'ethtool-6.15.tar.xz': (
+        'https://www.kernel.org/pub/software/network/ethtool/ethtool-6.15.tar.xz',
+        '9477c365114d910120aaec5336a1d16196c833d8486f7c6da67bedef57880ade',
+    ),
+    'dropbear-2026.95.tar.bz2': (
+        'https://matt.ucc.asn.au/dropbear/releases/dropbear-2026.95.tar.bz2',
+        '931b8ed5e8f5493951af656bf0e52164e7cc49a073f8942fabb580472680ad36',
+    ),
+    'e2fsprogs-1.47.4.tar.xz': (
+        'https://www.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.4/e2fsprogs-1.47.4.tar.xz',
+        'fd5bf388cbdbe006a3d3b318d983b2948382440acc85a87f1e7d108653e8db0b',
+    ),
+}
+BASE_SOURCES = ('musl-1.2.5.tar.gz', 'busybox-1.37.0.tar.bz2', 'zlib-1.3.1.tar.xz')
+ROUTER_BINARIES = ('busybox', 'ip', 'tc', 'ss', 'bridge', 'ethtool', 'dropbearmulti', 'mke2fs', 'e2fsck',
+                   'tune2fs', 'cli')
+# Development boots hand the squashfs to the kernel as an initrd: it must fit os.initrd.
+MAX_ROOTFS_SQUASHFS_BYTES = 64 * 1024 * 1024
+
 MAX_INITRD_GZ_BYTES = int(5.2 * 1024 * 1024)
 
 NIX_TOOLS = (
@@ -151,10 +182,11 @@ def _ensure_sources(store, sources):
     return cache
 
 
-def _recipe(store, sources):
+def _recipe(store, sources, router=False):
     root = store.root
     files = [
         *sorted((root / 'firmware/linux/x11-gl').rglob('*')),
+        *(sorted((root / 'firmware/linux/router').rglob('*')) if router else []),
         *sorted((root / 'firmware/vendor/tinygl').rglob('*')),
         root / 'firmware/bsp/mega138k_ae350/gfx2d/ae350_gfx3d_setup.h',
         root / 'firmware/linux/ae350_gfx3d_uapi.h',
@@ -167,11 +199,13 @@ def _recipe(store, sources):
             for p in files if p.is_file()
         },
         'sources': {k: v[1] for k, v in sources.items()},
+        **({'profile': 'router'} if router else {}),
     }
 
 
-def _build_script(store, work, out, cache, linux_src, desktop):
+def _build_script(store, work, out, cache, linux_src, desktop, router=False):
     port = store.root / 'firmware/linux/x11-gl'
+    router_port = store.root / 'firmware/linux/router'
     tinygl = store.root / 'firmware/vendor/tinygl'
     g3d_setup_h = store.root / 'firmware/bsp/mega138k_ae350/gfx2d/ae350_gfx3d_setup.h'
     uapi_h = store.root / 'firmware/linux/ae350_gfx3d_uapi.h'
@@ -188,6 +222,7 @@ PORT={shlex.quote(str(port))}
 TINYGL={shlex.quote(str(tinygl))}
 G3D_SETUP_H={shlex.quote(str(g3d_setup_h))}
 UAPI_H={shlex.quote(str(uapi_h))}
+ROUTER_PORT={shlex.quote(str(router_port))}
 
 SRC="$WORK/src"
 SYSROOT="$WORK/sysroot"
@@ -342,6 +377,7 @@ if [ ! -f "$STAMPS/zlib.done" ]; then
     touch "$STAMPS/zlib.done"
 fi
 
+if [ {int(router)} = 0 ]; then
 # 3. X11 protocols & libraries (static)
 build_autotools xorgproto xorgproto-2024.1.tar.xz xorgproto-2024.1
 build_autotools xtrans xtrans-1.5.0.tar.xz xtrans-1.5.0
@@ -399,6 +435,61 @@ if [ ! -f "$STAMPS/xserver.done" ]; then
     popd >/dev/null
     touch "$STAMPS/xserver.done"
 fi
+fi  # X11
+
+if [ {int(router)} = 1 ]; then
+# 6r. libmnl, iproute2 (every tool except arpd, which needs Berkeley DB) and ethtool
+build_autotools libmnl libmnl-1.0.5.tar.bz2 libmnl-1.0.5
+if [ ! -f "$STAMPS/iproute2.done" ]; then
+    rm -rf "$SRC/iproute2-6.18.0" "$WORK/iproute2-stage"
+    unpack iproute2-6.18.0.tar.xz iproute2-6.18.0
+    pushd "$SRC/iproute2-6.18.0" >/dev/null
+    CC="$CROSS_CC" AR="$BIN/riscv32-unknown-linux-gnu-ar" ./configure --libbpf_force off
+    make CC="$CROSS_CC" HOSTCC=gcc AR="$BIN/riscv32-unknown-linux-gnu-ar" \
+        CCOPTS="-O2 -D_GNU_SOURCE -include limits.h" SHARED_LIBS=n LDFLAGS="-static -L$SYSROOT/lib"
+    make DESTDIR="$WORK/iproute2-stage" SHARED_LIBS=n install
+    popd >/dev/null
+    touch "$STAMPS/iproute2.done"
+fi
+build_autotools ethtool ethtool-6.15.tar.xz ethtool-6.15
+# dropbear: server and key generator only (one multi-call binary), no zlib, no login records
+if [ ! -f "$STAMPS/dropbear.done" ]; then
+    rm -rf "$SRC/dropbear-2026.95"
+    unpack dropbear-2026.95.tar.bz2 dropbear-2026.95
+    pushd "$SRC/dropbear-2026.95" >/dev/null
+    printf '%s\n' '#define DROPBEAR_X11FWD 0' '#define DROPBEAR_SVR_AGENTFWD 0' \
+        '#define DEFAULT_PATH "/usr/sbin:/usr/bin:/sbin:/bin"' > localoptions.h
+    CC="$CROSS_CC" AR="$BIN/riscv32-unknown-linux-gnu-ar" RANLIB="$BIN/riscv32-unknown-linux-gnu-ranlib" \
+        CFLAGS="$CROSS_FLAGS" LDFLAGS="-static" \
+        ./configure --host="$CROSS_HOST" --prefix=/usr --enable-static --disable-harden --disable-zlib \
+        --disable-lastlog --disable-utmp --disable-utmpx --disable-wtmp --disable-wtmpx \
+        --disable-loginfunc --disable-pututline --disable-pututxline
+    make PROGRAMS="dropbear dropbearkey" MULTI=1 STATIC=1
+    cp dropbearmulti "$SYSROOT/bin/dropbearmulti"
+    popd >/dev/null
+    touch "$STAMPS/dropbear.done"
+fi
+# e2fsprogs: mke2fs, e2fsck and tune2fs for the CONFIG and VAR partitions (bundled libblkid/libuuid).
+# rv32 glibc has a 64-bit off_t but no linkable lseek64, so lseek64 is lseek.
+if [ ! -f "$STAMPS/e2fsprogs.done" ]; then
+    rm -rf "$SRC/e2fsprogs-1.47.4" "$WORK/e2fsprogs-build"
+    unpack e2fsprogs-1.47.4.tar.xz e2fsprogs-1.47.4
+    mkdir -p "$WORK/e2fsprogs-build"
+    pushd "$WORK/e2fsprogs-build" >/dev/null
+    CC="$CROSS_CC" AR="$BIN/riscv32-unknown-linux-gnu-ar" RANLIB="$BIN/riscv32-unknown-linux-gnu-ranlib" \
+        CFLAGS="$CROSS_FLAGS -Dlseek64=lseek" LDFLAGS="-static" ac_cv_func_lseek64=yes \
+        "$SRC/e2fsprogs-1.47.4/configure" --host="$CROSS_HOST" --prefix=/usr --disable-nls \
+        --disable-elf-shlibs --disable-fuse2fs --disable-debugfs --disable-imager --disable-resizer \
+        --disable-defrag --disable-uuidd --disable-e2initrd-helper --disable-tdb --without-pthread \
+        --enable-libblkid --enable-libuuid
+    make libs
+    make -C misc mke2fs tune2fs
+    make -C e2fsck e2fsck
+    cp misc/mke2fs misc/tune2fs e2fsck/e2fsck "$SYSROOT/bin/"
+    popd >/dev/null
+    touch "$STAMPS/e2fsprogs.done"
+fi
+fi  # router
 
 # 7. BusyBox 1.37.0 (rebuild if busybox.config changed)
 BB_CFG_HASH=$(sha256sum "$PORT/busybox.config" | cut -d' ' -f1)
@@ -425,7 +516,35 @@ make ARCH=riscv CROSS_COMPILE="$CROSS_HOST-" CC="$CROSS_CC" \
     CONFIG_PREFIX="$ROOTFS" install
 popd >/dev/null
 
-mkdir -p "$ROOTFS"/{{dev,dev/pts,dev/shm,proc,sys,tmp,run,var/run,root,mnt,etc,usr/bin,usr/share/X11/xkb}}
+mkdir -p "$ROOTFS"/{{dev,dev/pts,dev/shm,proc,sys,tmp,run,var/run,root,mnt,etc,usr/bin,usr/sbin}}
+if [ {int(router)} = 1 ]; then
+    # Real iproute2 replaces the BusyBox applets of the same name (remove the links, never write through them).
+    for tool in "$WORK/iproute2-stage/sbin/"*; do
+        name=$(basename "$tool")
+        rm -f "$ROOTFS/sbin/$name" "$ROOTFS/bin/$name" "$ROOTFS/usr/bin/$name" "$ROOTFS/usr/sbin/$name"
+        cp "$tool" "$ROOTFS/sbin/"
+    done
+    mkdir -p "$ROOTFS/usr/share/iproute2" "$ROOTFS/etc/iproute2"
+    cp -a "$WORK/iproute2-stage/usr/share/iproute2/." "$ROOTFS/usr/share/iproute2/"
+    rm -f "$ROOTFS/sbin/ethtool" "$ROOTFS/usr/sbin/ethtool"
+    cp "$SYSROOT/sbin/ethtool" "$ROOTFS/usr/sbin/ethtool"
+    cp "$SYSROOT/bin/dropbearmulti" "$ROOTFS/usr/sbin/dropbearmulti"
+    ln -sf dropbearmulti "$ROOTFS/usr/sbin/dropbear"
+    ln -sf dropbearmulti "$ROOTFS/usr/sbin/dropbearkey"
+    for tool in mke2fs e2fsck tune2fs; do
+        rm -f "$ROOTFS/sbin/$tool" "$ROOTFS/usr/sbin/$tool"
+        cp "$SYSROOT/bin/$tool" "$ROOTFS/usr/sbin/$tool"
+    done
+    ln -sf mke2fs "$ROOTFS/usr/sbin/mkfs.ext4"
+    ln -sf e2fsck "$ROOTFS/usr/sbin/fsck.ext4"
+    "$CROSS_CC" -O2 -Wall -Wextra -Wno-unused-parameter -static -I"$ROUTER_PORT/cli" \
+        "$ROUTER_PORT/cli/"*.c -o "$ROOTFS/usr/sbin/cli"
+    mkdir -p "$ROOTFS/usr/share/udhcpc"
+    cp "$PORT/rootfs/usr/share/udhcpc/default.script" "$ROOTFS/usr/share/udhcpc/"
+    cp "$PORT/rootfs/etc/"{{passwd,group}} "$ROOTFS/etc/"
+    cp -a "$ROUTER_PORT/rootfs/." "$ROOTFS/"
+else
+mkdir -p "$ROOTFS/usr/share/X11/xkb"
 if [ {int(desktop)} = 1 ]; then
     tar xf "$CACHE/Core-scripts-{CORE_REV}.tar.gz" --strip-components=1 -C "$ROOTFS"
     build_autotools jwm jwm-2.4.6.tar.xz jwm-2.4.6 --disable-icons --disable-xft --disable-pango --disable-cairo --disable-rsvg --disable-xrender --disable-xmu --disable-xinerama --disable-shape --disable-nls LIBS="-lX11 -lxcb -lXau -lXdmcp -lm"
@@ -453,6 +572,8 @@ if [ {int(desktop)} = 1 ]; then
     popd >/dev/null
 fi
 cp -a "$PORT/rootfs/." "$ROOTFS/"
+fi
+if [ {int(router)} = 0 ]; then
 if [ {int(desktop)} = 1 ]; then
     echo 'tc:x:1001:50:Tiny Core:/home/tc:/bin/sh' >> "$ROOTFS/etc/passwd"
     echo 'staff:x:50:tc' >> "$ROOTFS/etc/group"
@@ -486,6 +607,7 @@ done
 for app in ae350_wm xinfo glxgears glxmesh gfx3d_v2_test; do
     ln -sf ae350-gl-apps "$ROOTFS/usr/bin/$app"
 done
+fi  # not router
 
 # Strip all ELFs and run HARD ZERO-A AUDIT on every ELF inside $ROOTFS
 find "$ROOTFS" -type f -executable -print0 | while IFS= read -r -d '' f; do
@@ -508,20 +630,47 @@ if [ {int(desktop)} = 1 ]; then
 fi
 cp "$ROOTFS/bin/busybox" "$OUT/busybox"
 cp "$SYSROOT/bin/busybox.config" "$OUT/.config"
+if [ {int(router)} = 1 ]; then
+    for tool in ip tc ss bridge; do cp "$ROOTFS/sbin/$tool" "$OUT/$tool"; done
+    cp "$ROOTFS/usr/sbin/"{{ethtool,dropbearmulti,mke2fs,e2fsck,tune2fs,cli}} "$OUT/"
+    chmod 755 "$ROOTFS/init"
+    chmod 600 "$ROOTFS/etc/shadow"
+else
 cp "$ROOTFS/usr/bin/Xfbdev" "$OUT/Xfbdev"
 cp "$ROOTFS/usr/bin/xkbcomp" "$OUT/xkbcomp"
 cp "$ROOTFS/usr/bin/ae350-gl-apps" "$OUT/ae350-gl-apps"
+chmod 755 "$ROOTFS/init" "$ROOTFS/usr/bin/startx-ae350" "$ROOTFS/usr/bin/run-x11-gl-tests"
+fi
 
 chmod 644 "$ROOTFS/etc/passwd" "$ROOTFS/etc/group"
-chmod 755 "$ROOTFS/init" "$ROOTFS/usr/bin/startx-ae350" "$ROOTFS/usr/bin/run-x11-gl-tests"
 chmod 1777 "$ROOTFS/tmp" "$ROOTFS/dev/shm" "$ROOTFS/tmp/.X11-unix" 2>/dev/null || chmod 1777 "$ROOTFS/tmp" "$ROOTFS/dev/shm"
 chmod 700 "$ROOTFS/root"
 
+printf 'nod /dev/console 0600 0 0 c 5 1\\n' > "$WORK/devices.list"
+if [ {int(router)} = 1 ]; then
+    # The system: a read-only squashfs, mounted under a tmpfs overlay at boot.
+    rm -f "$OUT/rootfs.squashfs"
+    # Timestamps come from the build environment's SOURCE_DATE_EPOCH=0.
+    SOURCE_DATE_EPOCH=0 mksquashfs "$ROOTFS" "$OUT/rootfs.squashfs" -noappend -all-root -no-xattrs \
+        -comp zstd -b 128K -quiet -p '/dev/console c 600 0 0 5 1'
+    # The loader the kernel embeds: BusyBox and one script that finds and mounts the squashfs.
+    LOADER="$WORK/loader"
+    rm -rf "$LOADER"
+    mkdir -p "$LOADER"/{{bin,dev,proc,sys,boot,lower,rw,newroot}}
+    cp "$ROOTFS/bin/busybox" "$LOADER/bin/busybox"
+    ln -s busybox "$LOADER/bin/sh"
+    cp "$ROUTER_PORT/loader/init" "$LOADER/init"
+    chmod 755 "$LOADER/init"
+    pushd "$LOADER" >/dev/null
+    find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0 --reproducible > "$OUT/loader.cpio"
+    popd >/dev/null
+    "$GEN_CPIO" "$WORK/devices.list" >> "$OUT/loader.cpio"
+else
 pushd "$ROOTFS" >/dev/null
 find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0 --reproducible > "$OUT/initrd.cpio"
 popd >/dev/null
-printf 'nod /dev/console 0600 0 0 c 5 1\\n' > "$WORK/devices.list"
 "$GEN_CPIO" "$WORK/devices.list" >> "$OUT/initrd.cpio"
+fi
 riscv-none-elf-gcc --version > "$OUT/toolchain.txt"
 echo "RootFS build & zero-A audit PASS"
 '''
@@ -533,8 +682,14 @@ def build(store, run, args, dry):
     out = work / 'out'
     linux_src = (store.build / 'vendor/linux-6.18.64').resolve()
     desktop = getattr(args, 'tinycore', False)
-    sources = {**SOURCES, **DESKTOP_SOURCES} if desktop else SOURCES
-    recipe = _recipe(store, sources)
+    router = getattr(args, 'router', False)
+    if desktop and router:
+        raise ValueError('--tinycore and --router select different rootfs profiles')
+    if router:
+        sources = {**{k: SOURCES[k] for k in BASE_SOURCES}, **ROUTER_SOURCES}
+    else:
+        sources = {**SOURCES, **DESKTOP_SOURCES} if desktop else SOURCES
+    recipe = _recipe(store, sources, router)
     run.result.update(work_dir=str(work), output_dir=str(out), recipe_sha256=recipe)
     if dry:
         run.finish(plan=True)
@@ -542,23 +697,32 @@ def build(store, run, args, dry):
     cache = _ensure_sources(store, sources)
     out.mkdir(parents=True, exist_ok=True)
     script_path = out / 'build.sh'
-    script_path.write_text(_build_script(store, work, out, cache, linux_src, desktop), encoding='utf-8', newline='\n')
+    script_path.write_text(_build_script(store, work, out, cache, linux_src, desktop, router), encoding='utf-8', newline='\n')
     script_path.chmod(0o755)
 
     with working(store, run, 'mega138k_ae350', 'busybox', digest(recipe)) as workspace:
         cmd = [
             'nix', 'shell', '--inputs-from', str(store.root),
-            *NIX_TOOLS, *(['nixpkgs#squashfsTools'] if desktop else []),
+            *NIX_TOOLS, *(['nixpkgs#squashfsTools'] if desktop or router else []),
+            *(['nixpkgs#bison', 'nixpkgs#flex'] if router else []),
             '-c', 'bash', str(script_path),
         ]
         with (run.path / 'build.log').open('w') as log:
             subprocess.run(cmd, cwd=str(store.root), check=True, stdout=log, stderr=log)
 
-        initrd = out / 'initrd.cpio'
+        # Router: the kernel embeds the loader; the system is rootfs.squashfs.
+        cpio_name = 'loader.cpio' if router else 'initrd.cpio'
+        initrd = out / cpio_name
         initrd_bytes = initrd.read_bytes()
         if initrd_bytes[:6] != b'070701':
-            raise ValueError('Generated initrd.cpio does not start with newc magic 070701')
-        initrd_gz = out / 'initrd.cpio.gz'
+            raise ValueError(f'Generated {cpio_name} does not start with newc magic 070701')
+        squashfs = out / 'rootfs.squashfs'
+        if router:
+            if squashfs.read_bytes()[:4] != b'hsqs':
+                raise ValueError('Generated rootfs.squashfs lacks the squashfs magic')
+            if squashfs.stat().st_size > MAX_ROOTFS_SQUASHFS_BYTES:
+                raise ValueError(f'rootfs.squashfs exceeds {MAX_ROOTFS_SQUASHFS_BYTES} B (os.initrd)')
+        initrd_gz = out / (cpio_name + '.gz')
         with initrd_gz.open('wb') as stream:
             with gzip.GzipFile(filename='', mode='wb', fileobj=stream, mtime=0) as compressed:
                 compressed.write(initrd_bytes)
@@ -572,16 +736,19 @@ def build(store, run, args, dry):
         manifest = {
             'arch': 'rv32imfd_zicsr_zifencei',
             'abi': 'ilp32d',
-            'profile': 'tinycore' if desktop else 'x11-gl',
+            'profile': 'router' if router else 'tinycore' if desktop else 'x11-gl',
             'atomics': 'syscall-257-up-cmpxchg',
             'initrd_cpio_bytes': len(initrd_bytes),
             'initrd_cpio_gz_bytes': gz_size,
+            **({'rootfs_squashfs_bytes': squashfs.stat().st_size,
+                'rootfs_squashfs_sha256': file_hash(squashfs)} if router else {}),
             'binaries': {
                 name: {
                     'bytes': (out / name).stat().st_size,
                     'sha256': file_hash(out / name),
                 }
-                for name in (['busybox', 'Xfbdev', 'xkbcomp', 'ae350-gl-apps'] + (['jwm', 'st'] if desktop else []))
+                for name in (ROUTER_BINARIES if router else
+                             ['busybox', 'Xfbdev', 'xkbcomp', 'ae350-gl-apps'] + (['jwm', 'st'] if desktop else []))
             },
             'sources': {name: meta[1] for name, meta in sources.items()},
             'source_hash_format': SOURCE_HASH_FORMAT,
@@ -592,20 +759,21 @@ def build(store, run, args, dry):
         artifact, delivery = archive(
             store, run, args, workspace,
             {
-                'initrd.cpio': initrd,
-                'initrd.cpio.gz': initrd_gz,
-                'busybox': out / 'busybox',
-                'Xfbdev': out / 'Xfbdev',
-                'xkbcomp': out / 'xkbcomp',
-                'ae350-gl-apps': out / 'ae350-gl-apps',
+                cpio_name: initrd,
+                cpio_name + '.gz': initrd_gz,
+                **({'rootfs.squashfs': squashfs} if router else {}),
+                **({name: out / name for name in ROUTER_BINARIES} if router else {
+                    name: out / name for name in ('busybox', 'Xfbdev', 'xkbcomp', 'ae350-gl-apps')}),
                 **({name: out / name for name in ('jwm', 'st')} if desktop else {}),
                 'manifest.json': out / 'manifest.json',
                 '.config': out / '.config',
             },
         )
+        if router:
+            run.result['rootfs'] = str(delivery / 'rootfs.squashfs')
         run.finish(
             artifact=artifact,
-            binary=str(delivery / 'initrd.cpio'),
+            binary=str(delivery / cpio_name),
             sha256=file_hash(initrd),
             qualification='compiled-not-board-tested',
         )

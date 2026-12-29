@@ -13,7 +13,8 @@ from types import SimpleNamespace
 from scripts.mini_ops.common import Operation
 from scripts.mini_ops.primer20k_vexriscv.linux import server
 from scripts.tools.build_records import ROOT
-from scripts.mini_ops.mega138k_ae350.linux import Console, board_address, loaded, FW_PAYLOAD
+from scripts.mini_ops.mega138k_ae350.linux import (Console, board_address, loaded, FW_PAYLOAD, SD_BOOT,
+                                                   ROUTER_PROMPT, router_check)
 
 IMAGE_NAME = 'BIOS.IMG'
 ERASE_SECTOR = 4096
@@ -146,15 +147,18 @@ def autoboot(args):
         else:
             hardware.program(root / 'gateware/impl/pnr/project.fs', cable_serial=args.cable_serial)
         desktop = getattr(args, 'desktop_test', False)
-        boot = console.until(b'ae350-x11# ' if desktop else b'linux-mini> ')
+        router = getattr(args, 'router_test', False)
+        boot = console.until(b'ae350-x11# ' if desktop else ROUTER_PROMPT if router else b'linux-mini> ')
         text = boot.decode(errors='replace')
-        # A BIOS that starts fw_payload.bin hands the Image and DTB loads to U-Boot `sdboot`.
-        uboot = 'LOAD OK %s ' % FW_PAYLOAD in text
+        # A BIOS that starts boot.bin (router BOOT partition) or fw_payload.bin hands
+        # the Image and DTB loads to U-Boot `sdboot`.
+        payload = next((name for name in (SD_BOOT, FW_PAYLOAD) if 'LOAD OK %s ' % name in text), None)
+        uboot = payload is not None
         order = ['riscv-mini AE350 ROM ' + boot_id, 'POST 600d0000', 'USER FLASH BOOT', 'SYSTEM READY',
                  'AE350 BIOS READY', 'AUTOBOOT SD']
         if uboot:
             version = json.loads((ROOT/'firmware/uboot/ae350/source.json').read_text())['version'].lstrip('v')
-            order += ['LOAD OK ' + FW_PAYLOAD, 'OpenSBI', 'U-Boot ' + version, 'Hit any key to stop autoboot',
+            order += ['LOAD OK ' + payload, 'OpenSBI', 'U-Boot ' + version, 'Hit any key to stop autoboot',
                       'CRC32 for', 'Starting kernel']
         else:
             order += ['LOAD OK Image', 'OpenSBI']
@@ -177,6 +181,10 @@ def autoboot(args):
             if b'TINYCORE_DESKTOP_PASS' not in reply:
                 raise RuntimeError('Tiny Core desktop verification failed')
             op.record('tinycore_desktop', passed=True, output=reply.decode(errors='replace'))
+        elif router:
+            from mini_ops.mega138k_ae350.linux import check_banner
+            op.record('opensbi_layout', **check_banner(text, layout, uboot))
+            router_check(op, console, boot)
         else:
             console.userspace(op, boot, layout, uboot)
         chain = 'U7 BIOS -> SD -> OpenSBI -> U-Boot -> Linux' if uboot else 'U7 BIOS -> SD -> Linux'

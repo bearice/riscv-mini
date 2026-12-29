@@ -25,7 +25,8 @@ BIOS 镜像可写入 U7 用户 Flash 启动槽，由 ROM 在无 UART 输入时�
 
 - `flash`：报告 `FLASH jedec=… bytes=… boot-slot=偏移+长度`，以及 `FLASH BOOT IMAGE abi= bytes= crc=`（载荷长度与 CRC）、`FLASH BOOT BLANK` 或 `FLASH BOOT OTHER`。
 - `flash install ADDR LEN`：ADDR 处的镜像（通常先 `tftp` 到 `bios.staging`）先按 ROM 的规则校验（头、当前硬件 ABI、装载范围、载荷 CRC），不通过则 `FLASH INSTALL REJECTED <原因>`。随后擦除镜像覆盖的 4 KiB 扇区，从第二页起逐页编程，最后写含头的第一页（中途断电不会留下有效头），读回整段比较 CRC，成功打印 `FLASH INSTALL OK bytes=N crc=X`。只改动启动槽内镜像长度向上取整到扇区的范围。
-- `boot sd`：从 SD 根目录读取 OpenSBI+U-Boot 的 `fw_payload.bin`，装入 os.sbi 起、覆盖 os.sbi+os.uboot 的范围（打印 `LOAD OK`），然后执行 `boot opensbi`；`Image` 与 `mega138k_ae350.dtb` 由 U-Boot 的 `sdboot` 从同一 SD 卷装载（见 [operations](operations.md#持久启动)）。失败打印 `BOOT SD FAIL` 并回到提示符。
+- `boot sd`：从 SD 根目录读取 OpenSBI+U-Boot 的 `boot.bin`（没有则读旧名 `fw_payload.bin`），装入 os.sbi 起、覆盖 os.sbi+os.uboot 的范围（打印 `LOAD OK`），然后执行 `boot opensbi`；内核与 DTB 由 U-Boot 的 `sdboot` 从同一 SD 卡装载（见 [operations](operations.md#持久启动)）。装载失败打印 `LOAD FAIL …` 和 `BOOT SD FAIL` 并回到提示符。
+- SD 挂载失败（`boot sd`、`load`、`fetch` 和文件命令）打印 `SD unavailable err=<驱动错误码> cmd=<最后一条命令> rsp=<响应> fr=<FatFs 结果，-1 为有文件打开> ddr=<0xf8003000 状态>`。BIOS 启动时第一次挂载就失败则打印同样字段的 `SD init failed …`，因为下一次挂载会清掉驱动记录。
 - 自动启动：ROM 以用户 Flash 来源（a0=1）进入 BIOS 时，BIOS 打印 `AUTOBOOT SD in 3 s; press any key for the prompt`，3 秒内按任意键打印 `AUTOBOOT STOPPED` 并停在提示符，否则执行 `boot sd`。经 UART 上传的 BIOS 从不自动启动。
 
 主机侧安装与验收入口见 [operations](operations.md#持久启动)。initramfs 编译进 Image（`firmware/linux/init.c`），因此 SD 上没有单独的 initrd。

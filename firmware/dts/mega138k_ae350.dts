@@ -10,6 +10,29 @@
 #include "ae350_dts.h"
 
 #define PLIC_EXT(n) (AE350_PLIC_EXT_INT_SOURCE_BASE + (n))
+
+/* Optional peripherals: a build without one leaves its CSR page unmapped, and a
+ * driver probing it faults. Enable each node only when the build has it. */
+#if AE350_ETH_PRESENT
+#define ETH_STATUS "okay"
+#else
+#define ETH_STATUS "disabled"
+#endif
+#if AE350_VIDEO_PRESENT
+#define VIDEO_STATUS "okay"
+#else
+#define VIDEO_STATUS "disabled"
+#endif
+#if AE350_AUDIO_PRESENT
+#define AUDIO_STATUS "okay"
+#else
+#define AUDIO_STATUS "disabled"
+#endif
+#if AE350_USB_PRESENT
+#define USB_STATUS "okay"
+#else
+#define USB_STATUS "disabled"
+#endif
 #define IRQ_TYPE_EDGE_RISING 1
 #define IRQ_TYPE_LEVEL_HIGH 4
 
@@ -32,7 +55,8 @@
 	cpus {
 		#address-cells = <1>;
 		#size-cells = <0>;
-		timebase-frequency = <80000000>;
+		/* PLMT mtime counts the sys clock (RTC_CLK = sys in the CPU wrapper). */
+		timebase-frequency = <AE350_FABRIC_HZ>;
 
 		cpu0: cpu@0 {
 			device_type = "cpu";
@@ -45,7 +69,7 @@
 			riscv,priv-major = <1>;
 			riscv,priv-minor = <10>;
 			mmu-type = "riscv,sv32";
-			clock-frequency = <80000000>;
+			clock-frequency = <AE350_CPU_HZ>;
 			i-cache-size = <0x8000>;
 			i-cache-line-size = <64>;
 			d-cache-size = <0x8000>;
@@ -126,9 +150,82 @@
 			interrupt-parent = <&plic0>;
 			interrupts = <PLIC_EXT(AE350_EXT_INT_ETHERNET) IRQ_TYPE_LEVEL_HIGH>;
 			dma-noncoherent;
-			status = "okay";
+			status = ETH_STATUS;
 			local-mac-address = [20 12 03 14 05 06];
 		};
+
+		/* Watchdog and system restart: both reset the board like the RESET key. */
+		sysctl: watchdog@f8001000 {
+			compatible = "riscv-mini,ae350-sysctl";
+			reg = <AE350_SYSCTL_BASE AE350_CSR_PAGE_BYTES>;
+			timeout-sec = <30>;
+		};
+
+		/* Native ATCIIC100 on SYS_TWI (K25/K26), polled; feeds the Dock TWI mux. */
+		i2c0: i2c@f0a00000 {
+			compatible = "riscv-mini,ae350-i2c";
+			reg = <AE350_I2C_BASE AE350_CSR_PAGE_BYTES>;
+			riscv-mini,pclk-frequency = <AE350_FABRIC_HZ>;
+			clock-frequency = <100000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+
+		/*
+		 * Dock TWI mux: two 74HC4051 switch SYS_TWI to one of eight branches,
+		 * selected by AE350 GPIO bits 20-22. The GPIO block is shared (LEDs,
+		 * keys); the driver only touches the select bits.
+		 */
+		twi_mux: i2c-mux@f0700000 {
+			compatible = "riscv-mini,ae350-twi-mux";
+			reg = <AE350_GPIO_BASE AE350_CSR_PAGE_BYTES>;
+			i2c-parent = <&i2c0>;
+			riscv-mini,select-shift = <AE350_TWI_MUX_GPIO_SHIFT>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* SFP0 cage (xe0): A0h ID EEPROM at 0x50, A2h diagnostics at 0x51 */
+			sfp0_i2c: i2c@0 {
+				reg = <0>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+			};
+
+			/* SFP1 cage (xe1) */
+			sfp1_i2c: i2c@1 {
+				reg = <1>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+			};
+
+			/*
+			 * HDMI TX DDC (EDID at 0x50 with a monitor attached) and an
+			 * MS5351 clock generator at 0x60: never write it from Linux.
+			 */
+			hdmi_ddc: i2c@3 {
+				reg = <3>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+			};
+		};
+
+#if AE350_SFP_PRESENT
+		/* Dual SFP+ 10G router: control-plane NIC xe0/xe1 over RouterDMA. */
+		router0: router@f80d0000 {
+			compatible = "riscv-mini,ae350-router";
+			reg = <AE350_ROUTER_BASE AE350_CSR_PAGE_BYTES>,
+			      <AE350_SFP_BASE AE350_CSR_PAGE_BYTES>;
+			reg-names = "router", "sfp";
+			interrupt-parent = <&plic0>;
+			interrupts = <PLIC_EXT(AE350_EXT_INT_ROUTER) IRQ_TYPE_LEVEL_HIGH>;
+			dma-noncoherent;
+			status = "okay";
+			/* Station MAC shared by every L3 interface (one MY_MAC in hardware). */
+			local-mac-address = [02 ae 35 0d 00 01];
+			/* Module EEPROM/diagnostics buses of xe0 and xe1 (ethtool -m). */
+			riscv-mini,sfp-i2c = <&sfp0_i2c>, <&sfp1_i2c>;
+		};
+#endif
 
 		mmc0: mmc@f8040000 {
 			compatible = "riscv-mini,ae350-sd";
@@ -156,13 +253,13 @@
 			 * present: width, height, h_front, h_sync, h_back, v_front,
 			 * v_sync, v_back, refresh_millihz, h_positive, v_positive. */
 			/* riscv-mini,custom-mode = <800 600 40 128 88 1 4 23 60000 1 1>; */
-			status = "okay";
+			status = VIDEO_STATUS;
 		};
 
 		audio0: audio@f8010000 {
 			compatible = "riscv-mini,ae350-dual-playback";
 			reg = <AE350_AUDIO_BASE AE350_CSR_PAGE_BYTES>, <AE350_AUDIO_DATA 4>;
-			status = "okay";
+			status = AUDIO_STATUS;
 		};
 
 		board_io0: board_io@f8080000 {
@@ -180,7 +277,7 @@
 			interrupts = <PLIC_EXT(4) IRQ_TYPE_LEVEL_HIGH>;
 			reg = <AE350_USB_BASE AE350_CSR_PAGE_BYTES>;
 			dma-noncoherent;
-			status = "okay";
+			status = USB_STATUS;
 		};
 	};
 };

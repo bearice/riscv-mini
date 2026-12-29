@@ -33,6 +33,7 @@ from gateware.machines.mega138k_ae350.interconnect import ErrorSlave, MemInterco
 from gateware.machines.mega138k_ae350 import address_map as amap
 from gateware.machines.mega138k_ae350.peripherals.board_io import FabricBoard
 from gateware.machines.mega138k_ae350.peripherals.board_sense import BoardSense
+from gateware.machines.mega138k_ae350.peripherals.sysctl import SysCtl
 from gateware.machines.mega138k_ae350.peripherals.audio import FabricAudio
 from gateware.machines.mega138k_ae350.flash_apb import FlashRegisterAdapter
 from gateware.machines.mega138k_ae350.peripherals.qspi import UserQSPI
@@ -82,7 +83,9 @@ class GowinAckCatch:
 
 
 class LoopbackFifo(LiteXModule):
-    def __init__(self, bus, depth=amap.LOOPBACK_DEPTH):
+    def __init__(self, bus, depth):
+        if depth < 2:
+            raise ValueError('loopback FIFO depth must be at least 2')
         self.bus = bus
         self.clear = Signal()
         self.clear_overflow = Signal()
@@ -167,16 +170,17 @@ class LoopbackFifo(LiteXModule):
 class AE350Fabric(LiteXModule):
     """Extended AHB decode plus the platform APB pages owned by P3a."""
 
-    def __init__(self, cpu, diagnostics, io, layout, video=None, sd=None, flash=None, usb=None, ethernet=None, sfp=None, gfx2d=None):
+    def __init__(self, cpu, diagnostics, io, layout, video=None, sd=None, flash=None, usb=None, ethernet=None, sfp=None, gfx2d=None,
+                 router=None, with_audio=True, with_ws2812=True):
         amap = layout
-        self.ethernet_management = EthernetManagement(amap.FABRIC_HZ)
+        self.ethernet_management = EthernetManagement(amap.FABRIC_HZ) if ethernet is not None else None
         self.qspi = UserQSPI(amap.FABRIC_HZ, amap.USER_FLASH_BYTES)
         self.video = video
         self.gfx2d = gfx2d
         fifo_bus = AHBInterface(data_width=32, address_width=32)
         err_bus = AHBInterface(data_width=32, address_width=32)
-        self.fifo = LoopbackFifo(fifo_bus)
-        self.audio = FabricAudio(clock_hz=amap.FABRIC_HZ)
+        self.fifo = LoopbackFifo(fifo_bus, amap.LOOPBACK_DEPTH)
+        self.audio = FabricAudio(clock_hz=amap.FABRIC_HZ) if with_audio else None
         self.flash = FlashRegisterAdapter(flash) if flash is not None else None
         self.err = ErrorSlave(err_bus)
         if sd is not None:
@@ -186,10 +190,10 @@ class AE350Fabric(LiteXModule):
                 self.comb += ack.eq(caught | cpu.dma_ack[bit])
         # HSEL is the macro's decode of the 128MiB extended-AHB window.
         sd_slaves = [] if sd is None else [(amap.SD_TX_DATA,4,sd.tx_bus),(amap.SD_RX_DATA,4,sd.rx_bus)]
+        audio_slaves = [] if self.audio is None else [(amap.AUDIO_DATA, 0x10000, self.audio.tx_bus), (amap.MIC_DATA, 0x10000, self.audio.rx_bus)]
         self.ic = MemInterconnect(cpu.ahb_exts, [
             *sd_slaves,
-            (amap.AUDIO_DATA, 0x10000, self.audio.tx_bus),
-            (amap.MIC_DATA, 0x10000, self.audio.rx_bus),
+            *audio_slaves,
             (amap.LOOPBACK_DATA, 4, fifo_bus),
             (0, 1 << 32, err_bus),
         ], require_sel=True, registered=True, registered_response=True)
@@ -213,12 +217,14 @@ class AE350Fabric(LiteXModule):
             AckCatch(cpu.dma_ack[0], catch_tx),
             AckCatch(cpu.dma_ack[1], catch_rx),
         ]
-        for bit, signal in ((amap.AUDIO_REQ, self.audio.tx_ack), (amap.MIC_REQ, self.audio.rx_ack)):
-            caught = Signal()
-            self.specials += AckCatch(cpu.dma_ack[bit], caught)
-            self.comb += signal.eq(caught | cpu.dma_ack[bit])
-        self.board = FabricBoard(io, clock_hz=io.machine.clocks.sys)
+        if self.audio is not None:
+            for bit, signal in ((amap.AUDIO_REQ, self.audio.tx_ack), (amap.MIC_REQ, self.audio.rx_ack)):
+                caught = Signal()
+                self.specials += AckCatch(cpu.dma_ack[bit], caught)
+                self.comb += signal.eq(caught | cpu.dma_ack[bit])
+        self.board = FabricBoard(io, clock_hz=io.machine.clocks.sys, with_ws2812=with_ws2812)
         self.sense = BoardSense(clock_hz=io.machine.clocks.sys)
+        self.sysctl = SysCtl(clock_hz=io.machine.clocks.sys)
         wait = Signal()
         phase = Signal()
         addr_q = Signal(32)
@@ -230,9 +236,10 @@ class AE350Fabric(LiteXModule):
         error_reg = Signal()
         off = Signal(12)
         commit = Signal()
+        far_wait = Signal(2)
         # Decode a local address copy at each APB endpoint.
         device_offsets = {}
-        for device in ('audio', 'board', 'sense', 'flash', 'video', 'sd', 'usb'):
+        for device in ('audio', 'board', 'sense', 'sysctl', 'flash', 'video', 'sd', 'usb'):
             local = Signal(12, reset_less=True, name=device + '_local_apb_offset')
             local.attr.update({('syn_preserve', 1), ('syn_maxfan', 8)})
             self.sync += If(cpu.apb_select & ~cpu.apb_enable,
@@ -243,35 +250,48 @@ class AE350Fabric(LiteXModule):
             off.eq(addr_q[:12]),
             # One access stage admits the captured command before its single
             # commit edge. SD/Flash retain ownership until native completion.
-            commit.eq(phase & wait),
+            commit.eq(phase & wait & (far_wait == 0)),
             self.fifo.req_enable.eq(self.req_enable),
             # The pulse catcher must gate REQ as well as the counter. Otherwise
             # two CPU-clock ACK pulses can merge before the next fabric edge.
             self.fifo.ack_tx.eq(level_tx),
             self.fifo.ack_rx.eq(level_rx),
             cpu.dma_req.eq(Cat(self.fifo.req_tx, self.fifo.req_rx,
-                              self.audio.tx_req, self.audio.rx_req,
+                              self.audio.tx_req if self.audio is not None else 0,
+                              self.audio.rx_req if self.audio is not None else 0,
                               sd.tx_req if sd is not None else 0, sd.rx_req if sd is not None else 0, Constant(0, 2))),
             cpu.interrupt.eq(Cat(self.irq_pending & self.irq_enable, Constant(0, 1),
-                                 self.audio.tx_irq, self.audio.rx_irq, getattr(usb, 'irq', 0), Constant(0, 2),
-                                 self.board.irq, video.irq if video is not None else 0, ethernet.irq if ethernet is not None else 0, gfx2d.irq if gfx2d is not None else 0, Constant(0, 5))),
-            self.audio.off.eq(device_offsets['audio']), self.audio.write.eq(write_q), self.audio.wdata.eq(wdata_q),
-            self.audio.commit.eq(commit),
+                                 self.audio.tx_irq if self.audio is not None else 0,
+                                 self.audio.rx_irq if self.audio is not None else 0,
+                                 getattr(usb, 'irq', 0), Constant(0, 2),
+                                 self.board.irq, video.irq if video is not None else 0, ethernet.irq if ethernet is not None else 0,
+                                 gfx2d.irq if gfx2d is not None else 0,
+                                 router.irq if router is not None else 0, Constant(0, 4))),
             self.board.off.eq(device_offsets['board']),
             self.board.write.eq(write_q),
             self.board.wdata.eq(wdata_q),
             self.sense.off.eq(device_offsets['sense']),
             self.sense.write.eq(write_q),
             self.sense.wdata.eq(wdata_q),
+            self.sysctl.off.eq(device_offsets['sysctl']),
+            self.sysctl.write.eq(write_q),
+            self.sysctl.wdata.eq(wdata_q),
             level_tx.eq(catch_tx | cpu.dma_ack[0]),
             level_rx.eq(catch_rx | cpu.dma_ack[1]),
         ]
-        sysinfo,irq,ddr,dma,ws,board,sense,audio,mic,sd_page,video_page,gfx2d_page = [Signal() for _ in range(12)]
+        if self.audio is not None:
+            self.comb += [
+                self.audio.off.eq(device_offsets['audio']),
+                self.audio.write.eq(write_q),
+                self.audio.wdata.eq(wdata_q),
+                self.audio.commit.eq(commit),
+            ]
+        sysinfo,irq,ddr,dma,ws,board,sense,sysctl,audio,mic,sd_page,video_page,gfx2d_page = [Signal() for _ in range(13)]
         self.comb += [
             signal.eq(addr_q[12:] == (base >> 12)) for signal,base in (
                 (sysinfo,amap.SYSINFO_BASE),(irq,amap.IRQ_BASE),(ddr,amap.DDR_CSR_BASE),
                 (dma,amap.DMA_SVC_BASE),(ws,amap.WS2812_BASE),(board,amap.IO_BASE),
-                (sense,amap.SENSE_BASE),(audio,amap.AUDIO_BASE),(mic,amap.MIC_BASE),
+                (sense,amap.SENSE_BASE),(sysctl,amap.SYSCTL_BASE),(audio,amap.AUDIO_BASE),(mic,amap.MIC_BASE),
                 (sd_page,amap.SD_BASE),(video_page,amap.VIDEO_BASE),(gfx2d_page,amap.GFX2D_BASE))]
         gfx2d_ok = gfx2d.ok if gfx2d is not None else 0
         gfx2d_rdata = gfx2d.rdata if gfx2d is not None else 0
@@ -284,27 +304,129 @@ class AE350Fabric(LiteXModule):
         video_rdata = video.rdata if video is not None else 0
         legal = Signal()
         self.comb += legal.eq((addr_q[:2] == 0) & (~write_q | (strb_q == 0xf)))
+        # Far endpoints (router, SFP, Ethernet) sit across the die from the AE350
+        # macro, too far for one cycle. Their command is relayed in two register
+        # hops: the APB pins are captured on the addr_q edge (hop 1, next to the
+        # macro) and copied again every cycle (hop 2, placed beside the device).
+        # Each device also gets a local, registered copy of the commit pulse, one
+        # cycle after the fabric commit: hop 2 then has a full cycle in which the
+        # device can register an admit from it before commit (go = commit & admit).
+        # Its read data / ok are registered beside it and sampled on that same
+        # commit edge, before any read side effect lands; far accesses complete
+        # FAR_WAIT cycles after the fabric commit.
+        # Each far device also gets its own wdata copy at hop 2 (see private_cmd).
+        FAR_WAIT = 3   # + 1 for the router's registered two-level read mux
+        legal_raw = (cpu.apb_addr[:2] == 0) & (~cpu.apb_write | (cpu.apb_strb == 0xf))
+
+        def private_cmd(name, base):
+            hop1 = {
+                'off': Signal(12, reset_less=True, name=name + '_apb_poff'),
+                'write': Signal(reset_less=True, name=name + '_apb_pwrite'),
+                'sel': Signal(name=name + '_apb_psel'),
+            }
+            cmd = {
+                'off': Signal(12, reset_less=True, name=name + '_apb_roff'),
+                'write': Signal(reset_less=True, name=name + '_apb_rwrite'),
+                'sel': Signal(name=name + '_apb_rsel'),
+                'commit': Signal(name=name + '_apb_rcommit'),
+            }
+            for sig in list(hop1.values()) + list(cmd.values()):
+                sig.attr.update({('syn_keep', 1), ('syn_preserve', 1)})
+            # hop1 sel drops on the fabric commit, so the device sees `selected` for
+            # exactly two cycles: the cycle its ok is sampled (the fabric commit
+            # cycle) and its own commit cycle. A device can therefore tell when a
+            # transaction is in flight, e.g. to hold its DMA FSM off around a reset.
+            self.sync += [
+                If(cpu.apb_select & ~cpu.apb_enable,
+                    hop1['off'].eq(cpu.apb_addr[:12]),
+                    hop1['write'].eq(cpu.apb_write),
+                    hop1['sel'].eq(legal_raw & (cpu.apb_addr[12:] == (base >> 12))),
+                ).Elif(commit,
+                    hop1['sel'].eq(0),
+                ),
+                cmd['off'].eq(hop1['off']),
+                cmd['write'].eq(hop1['write']),
+                cmd['sel'].eq(hop1['sel']),
+                cmd['commit'].eq(commit),
+            ]
+            # wdata_q is captured on the same edge as hop 1, so a per-device copy
+            # made every cycle stays aligned with cmd['off']. Some devices check
+            # write data in their registered ok, so the shared wdata_q must not
+            # reach across the die to them.
+            cmd['wdata'] = Signal(32, reset_less=True, name=name + '_apb_rwdata')
+            cmd['wdata'].attr.update({('syn_keep', 1), ('syn_preserve', 1)})
+            self.sync += cmd['wdata'].eq(wdata_q)
+            return cmd
+
+        def far_read(name, ok, rdata, cmd):
+            # ok is frozen on the device's commit edge, so the response reports the
+            # sample from the cycle BEFORE the device commit: the same sample the
+            # devices admit a write on (registered admit / ok_q, see EthernetDMA).
+            # A state-dependent ok (ring indices, busy) that changes on that edge
+            # can then neither commit with PSLVERR nor skip with success.
+            ok_q = Signal(name=name + '_apb_ok_q')
+            ok_hold = Signal(name=name + '_apb_ok_hold')
+            rdata_q = Signal(32, reset_less=True, name=name + '_apb_rdata_q')
+            for sig in (ok_q, rdata_q):
+                sig.attr.update({('syn_keep', 1), ('syn_preserve', 1)})
+            self.sync += [
+                If(~cmd['commit'] & ~ok_hold, ok_q.eq(ok)),
+                If(cpu.apb_select & ~cpu.apb_enable, ok_hold.eq(0))
+                .Elif(cmd['commit'], ok_hold.eq(1)),
+                rdata_q.eq(rdata),
+            ]
+            return ok_q, rdata_q
         eth_page = Signal()
-        eth = self.ethernet_management
-        self.comb += [eth_page.eq(addr_q[12:] == (amap.ETH_BASE >> 12)),
-            eth.off.eq(off),eth.wdata.eq(wdata_q),eth.write.eq(write_q),
-            eth.selected.eq(legal & eth_page & (off<0x10)),eth.commit.eq(commit)]
+        self.comb += eth_page.eq(addr_q[12:] == (amap.ETH_BASE >> 12))
+        # Without the management port the page stays decoded and reads as zero,
+        # so firmware's identity probe fails cleanly instead of faulting.
+        eth_ok, eth_data = 1, 0
         if ethernet is not None:
-            self.comb += [ethernet.off.eq(off),ethernet.wdata.eq(wdata_q),ethernet.write.eq(write_q),
-                ethernet.selected.eq(legal & eth_page & (off>=0x10)),ethernet.commit.eq(commit)]
-        eth_ok=eth.ok | (ethernet.ok if ethernet is not None else 0)
-        eth_data=Mux(off<0x10,eth.rdata,ethernet.rdata if ethernet is not None else 0)
+            eth = self.ethernet_management
+            eth_cmd = private_cmd('eth_mgmt', amap.ETH_BASE)
+            self.comb += [
+                eth.off.eq(eth_cmd['off']),eth.wdata.eq(eth_cmd['wdata']),eth.write.eq(eth_cmd['write']),
+                eth.selected.eq(eth_cmd['sel'] & (eth_cmd['off']<0x10)),eth.commit.eq(eth_cmd['commit'])]
+            eth_ok, eth_data = far_read('eth_mgmt', eth.ok, Mux(eth_cmd['off'] < 0x10, eth.rdata, 0), eth_cmd)
+            ethdma_cmd = private_cmd('eth_dma', amap.ETH_BASE)
+            self.comb += [ethernet.off.eq(ethdma_cmd['off']),ethernet.wdata.eq(ethdma_cmd['wdata']),
+                ethernet.write.eq(ethdma_cmd['write']),
+                ethernet.selected.eq(ethdma_cmd['sel'] & (ethdma_cmd['off']>=0x10)),
+                ethernet.commit.eq(ethdma_cmd['commit'])]
+            ethdma_ok, ethdma_data = far_read('eth_dma', ethernet.ok,
+                                              Mux(ethdma_cmd['off'] >= 0x10, ethernet.rdata, 0), ethdma_cmd)
+            eth_ok = eth_ok | ethdma_ok
+            eth_data = eth_data | ethdma_data
         sfp_page = Signal()
         self.comb += sfp_page.eq(addr_q[12:] == (amap.SFP_BASE >> 12))
         if sfp is not None:
+            sfp_cmd = private_cmd('sfp', amap.SFP_BASE)
             self.comb += [
-                sfp.off.eq(off), sfp.wdata.eq(wdata_q), sfp.write.eq(write_q),
-                sfp.selected.eq(legal & sfp_page), sfp.commit.eq(commit),
+                sfp.off.eq(sfp_cmd['off']), sfp.wdata.eq(sfp_cmd['wdata']), sfp.write.eq(sfp_cmd['write']),
+                sfp.selected.eq(sfp_cmd['sel']), sfp.commit.eq(sfp_cmd['commit']),
             ]
-        sfp_ok = sfp.ok if sfp is not None else 0
-        sfp_data = sfp.rdata if sfp is not None else 0
+            sfp_ok, sfp_data = far_read('sfp', sfp.ok, sfp.rdata, sfp_cmd)
+        else:
+            sfp_ok, sfp_data = 0, 0
+        router_page = Signal()
+        self.comb += router_page.eq(addr_q[12:] == (amap.ROUTER_BASE >> 12))
+        if router is not None:
+            router_cmd = private_cmd('router', amap.ROUTER_BASE)
+            self.comb += [
+                router.off.eq(router_cmd['off']), router.wdata.eq(router_cmd['wdata']),
+                router.write.eq(router_cmd['write']),
+                router.selected.eq(router_cmd['sel']), router.commit.eq(router_cmd['commit']),
+            ]
+            router_ok, router_data = far_read('router', router.ok, router.rdata, router_cmd)
+        else:
+            router_ok, router_data = 0, 0
+        far_page = Signal()
+        self.comb += far_page.eq((eth_page if ethernet is not None else 0) | (sfp_page if sfp is not None else 0)
+                                 | (router_page if router is not None else 0))
+        # Without USB its page is unmapped like any other: read 0, slave error.
         usb_page = Signal()
-        self.comb += usb_page.eq(addr_q[12:] == (amap.USB_BASE >> 12))
+        if usb is not None:
+            self.comb += usb_page.eq(addr_q[12:] == (amap.USB_BASE >> 12))
         if usb is not None:
             self.comb += [usb.off.eq(device_offsets['usb']), usb.wdata.eq(wdata_q), usb.write.eq(write_q),
                           usb.selected.eq(legal & usb_page), usb.commit.eq(commit)]
@@ -373,14 +495,16 @@ class AE350Fabric(LiteXModule):
         pages = [
             (legal & eth_page & eth_ok, eth_data),
             (legal & sfp_page & sfp_ok, sfp_data),
+            (legal & router_page & router_ok, router_data),
             (legal & qspi_page & self.qspi.ok, self.qspi.rdata),
             (legal & sd_page & sd_ok,sd_rdata),
             (legal & sysinfo & ~write_q & sys_ro,sys_data),
-            (legal & audio & self.audio.tx_ok,self.audio.tx_rdata),
-            (legal & mic & self.audio.rx_ok,self.audio.rx_rdata),
+            (legal & audio & (self.audio.tx_ok if self.audio is not None else 0), self.audio.tx_rdata if self.audio is not None else 0),
+            (legal & mic & (self.audio.rx_ok if self.audio is not None else 0), self.audio.rx_rdata if self.audio is not None else 0),
             (legal & video_page & video_ok,video_rdata),
             (legal & gfx2d_page & gfx2d_ok,gfx2d_rdata),
             (legal & sense & self.sense.ok,self.sense.rdata),
+            (legal & sysctl & self.sysctl.ok,self.sysctl.rdata),
             (legal & ws & self.board.ws_ok,self.board.ws_rdata),
             (legal & board & self.board.io_ok,self.board.io_rdata),
             (legal & irq & ((~write_q & (irq_ro | (off==0x14) | (off==0x18))) |
@@ -400,14 +524,16 @@ class AE350Fabric(LiteXModule):
             for page_sel, val in [
                 (eth_page, eth_data),
                 (sfp_page, sfp_data),
+                (router_page, router_data),
                 (qspi_page, self.qspi.rdata),
                 (sd_page, sd_rdata),
                 (sysinfo, sys_data),
-                (audio, self.audio.tx_rdata),
-                (mic, self.audio.rx_rdata),
+                (audio, self.audio.tx_rdata if self.audio is not None else 0),
+                (mic, self.audio.rx_rdata if self.audio is not None else 0),
                 (video_page, video_rdata),
                 (gfx2d_page, gfx2d_rdata),
                 (sense, self.sense.rdata),
+                (sysctl, self.sysctl.rdata),
                 (ws, self.board.ws_rdata),
                 (board, self.board.io_rdata),
                 (irq, irq_data),
@@ -448,9 +574,14 @@ class AE350Fabric(LiteXModule):
             self.board.commit.eq(commit),
             self.sense.selected.eq(legal & sense),
             self.sense.commit.eq(commit),
-            self.audio.tx_selected.eq(legal & audio),
-            self.audio.rx_selected.eq(legal & mic),
+            self.sysctl.selected.eq(legal & sysctl),
+            self.sysctl.commit.eq(commit),
         ]
+        if self.audio is not None:
+            self.comb += [
+                self.audio.tx_selected.eq(legal & audio),
+                self.audio.rx_selected.eq(legal & mic),
+            ]
         qspi_off = Signal(12, name="qspi_apb_off")
         qspi_off.attr.update({('syn_keep', 1), ('syn_preserve', 1)})
         self.sync += If(cpu.apb_select & ~cpu.apb_enable, qspi_off.eq(cpu.apb_addr[:12]))
@@ -466,6 +597,22 @@ class AE350Fabric(LiteXModule):
         if gfx2d is not None:
             self.comb += [gfx2d.off.eq(gfx2d_off), gfx2d.write.eq(write_q), gfx2d.wdata.eq(wdata_q),
                           gfx2d.commit.eq(commit), gfx2d.selected.eq(legal & gfx2d_page)]
+        # The APB response loads every cycle (no clock enable): the master samples
+        # PRDATA/PSLVERR only in the cycle PREADY is high, which is the cycle after
+        # the completion edge, so the value loaded on that edge is what it sees.
+        # Without the completion decode as CE (it pulls in sd/flash/usb completion
+        # from across the die), the response flops can stay beside the AE350 pins.
+        self.sync += [
+            cpu.apb_data.eq(Mux(sd_page & legal, sd.rdata if sd is not None else 0,
+                Mux(flash_page & legal, flash_data,
+                    Mux(usb_page & legal, usb.rdata if usb is not None else 0,
+                        read_data_reg)))),
+            cpu.apb_slverr.eq(Mux(sd_page & legal,
+                                  sd.error if sd is not None else 1,
+                Mux(flash_page & legal, flash_error,
+                    Mux(usb_page & legal,
+                        usb.error if usb is not None else 1, error_reg)))),
+        ]
         self.sync += [
             If(~cpu.apb_select,
                 wait.eq(0),
@@ -477,23 +624,17 @@ class AE350Fabric(LiteXModule):
                 strb_q.eq(cpu.apb_strb),
                 wait.eq(1),
                 phase.eq(0),
+                far_wait.eq(0),
             ).Elif(wait & ~phase,
                 phase.eq(1),
+            ).Elif(wait & legal & far_page & (far_wait != FAR_WAIT),
+                far_wait.eq(far_wait + 1),
             ).Elif(wait & (~sd_page | ~legal |
                            (sd.complete if sd is not None else 1)) &
                     (~flash_page | ~legal | flash_done) &
                     (~usb_page | ~legal | usb_done),
                 wait.eq(0),
                 phase.eq(0),
-                cpu.apb_data.eq(Mux(sd_page & legal, sd.rdata if sd is not None else 0,
-                    Mux(flash_page & legal, flash_data,
-                        Mux(usb_page & legal, usb.rdata if usb is not None else 0,
-                            read_data_reg)))),
-                cpu.apb_slverr.eq(Mux(sd_page & legal,
-                                      sd.error if sd is not None else 1,
-                    Mux(flash_page & legal, flash_error,
-                        Mux(usb_page & legal,
-                            usb.error if usb is not None else 1, error_reg)))),
                 If(control, self.req_enable.eq(wdata_q[1])),
                 If(commit & irq_enable_q,
                    self.irq_enable.eq(wdata_q[0])),

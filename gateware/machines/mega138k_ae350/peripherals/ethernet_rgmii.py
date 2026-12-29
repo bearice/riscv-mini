@@ -3,6 +3,8 @@
 IO timing models the PHY's delayed RX clock and delayed TX sampling clock.
 The management plane provides the independent 25MHz reference and reset.
 """
+from operator import and_, or_
+
 from migen import *
 from migen.genlib.resetsync import AsyncResetSynchronizer
 from litex.gen import LiteXModule, Open
@@ -191,11 +193,259 @@ class EthernetRGMII(LiteXModule):
         ]
 
 
+def _tree(nodes, op):
+    """Balanced reduction of 1-bit expressions (a flat one becomes a carry chain)."""
+    nodes = list(nodes)
+    while len(nodes) > 1:
+        nodes = [op(nodes[i], nodes[i + 1]) if i + 1 < len(nodes) else nodes[i]
+                 for i in range(0, len(nodes), 2)]
+    return nodes[0]
+
+
+def _or_tree(nodes):
+    return _tree(nodes, or_)
+
+
+def _lut_or(module, terms, name):
+    """OR of 1-bit terms, two per kept chunk (one LUT4 for two XOR pairs) under
+    a balanced OR. GW5A synthesis maps a wide ``==``/``!=`` to a carry-chain
+    comparator; the kept chunks stop it from forming one again."""
+    chunks = []
+    for i in range(0, len(terms), 2):
+        chunk = Signal(name='%s%d' % (name, i // 2))
+        chunk.attr.add(('syn_keep', 1))
+        module.comb += chunk.eq(_or_tree(terms[i:i + 2]))
+        chunks.append(chunk)
+    return _or_tree(chunks)
+
+
+def _differ(module, a, b, name):
+    """``a != b`` without a carry chain (see _lut_or)."""
+    return _lut_or(module, [a[i] ^ b[i] for i in range(len(a))], name)
+
+
+def _increment(module, value, name):
+    """``value + 1`` in LUTs: each carry ANDs kept 4-bit group ANDs (one LUT4
+    each) with at most three low bits, two LUT levels up to 16 bits, no carry
+    chain."""
+    n = len(value)
+    groups = []
+    for i in range(0, n - 4, 4):
+        group = Signal(name='%s_g%d' % (name, i // 4))
+        group.attr.add(('syn_keep', 1))
+        module.comb += group.eq(_tree([value[j] for j in range(i, i + 4)], and_))
+        groups.append(group)
+    bits = []
+    for i in range(n):
+        terms = groups[:i // 4] + [value[j] for j in range(i // 4 * 4, i)]
+        bits.append((value[i] ^ _tree(terms, and_)) if terms else ~value[i])
+    return Cat(*bits)
+
+
+class AE350PacketDropFIFO(LiteXModule):
+    """LiteEth ``PacketDropFIFO`` with the same cycle behaviour at every port.
+    Every enable starts at a flop: ``full`` and ``unread`` are registered, the
+    pointers keep registered +1 neighbours, and no ``==``/``!=``/``+`` forms a
+    carry chain.
+
+    Registered state and the value it always equals:
+      full       wr_ptr == rd_lim
+      unread     rd_ptr != commit_ptr
+      *_ptr_p1   *_ptr + 1
+      rd_lim     rd_ptr - out_valid + depth
+    The read base rd_ptr - out_valid, rd_ptr, commit_ptr and wr_ptr stay in that
+    order at most depth apart (writes stop at full, fetches at commit_ptr). So:
+    a pop (it needs out_valid) moves rd_lim to rd_lim + 1 = rd_ptr + depth (the
+    MSB flip), which wr_ptr, wr_ptr + 1 after a write and commit_ptr after a
+    rewind cannot equal, so a pop clears ``full``; a fetch without a pop finds
+    rd_lim already at rd_ptr + depth; and a commit leaves its last word, which
+    commit_ptr now passes, unread.
+    """
+    def __init__(self, layout, payload_depth, param_depth=4):
+        self.sink = sink = stream.Endpoint(layout)
+        self.source = source = stream.Endpoint(layout)
+        self.discard = Signal()   # Reject the current packet.
+        self.drop = Signal()      # Pulsed per packet dropped.
+
+        addr_bits = log2_int(payload_depth)
+        assert payload_depth == 2**addr_bits, 'payload_depth must be a power of two'
+        param_layout = sink.description.param_layout or [('dummy', 1)]
+        self.param_fifo = param_fifo = stream.SyncFIFO(
+            stream.EndpointDescription(param_layout=param_layout), param_depth)
+        data_bits = len(sink.payload.raw_bits())
+        mem = Memory(data_bits + 2, payload_depth)
+        wr_port = mem.get_port(write_capable=True)
+        rd_port = mem.get_port(has_re=True)
+        self.specials += mem, wr_port, rd_port
+
+        wr_ptr = Signal(addr_bits + 1)       # Next slot to write, uncommitted words included.
+        wr_ptr_p1 = Signal(addr_bits + 1, reset=1)
+        commit_ptr = Signal(addr_bits + 1)   # One past the last committed word.
+        commit_ptr_p1 = Signal(addr_bits + 1, reset=1)
+        rd_ptr = Signal(addr_bits + 1)       # Next word to fetch out of the memory.
+        rd_ptr_p1 = Signal(addr_bits + 1, reset=1)
+        rd_lim = Signal(addr_bits + 1, reset=payload_depth)
+        out_valid = Signal()                 # rd_port.dat_r holds a fetched word.
+        full = Signal()
+        unread = Signal()                    # Committed words wait to be fetched.
+        overflow = Signal()                  # This packet has already lost a word.
+        invalid = Signal()                   # This packet has been explicitly discarded.
+        accept = Signal()
+        commit = Signal()
+        fetch = Signal()
+        pop = Signal()
+        self.full = full
+        self.comb += sink.ready.eq(1)
+
+        # Write side.
+        self.comb += [
+            accept.eq(sink.valid & ~overflow & ~full),
+            wr_port.adr.eq(wr_ptr[:addr_bits]),
+            wr_port.dat_w.eq(Cat(sink.payload.raw_bits(), sink.first, sink.last)),
+            wr_port.we.eq(accept),
+            commit.eq(accept & sink.last & ~invalid & ~self.discard & param_fifo.sink.ready),
+            sink.connect(param_fifo.sink, keep=set([e[0] for e in param_layout])),
+            param_fifo.sink.valid.eq(commit),
+            param_fifo.sink.last.eq(1),
+            # == sink.valid & sink.last & ~commit, flat rather than behind commit
+            self.drop.eq(sink.valid & sink.last &
+                         (overflow | full | invalid | self.discard | ~param_fifo.sink.ready)),
+        ]
+        wr_ptr_p2 = _increment(self, wr_ptr_p1, 'wr_ptr_p2')
+        self.sync += [
+            If(sink.valid,
+                invalid.eq(invalid | self.discard),
+                If(overflow | full, overflow.eq(1)),
+                If(sink.last, overflow.eq(0), invalid.eq(0)),
+            ),
+            # Rewind on a drop: the read side never sees the packet.
+            # The pointers move on drop | accept, which is sink.valid & (sink.last |
+            # (~overflow & ~full)): a last word that is not accepted cannot commit, so
+            # it drops. The enable is then one LUT of flops and the drop only selects.
+            If(sink.valid & (sink.last | (~overflow & ~full)),
+                wr_ptr.eq(Mux(self.drop, commit_ptr, wr_ptr_p1)),
+                wr_ptr_p1.eq(Mux(self.drop, commit_ptr_p1, wr_ptr_p2)),
+            ),
+            If(commit, commit_ptr.eq(wr_ptr_p1), commit_ptr_p1.eq(wr_ptr_p2)),
+        ]
+
+        # Read side.
+        self.comb += [
+            pop.eq(source.valid & source.ready),
+            fetch.eq(unread & (~out_valid | pop)),
+            rd_port.adr.eq(rd_ptr[:addr_bits]),
+            rd_port.re.eq(fetch),
+            param_fifo.source.connect(source, omit={'valid', 'ready', 'first', 'last', 'dummy'}),
+            source.payload.raw_bits().eq(rd_port.dat_r[:data_bits]),
+            source.first.eq(rd_port.dat_r[data_bits + 0]),
+            source.last.eq(rd_port.dat_r[data_bits + 1]),
+            source.valid.eq(out_valid & param_fifo.source.valid),
+            param_fifo.source.ready.eq(source.valid & source.last & source.ready),
+        ]
+        rd_ptr_p2 = _increment(self, rd_ptr_p1, 'rd_ptr_p2')
+        self.sync += [
+            If(fetch, rd_ptr.eq(rd_ptr_p1), rd_ptr_p1.eq(rd_ptr_p2), out_valid.eq(1)
+            ).Elif(pop, out_valid.eq(0)),
+            If(pop, rd_lim.eq(Cat(rd_ptr[:addr_bits], ~rd_ptr[addr_bits]))),
+        ]
+
+        # Flags for the next cycle from compares of registers.
+        wr_next_at_lim = ~_differ(self, wr_ptr_p1, rd_lim, 'wr_next_at_lim')
+        commit_at_lim = ~_differ(self, commit_ptr, rd_lim, 'commit_at_lim')
+        rd_next_unread = _differ(self, rd_ptr_p1, commit_ptr, 'rd_next_unread')
+        self.sync += [
+            full.eq(~pop & Mux(self.drop, commit_at_lim, full | (accept & wr_next_at_lim))),
+            unread.eq(commit | Mux(fetch, rd_next_unread, unread)),
+        ]
+
+
+def replace_rx_packet_drop_fifo(datapath):
+    """Swap LiteEth's RX PacketDropFIFO for AE350PacketDropFIFO before the
+    pipeline is finalized; the MAC's drop counter keeps reading old.drop."""
+    from migen.fhdl.specials import Memory as _Memory
+    from liteeth.fifo import PacketDropFIFO
+    old=[p for p in datapath.pipeline if isinstance(p,PacketDropFIFO)]
+    if len(old)!=1:raise ValueError('Unsupported LiteEth RX packet pipeline')
+    old=old[0]
+    memories=[sp for sp in old._fragment.specials if isinstance(sp,_Memory)]
+    if len(memories)!=1:raise ValueError('Unsupported LiteEth RX packet FIFO storage')
+    modules=[(name,module) for name,module in datapath._submodules if module is not old]
+    if len(modules)!=len(datapath._submodules)-1:raise ValueError('RX FIFO module not found')
+    datapath._submodules=modules
+    new=ClockDomainsRenamer('eth_rx')(AE350PacketDropFIFO(old.sink.description,
+        payload_depth=memories[0].depth,param_depth=old.param_fifo.depth))
+    datapath.pipeline[datapath.pipeline.index(old)]=new
+    datapath.submodules+=new
+    datapath.comb += [new.discard.eq(old.discard),old.drop.eq(new.drop)]
+    return new
+
+
+class AE350EthRXPipeReady(LiteXModule):
+    """``stream.PipeReady`` whose holding register loads whenever it is empty,
+    so the downstream ready (the RX CDC FIFO's writable compare) drives the
+    one-bit ``valid`` flop instead of the enable of every payload bit. The
+    register is only read while ``valid`` is set, and both forms load it on
+    the edge that sets ``valid``, so every output matches ``stream.PipeReady``
+    cycle for cycle."""
+    def __init__(self, layout):
+        self.sink = sink = stream.Endpoint(layout)
+        self.source = source = stream.Endpoint(layout)
+        valid = Signal()
+        sink_d = stream.Endpoint(layout)
+        self.sync += [
+            If(sink.valid & ~source.ready, valid.eq(1)).Elif(source.ready, valid.eq(0)),
+            If(~valid, sink_d.eq(sink)),
+        ]
+        self.comb += [
+            sink.ready.eq(~valid),
+            If(valid, sink_d.connect(source, omit={'ready'})
+            ).Else(sink.connect(source, omit={'ready'})),
+        ]
+
+
+class AE350EthRXPipe(LiteXModule):
+    """``stream.Buffer(pipe_valid=True, pipe_ready=True)`` with the ready
+    stage replaced by AE350EthRXPipeReady."""
+    def __init__(self, layout):
+        self.sink = sink = stream.Endpoint(layout)
+        self.source = source = stream.Endpoint(layout)
+        self.pipe_valid = stream.PipeValid(layout)
+        self.pipe_ready = AE350EthRXPipeReady(layout)
+        self.pipeline = stream.Pipeline(sink, self.pipe_valid, self.pipe_ready, source)
+
+
+def lut_rx_cdc_writable(datapath):
+    """Rewrite the RX CDC FIFO's eth_rx-side ``writable`` as LUTs. Migen's
+    ``(q[-1] == c[-1]) | (q[-2] == c[-2]) | (q[:-2] != c[:-2])`` became a
+    carry-chain comparator ahead of the gray counter's 16-load enable; the
+    same function as XOR/XNOR chunks under a balanced OR has none."""
+    from migen.fhdl.structure import _Assign
+    from migen.genlib.cdc import GrayCounter, MultiReg
+    from migen.genlib.fifo import AsyncFIFO
+    cdcs=[p for p in datapath.pipeline if isinstance(p,stream.ClockDomainCrossing)]
+    if len(cdcs)!=1:raise ValueError('Unsupported LiteEth RX CDC pipeline')
+    queues=[m for _,m in cdcs[0]._submodules if isinstance(m,stream.AsyncFIFO)]
+    if len(queues)!=1 or type(queues[0].fifo) is not AsyncFIFO:
+        raise ValueError('Unsupported RX asynchronous FIFO layout')
+    fifo=queues[0].fifo
+    syncs=[sp for sp in fifo._fragment.specials if isinstance(sp,MultiReg)]
+    to_write=[sp for sp in syncs if sp.odomain=='write']
+    to_read=[sp for sp in syncs if sp.odomain=='read']
+    if len(to_write)!=1 or len(to_read)!=1:raise ValueError('Unsupported RX FIFO pointer synchronizers')
+    produce=[m for _,m in fifo._submodules if isinstance(m,GrayCounter) and m.q is to_read[0].i]
+    stmts=[st for st in fifo._fragment.comb if isinstance(st,_Assign) and st.l is fifo.writable]
+    if len(produce)!=1 or len(stmts)!=1:raise ValueError('Unsupported RX FIFO writable logic')
+    q,c=produce[0].q,to_write[0].o
+    n=len(q)
+    fifo._fragment.comb.remove(stmts[0])
+    fifo.comb += fifo.writable.eq(_lut_or(fifo,
+        [~(q[n-1]^c[n-1]),~(q[n-2]^c[n-2])]+[q[i]^c[i] for i in range(n-2)],'ae350_eth_rx_cdc_writable'))
+
+
 def add_mac_timing_buffers(mac, platform=None):
     """Keep complete TX frames in sys RAM; isolate both CDC ready paths."""
     from litex.soc.interconnect import stream
     from litex.soc.interconnect.packet import PacketFIFO
-    from liteeth.mac.core import PacketDropFIFO
     from liteeth.common import eth_phy_description, eth_packet_fifo_depth
     dw=len(mac.sink.data)
     datapath=mac.tx_datapath
@@ -265,8 +515,10 @@ def add_mac_timing_buffers(mac, platform=None):
     datapath.cdc_output_buffer=ClockDomainsRenamer('eth_tx')(
         AE350EthTXPipe(cdc.source.description,pipe_valid=True,pipe_ready=True))
     datapath.pipeline.insert(indices[0]+1,datapath.cdc_output_buffer)
+    replace_rx_packet_drop_fifo(mac.rx_datapath)
+    lut_rx_cdc_writable(mac.rx_datapath)
     for datapath,kind,domain,ready in ((mac.tx_datapath,PacketFIFO,'sys' if dw==32 else 'eth_tx',True),
-                                       (mac.rx_datapath,PacketDropFIFO,'eth_rx',False)):
+                                       (mac.rx_datapath,AE350PacketDropFIFO,'eth_rx',False)):
         indices=[i for i,stage in enumerate(datapath.pipeline) if isinstance(stage,kind)]
         if len(indices)!=1:raise ValueError('Unsupported LiteEth packet FIFO pipeline layout')
         description=datapath.pipeline[indices[0]].sink.description
@@ -274,8 +526,7 @@ def add_mac_timing_buffers(mac, platform=None):
         datapath.packet_input_buffer=buffer
         datapath.pipeline.insert(indices[0],buffer)
         if domain=='eth_rx':
-            datapath.cdc_input_buffer=ClockDomainsRenamer('eth_rx')(
-                stream.Buffer(description,pipe_valid=True,pipe_ready=True))
+            datapath.cdc_input_buffer=ClockDomainsRenamer('eth_rx')(AE350EthRXPipe(description))
             datapath.pipeline.insert(indices[0]+2,datapath.cdc_input_buffer)
     from liteeth.mac.crc import LiteEthMACCRC32Checker
     crc_stages=[p for p in mac.rx_datapath.pipeline if isinstance(p,LiteEthMACCRC32Checker)]

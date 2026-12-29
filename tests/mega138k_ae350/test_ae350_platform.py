@@ -88,9 +88,35 @@ def main():
     dut = AE350Fabric(cpu, {0: diag, 4: Signal(32, reset=7)}, io=_io, layout=amap,
                       video=video, sfp=sfp, ethernet=ethernet)
     dut.submodules.ethernet = ethernet
+    # The SFP stub models the far-endpoint CSR patterns the router uses: a write
+    # admitted one cycle before its commit (admit <= ok & write; go = commit & admit)
+    # and a read side effect applied on the commit edge.
+    sfp_reg = Signal(32)
+    sfp_admit = Signal()
+    sfp_reads = Signal(32)
+    # 0x88 models a state-dependent ok (ring index / busy checks): its write ok
+    # flips every cycle, so ok differs between any two consecutive cycles. The
+    # device admits on the cycle-before-commit sample like the DMAs (ok_q).
+    sfp_gate = Signal()
+    sfp_dyn = Signal(32)
+    sfp_dyn_admit = Signal()
     dut.comb += [
-        sfp.ok.eq(sfp.selected & ((sfp.off == 0) | (sfp.off == 0x40))),
-        sfp.rdata.eq(Mux(sfp.off == 0x40, 0xae350001, 0xae35010a)),
+        sfp.ok.eq(sfp.selected & ((sfp.off == 0) | (sfp.off == 0x40) | (sfp.off == 0x80) |
+                                  (~sfp.write & (sfp.off == 0x84)) |
+                                  ((sfp.off == 0x88) & (~sfp.write | sfp_gate)))),
+    ]
+    dut.sync += [
+        # registered read mux, like EthernetSFP10G / RouterTop (READ_LATENCY = 1)
+        sfp.rdata.eq(Mux(sfp.off == 0x40, 0xae350001,
+                         Mux(sfp.off == 0x80, sfp_reg,
+                             Mux(sfp.off == 0x84, sfp_reads,
+                                 Mux(sfp.off == 0x88, sfp_dyn, 0xae35010a))))),
+        sfp_admit.eq(sfp.selected & sfp.write & (sfp.off == 0x80)),
+        If(sfp.commit & sfp_admit, sfp_reg.eq(sfp.wdata)),
+        If(sfp.commit & sfp.selected & ~sfp.write & (sfp.off == 0x84), sfp_reads.eq(sfp_reads + 1)),
+        sfp_gate.eq(~sfp_gate),
+        sfp_dyn_admit.eq(sfp.ok),
+        If(sfp.commit & sfp_dyn_admit & sfp.selected & sfp.write & (sfp.off == 0x88), sfp_dyn.eq(sfp.wdata)),
     ]
     bus = cpu.ahb_exts
 
@@ -141,14 +167,48 @@ def main():
         check('sfp apb decode', err == 0 and value == 0xae35010a, hex(value))
         err, value, _ = yield from apb(cpu, False, amap.SFP_BASE + 0x40)
         check('sfp1 apb decode', err == 0 and value == 0xae350001, hex(value))
+        # Far-endpoint relay: a write right after a read of another offset must be
+        # admitted with its own offset, and a read returns the pre-side-effect value
+        err, _, _ = yield from apb(cpu, True, amap.SFP_BASE + 0x80, 0x12345678)
+        err2, value, _ = yield from apb(cpu, False, amap.SFP_BASE + 0x80)
+        check('far write admitted then read back', err == 0 and err2 == 0 and value == 0x12345678, hex(value))
+        yield from apb(cpu, False, amap.SFP_BASE + 0x40)
+        err, _, _ = yield from apb(cpu, True, amap.SFP_BASE + 0x80, 0xCAFEF00D)
+        _, value, _ = yield from apb(cpu, False, amap.SFP_BASE + 0x80)
+        check('far write after a read of another offset', err == 0 and value == 0xCAFEF00D, hex(value))
+        yield from apb(cpu, True, amap.SFP_BASE + 0x40, 0)
+        _, value, _ = yield from apb(cpu, False, amap.SFP_BASE + 0x80)
+        check('far write to another offset is not admitted at 0x80', value == 0xCAFEF00D, hex(value))
+        _, r0, _ = yield from apb(cpu, False, amap.SFP_BASE + 0x84)
+        _, r1, _ = yield from apb(cpu, False, amap.SFP_BASE + 0x84)
+        check('far read sees pre-side-effect value exactly once', (r0, r1) == (0, 1), (r0, r1))
+        # Dynamic ok: the response must agree with whether the write landed, at
+        # every alignment of the access against the ok toggle.
+        mismatches, outcomes = [], set()
+        last = (yield sfp_dyn)
+        for k in range(8):
+            for _ in range(k % 4):
+                yield
+            err, _, _ = yield from apb(cpu, True, amap.SFP_BASE + 0x88, 0x5000 + k)
+            _, now, _ = yield from apb(cpu, False, amap.SFP_BASE + 0x88)
+            landed = now == 0x5000 + k
+            outcomes.add(err)
+            if landed == bool(err) or (not landed and now != last):
+                mismatches.append((k, err, hex(now)))
+            last = now
+        check('far dynamic ok: response matches the write', not mismatches and outcomes == {0, 1},
+              (mismatches, outcomes))
         err, value, _ = yield from apb(cpu, False, amap.ETH_BASE)
         check('ethernet management id', err == 0 and value == 0xae350e01, hex(value))
         err, value, _ = yield from apb(cpu, False, amap.ETH_BASE + 0x10)
         check('ethernet dma id', err == 0 and value == 0xae350e03, hex(value))
         err, value, _ = yield from apb(cpu, False, amap.ETH_BASE + 0x14)
         check('ethernet mtu', err == 0 and value == 1530, hex(value))
-        err, _, _ = yield from apb(cpu, False, amap.SYSINFO_BASE + 0x1000)
+        err, _, _ = yield from apb(cpu, False, amap.SYSINFO_BASE + 0x6000)
         check('unmapped apb errors', err == 1, err)
+        if not amap.USB_PRESENT:
+            err, value, _ = yield from apb(cpu, False, amap.USB_BASE)
+            check('absent usb page errors', err == 1 and value == 0, (err, hex(value)))
         err, _, _ = yield from apb(cpu, False, amap.DDR_CSR_BASE + 1)
         check('unaligned apb errors', err == 1, err)
         err, value, _ = yield from apb(cpu, False, amap.DDR_CSR_BASE)

@@ -220,6 +220,48 @@ int board_i2c_read_register(unsigned address,uint8_t offset,void *buffer,unsigne
     if(rc) {IIC(0x28)=5;delay();i2c_ready=0;}
     return rc;
 }
+int board_i2c_write_register(unsigned address,uint8_t offset,const void *buffer,unsigned bytes) {
+    if(!i2c_ready)return BUS_DEVICE;
+    if(address<8 || address>0x77 || !buffer || !bytes || bytes>32)return BUS_INVALID;
+    if(IIC(0x18)&IIC_BUSY)return BUS_PROTOCOL;
+    uint8_t frame[33];
+    frame[0]=offset;
+    for(unsigned i=0;i<bytes;++i)frame[i+1]=((const uint8_t *)buffer)[i];
+    int rc=i2c_phase(address,frame,0,bytes+1,1);
+    if(rc) {IIC(0x28)=5;delay();i2c_ready=0;}
+    return rc;
+}
+int board_ms5351_init_125m(unsigned mux_channel) {
+    if(!i2c_ready)return BUS_DEVICE;
+    if(mux_channel>7)return BUS_INVALID;
+    static const uint8_t seq[][2] = {
+        {3, 0xFF},                         /* Disable all outputs */
+        {16, 0x80}, {17, 0x80}, {18, 0x80},/* Power down CLK0..2 */
+        {183, 0xD2},                       /* 10 pF crystal load cap */
+        /* PLLA = 25 MHz * 30 = 750 MHz (P1=0x0D00, P2=0, P3=1) */
+        {26, 0x00}, {27, 0x01}, {28, 0x00}, {29, 0x0D},
+        {30, 0x00}, {31, 0x00}, {32, 0x00}, {33, 0x00},
+        /* MS0 = /6 => 125 MHz (P1=0x0100, P2=0, P3=1, R0=/1) */
+        {42, 0x00}, {43, 0x01}, {44, 0x00}, {45, 0x01},
+        {46, 0x00}, {47, 0x00}, {48, 0x00}, {49, 0x00},
+        /* MS1 = /6 => 125 MHz */
+        {50, 0x00}, {51, 0x01}, {52, 0x00}, {53, 0x01},
+        {54, 0x00}, {55, 0x00}, {56, 0x00}, {57, 0x00},
+        /* CLK0: int mode, PLLA, non-inv, MS0, 8 mA; CLK1: inverted, MS0 */
+        {16, 0x4F}, {17, 0x5B},
+        {177, 0xA0},                       /* Reset PLLA & PLLB */
+        {3, 0xFC},                         /* Enable CLK0 & CLK1 */
+    };
+    unsigned saved=board_twi_mux_get();
+    int rc=board_twi_mux_select(mux_channel);
+    if(rc) {board_twi_mux_select(saved);return rc;}
+    for(unsigned i=0;i<sizeof(seq)/sizeof(seq[0]);++i) {
+        rc=board_i2c_write_register(0x60,seq[i][0],&seq[i][1],1);
+        if(rc)break;
+    }
+    int restore=board_twi_mux_select(saved);
+    return rc?rc:restore;
+}
 int board_hdmi_edid_read_block(unsigned block,void *buffer) {
     if(block>255 || !buffer)return BUS_INVALID;
     if(!i2c_ready)return BUS_DEVICE;

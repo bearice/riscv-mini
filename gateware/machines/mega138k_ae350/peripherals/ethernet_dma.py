@@ -16,39 +16,46 @@ from gateware.machines.mega138k_ae350.sd_cdc import crossing
 
 
 class EthernetDDRPort(LiteXModule):
-    def __init__(self):
+    def __init__(self, name='eth', depth=4):
         self.ui=ui=DDR3UI()
         self.pending=Signal()
-        self.requests=q=crossing([('addr',32),('write',1),('data',256),('mask',32)],'sys','ddr')
-        self.responses=r=crossing([('data',256)],'ddr','sys')
+        # Named so synthesis constraints can target the CDC queues. GW5AST has no
+        # distributed RAM (SSRAM): 4-deep queues of this width take block RAM (34
+        # PnR sites for the pair), 2-deep ones are flip-flops plus a read mux.
+        self.requests=q=crossing([('addr',32),('write',1),('data',256),('mask',32)],'sys','ddr',
+                                 name=f'{name}_ddr_req', depth=depth)
+        self.responses=r=crossing([('data',256)],'ddr','sys',name=f'{name}_ddr_resp', depth=depth)
         f=OneHotFSM(reset_state='IDLE');self.backend=ClockDomainsRenamer('ddr')(f)
-        addr,data,mask=Signal(32,reset_less=True),Signal(256,reset_less=True),Signal(32,reset_less=True)
-        write=Signal();result=Signal(256,reset_less=True)
-        idle_ce=[Signal(reset=1,name=f'eth_ddr_idle_ce{k}') for k in range(10)]
-        for _s in idle_ce:_s.attr.add(('syn_preserve',1))
-        idle_ce_next=(f.ongoing('IDLE') & ~q.source.valid) | (f.ongoing('RESP') & r.sink.ready)
-        self.sync.ddr += [
-            *[s.eq(idle_ce_next) for s in idle_ce],
-            If(idle_ce[0],addr.eq(q.source.addr),write.eq(q.source.write)),
-            If(idle_ce[1],mask.eq(q.source.mask)),
-            *[If(idle_ce[2+k],data[32*k:32*(k+1)].eq(q.source.data[32*k:32*(k+1)])) for k in range(8)],
-        ]
-        self.comb += [ui.addr.eq(addr[2:31]),ui.cmd.eq(Mux(write,0,1)),ui.burst.eq(0),
-            ui.wr_data.eq(data),ui.wr_data_mask.eq(mask),ui.wr_data_end.eq(ui.wr_data_en),
-            r.sink.data.eq(result)]
-        # IDLE samples the request head every cycle, so neither the CDC valid
-        # nor the arbiter's ready enables the 256-bit registers. Write
+        # The request stays at the CDC head (the block-RAM output register) until
+        # the controller accepts it, and a registered one-shot pops it on the next
+        # cycle: no copy of the 320-bit head, and neither the arbiter's ready nor
+        # the FSM decode reaches the FIFO read address.
+        pop,accept=Signal(),Signal()
+        # The response (read data or a write acknowledgement) is staged in flops and
+        # written into the queue the next cycle: the queue's write enable then comes
+        # from a flop instead of the arbiter's rd_data_valid through the FSM decode,
+        # which reached the CEs of the 2 x 256 storage flops of a 2-deep queue.
+        resp_v=Signal(); resp_d=Signal(256,reset_less=True)
+        self.comb += [ui.addr.eq(q.source.addr[2:31]),ui.cmd.eq(Mux(q.source.write,0,1)),ui.burst.eq(0),
+            ui.wr_data.eq(q.source.data),ui.wr_data_mask.eq(q.source.mask),ui.wr_data_end.eq(ui.wr_data_en),
+            q.source.ready.eq(pop),accept.eq(ui.cmd_ready & (~q.source.write|ui.wr_data_rdy)),
+            r.sink.valid.eq(resp_v),r.sink.data.eq(resp_d)]
+        self.sync.ddr += [pop.eq(f.ongoing('SEND') & accept),
+            resp_v.eq((f.ongoing('READ') & ui.rd_data_valid) | f.ongoing('RESP')),
+            resp_d.eq(ui.rd_data)]
+        # A transaction starts only while the response queue has room and no staged
+        # response is being written (the registered room flag does not count that
+        # write yet). Only this port writes the queue and one transaction is in
+        # flight, so the room remains when its response is staged. Write
         # acknowledgements carry stale data that no client reads.
-        f.act('IDLE',q.source.ready.eq(1),If(q.source.valid,NextState('SEND')))
-        f.act('SEND',self.pending.eq(1),ui.cmd_en.eq(~write|ui.wr_data_rdy),
-            ui.wr_data_en.eq(write & ui.cmd_ready & ui.wr_data_rdy),
-            If(ui.cmd_ready & (~write|ui.wr_data_rdy),
-                If(write,NextState('RESP')).Else(NextState('READ'))))
+        f.act('IDLE',If(q.source.valid & ~pop & ~resp_v & r.sink.ready,NextState('SEND')))
+        f.act('SEND',self.pending.eq(1),ui.cmd_en.eq(~q.source.write|ui.wr_data_rdy),
+            ui.wr_data_en.eq(q.source.write & ui.cmd_ready & ui.wr_data_rdy),
+            If(accept,If(q.source.write,NextState('RESP')).Else(NextState('READ'))))
         # The arbiter raises rd_data_valid only for this port's own read,
-        # which is outstanding only in READ; the capture needs no state.
-        self.sync.ddr += If(ui.rd_data_valid,result.eq(ui.rd_data))
-        f.act('READ',If(ui.rd_data_valid,NextState('RESP')))
-        f.act('RESP',r.sink.valid.eq(1),If(r.sink.ready,NextState('IDLE')))
+        # which is outstanding only in READ.
+        f.act('READ',If(ui.rd_data_valid,NextState('IDLE')))
+        f.act('RESP',NextState('IDLE'))
 
 
 class EthernetDMA(LiteXModule):
@@ -58,7 +65,10 @@ class EthernetDMA(LiteXModule):
         self.selected,self.write,self.commit,self.ok=[Signal() for _ in range(4)]
         self.sink=tx=stream.Endpoint(eth_phy_description(32))
         self.source=rx=stream.Endpoint(eth_phy_description(32))
-        self.memory=EthernetDDRPort()
+        # Every request below waits for its response before the next one is issued
+        # (DESC/TX/RX/DONE), so one transaction is outstanding and two entries
+        # suffice, as in RouterDMA.
+        self.memory=EthernetDDRPort(depth=2)
         q,r=self.memory.requests.sink,self.memory.responses.source
         self.phy_status=Signal(2);self.rx_clock_events=Signal(32)
         self.phy_rx_frames,self.phy_tx_frames=Signal(32),Signal(32)
@@ -78,6 +88,19 @@ class EthernetDMA(LiteXModule):
         drop,bad,first=Signal(),Signal(),Signal(reset=1)
         f=self.fsm=FSM(reset_state='IDLE')
         busy=Signal();self.comb += busy.eq(~f.ongoing('IDLE'))
+        # RX quiet window: within a frame beats are at most ~160 cycles apart (10M). An
+        # open frame that has seen no beat for RX_QUIET-1 cycles was aborted upstream
+        # (PHY or MAC reset) and will never get its last: it is retired (assembly state
+        # cleared, counted in rx_drops) before rx_quiet is visible, so whenever rx_quiet
+        # is set no partial frame exists and busy/config/reset can safely proceed.
+        RX_QUIET=511
+        rx_quiet_cnt=Signal(max=RX_QUIET+1);rx_quiet=Signal()
+        self.sync += If(rx.valid,rx_quiet_cnt.eq(0)).Elif(~rx_quiet,rx_quiet_cnt.eq(rx_quiet_cnt+1))
+        self.comb += rx_quiet.eq(rx_quiet_cnt==RX_QUIET)
+        # rx_drops has one incrementer fed by independent pulses (a discarded last, a
+        # quiet retirement, a withdrawn pending frame), so coincident drops all count.
+        drop_rx,drop_retire,drop_fsm,rx_retire=Signal(),Signal(),Signal(),Signal()
+        self.sync += self.rx_drops.eq(self.rx_drops+drop_rx+drop_retire+drop_fsm)
         self.busy=Signal();self.comb += self.busy.eq(busy|pending|(~first & ~drop))
         discard=Signal()
         bytes_valid=Signal(3);frame_end=Signal(12);bad_be=Signal()
@@ -146,7 +169,7 @@ class EthernetDMA(LiteXModule):
             ),
             first.eq(0),If(count<2044,count.eq(count+bytes_valid)).Else(count.eq(2047)),
             If(rx.last,first.eq(1),count.eq(0),bad.eq(0),drop.eq(0),
-                If(discard,self.rx_drops.eq(self.rx_drops+1))
+                If(discard)
                 .Elif(frame_is_bad,
                     self.rx_errors.eq(self.rx_errors+1),
                     If(self.rx_frame_fcs_error,self.rx_fcs_errors.eq(self.rx_fcs_errors+1)),
@@ -164,9 +187,17 @@ class EthernetDMA(LiteXModule):
                         )),
                     )
                 ).Else(pending.eq(1),length.eq(frame_end))))]
+        self.comb += [rx_retire.eq(~rx.valid & ~first & (rx_quiet_cnt>=RX_QUIET-1)),
+                      drop_retire.eq(rx_retire),
+                      drop_rx.eq(rx.valid & rx.last & discard)]
+        self.sync += If(rx_retire,first.eq(1),count.eq(0),drop.eq(0),bad.eq(0))
         reset=Signal();clear=Signal(3)
+        ok_q=Signal()  # self.ok sampled the cycle before commit (see the writes below)
         self.comb += [self.irq.eq((irq_pending & irq_enable)!=0),
-            reset.eq(self.selected & self.commit & self.write & (self.off==0x80) & self.wdata[1] & ~self.busy),
+            # Admitted on ok_q like every write (the APB response reports the same
+            # sample). The FSM holds IDLE while a write is presented; a frame that
+            # starts between the sample and the commit is dropped through its last.
+            reset.eq(self.selected & self.commit & ok_q & self.write & (self.off==0x80) & self.wdata[1]),
             clear.eq(Mux(self.selected & self.commit & self.write & (self.off==0xa4),self.wdata[:3],0))]
         self.sync += irq_pending.eq((irq_pending & ~clear)|event)
         ring_end_tx,ring_end_rx=Signal(33),Signal(33)
@@ -224,7 +255,6 @@ class EthernetDMA(LiteXModule):
         # The fabric samples ok for the response one cycle before commit and
         # holds the access stable; committing on that sample keeps the ring
         # arithmetic off every register enable and matches the response.
-        ok_q=Signal()
         self.sync += [
             ok_q.eq(self.ok),
             self.rx_delay_load.eq(0),
@@ -253,8 +283,19 @@ class EthernetDMA(LiteXModule):
                 0x8c:rxbase.eq(self.wdata),0x90:mask.eq(self.wdata),0x94:txprod.eq(self.wdata),
                 0xa0:rxcons.eq(self.wdata),0xa8:irq_enable.eq(self.wdata)}))
         ]
+        # Reset withdraws a pending frame. RX assembly restarts only when no frame can
+        # still be streaming: the 1G stream has no first marker to resync on, so a frame
+        # that is live at the reset is dropped through its last instead. A frame is live
+        # if this cycle's beat is not its last, or it is open (accepted or discarded)
+        # and a beat arrived recently (not rx_quiet). An aborted frame, accepted or
+        # discarded, is retired at the end of the quiet window (above); a reset in a
+        # retirement cycle restarts assembly (same result), so it is counted once.
+        rx_live=Signal()
+        self.comb += rx_live.eq(Mux(rx.valid,~rx.last,~first & ~rx_retire))
         self.sync += If(reset,txprod.eq(0),txcons.eq(0),rxprod.eq(0),rxcons.eq(0),fault.eq(0),
-                        first.eq(1),count.eq(0),drop.eq(0),bad.eq(0))
+                        pending.eq(0),
+                        If(rx_live,first.eq(0),drop.eq(1))
+                        .Else(first.eq(1),count.eq(0),drop.eq(0),bad.eq(0)))
         desc,chunk=Signal(256),Signal(256)
         descaddr,address=Signal(32),Signal(32)
         remaining,position=Signal(11),Signal(6)
@@ -268,8 +309,9 @@ class EthernetDMA(LiteXModule):
             tx.be.eq(Mux(remaining>=4,15,(Constant(1,5)<<remaining[:2])-1)),tx.error.eq(0),
             tx.data.eq(chunk[:32]),tx.last.eq(remaining<=4)]
         f.act('IDLE',
-            If(pending & (~available_rx | (fault!=0)),release.eq(1),
-                NextValue(self.rx_drops,self.rx_drops+1))
+            If(self.selected & self.write)
+            .Elif(pending & (~available_rx | (fault!=0)),release.eq(1),
+                drop_fsm.eq(1))
             .Elif(pending & (last_rx==0),NextValue(is_rx,1),NextValue(last_rx,1),
                 NextValue(descaddr,rxbase+((rxprod & mask)<<5)),NextState('DESC_ADDR'))
             .Elif(enabled & (fault==0) & (txprod!=txcons),NextValue(is_rx,0),NextValue(last_rx,0),

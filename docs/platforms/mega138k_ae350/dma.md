@@ -12,6 +12,8 @@
 
 停止向 ChAbort 写目标 bit、显式关闭该通道，再等待全局 CHEN 及终止状态；不能只写 abort 后等控制寄存器自行清零，也不能在仍有活动事务时直接复位整个 DMAC。只有排空后才清状态和交还 buffer。[MUG1029 软件手册](https://cdn.gowinsemi.com.cn/MUG1029E.pdf) §14.3 定义 Error[7:0]、Abort[15:8]、TC[23:16]；[Andes 驱动提交](https://lkml.iu.edu/2609.3/17261.html) 的 terminate 路径同样明确 abort、disable、等待 CHEN。
 
+loopback FIFO 的深度由机器 JSON `rtl.loopback_depth` 决定（4/8/16，缺省 16），DMA 服务页 +0x24 报告实际深度，C 头文件导出 `AE350_LOOPBACK_DEPTH`。路由器机器为省面积取 4；DMA 诊断的第一个握手用例一次排入 4 个字，所以 4 是下限。
+
 外部 REQ 线号与控制器 selector 分别发布：loopback REQ[0]/[1] 使用 selector 0/1，audio REQ[2] 使用 selector 9，mic REQ[3] 使用 selector 10。后两项由开关请求门、逐 selector 的真实传输核对，不能用线号代替 selector。音频详情与验收见 [AE350 音频](audio.md)。
 
 CPU 在交给设备前调用 `ae350_dma_sync_for_device(addr, bytes)`，DMA 停止/排空后交回 CPU 时调用 `ae350_dma_sync_for_cpu(addr, bytes)`。两者按 32 B cache line 覆盖范围。范围触及的整行由同一所有者管理，DMA 期间 CPU 不访问/修改这些行；非满行缓冲的邻接数据也须遵守此规则。不要在含其他所有者脏数据的共享行上直接 invalidate。链表描述符由调用者保证有效、保持存活并同步，本实现仅检查首描述符范围和对齐，不递归验证链。

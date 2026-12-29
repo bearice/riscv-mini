@@ -84,8 +84,13 @@ class MemInterconnect(LiteXModule):
         accept_now = Signal()
         accept_now.attr.add(('syn_maxfan', 16))
         selected = master.sel if require_sel else 1
-        self.comb += accept_now.eq(master.trans[1] & reduce(or_, [sel_hit[i] for i in range(nslaves)])
-                                   & rdy_int & selected)
+        # take: a transfer presented to a mapped slave (HTRANS/HADDR from the CPU macro);
+        # accept_now additionally needs ready
+        take = Signal()
+        self.comb += [
+            take.eq(master.trans[1] & reduce(or_, [sel_hit[i] for i in range(nslaves)]) & selected),
+            accept_now.eq(take & rdy_int),
+        ]
         # ready of the selected slave, for the data phase
         self.comb += ready.eq(reduce(or_, [Mux(sel_lat[i], slaves[i][2].readyout, 0)
                                           for i in range(nslaves)]))
@@ -98,10 +103,15 @@ class MemInterconnect(LiteXModule):
             # Acceptance requires response_ready and ERROR is only held in
             # DATA, so clearing on response_ready keeps the error flop off
             # the hard-macro HTRANS path.
+            # Written as a select on response_ready (accept_now includes it): while
+            # ready, clear on a transfer seen without the ready term; while not,
+            # set on the slave's ready. Same values, but HTRANS from the CPU macro
+            # passes one LUT before these flops instead of accept_now plus a mux.
             self.sync += [
-                If(accept_now,response_ready.eq(0),response_ready_out.eq(0)).Elif(
-                    state & dispatched & ~response_ready,
-                    If(ready,response_ready.eq(1),response_ready_out.eq(1))),
+                If(response_ready,
+                    If(take,response_ready.eq(0),response_ready_out.eq(0)),
+                ).Elif(state & dispatched & ready,
+                    response_ready.eq(1),response_ready_out.eq(1)),
                 # accept_now requires response_ready, while capture requires
                 # its inverse. Keep the data enable independent of HTRANS.
                 If(state & dispatched & ~response_ready & ready,
@@ -140,20 +150,19 @@ class MemInterconnect(LiteXModule):
             ),
             self.accepted.eq(accept_now),
             If(self.accepted,self.n_accepted.eq(self.n_accepted + 1)),
-            If(state == 0,
-               If(accept_now, state.eq(1)),
-            ).Else(
-               # Completion cycle: a valid next address keeps the interconnect
-               # in DATA so that its own data phase starts immediately.
-               If(accept_now,
-                  state.eq(1),
-               ).Elif(rdy_int,
-                  state.eq(0),
-               ),
-            ),
+            # ADDR -> DATA on acceptance; in DATA the completion cycle (ready) leaves it
+            # unless a valid next address is accepted, keeping the interconnect in DATA
+            # so that its own data phase starts immediately. With accept_now = take &
+            # ready this is exactly: next = ready ? take : state.
+            If(rdy_int, state.eq(take)),
         ]
         if registered:
-            self.sync += If(accept_now, dispatched.eq(0)).Elif(dispatch, dispatched.eq(1))
+            # next = accept_now ? 0 : (dispatch ? 1 : dispatched), written as a toggle so
+            # synthesis keeps accept_now (late: straight from the CPU macro's HTRANS) on
+            # the D input instead of the flop's slower synchronous-reset pin.
+            flip = Signal()
+            self.comb += flip.eq(Mux(dispatched, accept_now, dispatch & ~accept_now))
+            self.sync += dispatched.eq(dispatched ^ flip)
         slave_accepted = Signal(nslaves)
         self.sync += slave_accepted.eq(sel_hit & Replicate(accept_now,nslaves))
         for i in range(nslaves):

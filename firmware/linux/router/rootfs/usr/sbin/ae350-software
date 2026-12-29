@@ -1,0 +1,173 @@
+#!/bin/sh
+# AE350 router system images: two slots on the BOOT partition.
+#
+#   BOOT:/bootslot.env          active=slot-a  try=      (U-Boot: env import)
+#   BOOT:/slot-X/kernel.img     kernel with the loader initramfs
+#   BOOT:/slot-X/ae350-router.dtb
+#   BOOT:/slot-X/rootfs.squashfs
+#   BOOT:/slot-X/manifest.txt   name, version, hardware, <file>.sha256=...
+#
+# U-Boot boots ${try} once when it is set (clearing it first), else ${active}.
+# A system that came up from slot X confirms it (active=X) once its
+# configuration is applied, so a slot that fails to boot is never made active.
+#
+#   ae350-software show
+#   ae350-software add <http://...|tftp://host/file|/path>.tar   install into the spare slot
+#   ae350-software rollback                                      make the other slot active
+#   ae350-software confirm                                       (init) adopt the booted slot
+#   ae350-software boot-loader <url|path>                        replace BOOT:/boot.bin
+set -u
+BOOT=/boot
+ENV=$BOOT/bootslot.env
+PKG_FILES="kernel.img ae350-router.dtb rootfs.squashfs manifest.txt"
+
+die() { echo "error: $*" >&2; exit 1; }
+
+boot_dev() { findfs LABEL=BOOT 2>/dev/null; }
+
+booted() { cat /run/system/slot 2>/dev/null || echo unknown; }
+
+env_get() { sed -n "s/^$1=//p" "$ENV" 2>/dev/null | tail -1; }
+
+other() { [ "$1" = slot-a ] && echo slot-b || echo slot-a; }
+
+mount_boot() {
+    dev=$(boot_dev) || die "no BOOT partition (request system storage initialize)"
+    if ! mountpoint -q $BOOT; then
+        mkdir -p $BOOT
+        mount -t vfat -o ro,noatime "$dev" $BOOT || die "cannot mount BOOT"
+    fi
+}
+
+# Writable only while it is changed; back to read-only on every exit.
+boot_rw() {
+    mount -o remount,rw $BOOT || die "cannot remount BOOT read-write"
+    trap 'sync; mount -o remount,ro '$BOOT' 2>/dev/null' EXIT
+}
+
+write_env() {
+    printf 'active=%s\ntry=%s\n' "$1" "$2" > $ENV.tmp && sync && mv $ENV.tmp $ENV && sync
+}
+
+manifest_field() { sed -n "s/^$2=//p" "$BOOT/$1/manifest.txt" 2>/dev/null | head -1; }
+
+show() {
+    mount_boot
+    active=$(env_get active)
+    try=$(env_get try)
+    echo "Booted:       $(booted)"
+    echo "Active slot:  ${active:-none}${try:+ (next boot tries $try once)}"
+    for slot in slot-a slot-b; do
+        if [ -f "$BOOT/$slot/manifest.txt" ]; then
+            printf '%s:       %s %s (hardware %s)\n' "$slot" "$(manifest_field $slot name)" \
+                "$(manifest_field $slot version)" "$(manifest_field $slot hardware)"
+        else
+            printf '%s:       empty\n' "$slot"
+        fi
+    done
+}
+
+fetch() {
+    src=$1 dst=$2
+    case "$src" in
+        http://*|https://*) wget -q -O "$dst" "$src" ;;
+        tftp://*)
+            rest=${src#tftp://}
+            tftp -g -b 1428 -r "/${rest#*/}" -l "$dst" "${rest%%/*}" ;;
+        *) cp "$src" "$dst" ;;
+    esac
+}
+
+verify() {
+    dir=$1
+    for f in $PKG_FILES; do
+        [ -f "$dir/$f" ] || die "package lacks $f"
+    done
+    grep -q '^name=ae350-router$' "$dir/manifest.txt" || die "not an ae350-router package"
+    for f in kernel.img ae350-router.dtb rootfs.squashfs; do
+        want=$(sed -n "s/^$f.sha256=//p" "$dir/manifest.txt")
+        have=$(sha256sum "$dir/$f" | cut -d' ' -f1)
+        [ -n "$want" ] && [ "$want" = "$have" ] || die "$f: sha256 mismatch"
+    done
+}
+
+add() {
+    [ $# -eq 1 ] || die "usage: ae350-software add <package>"
+    mount_boot
+    mountpoint -q /var || echo "warning: VAR is not mounted; the package is staged in RAM"
+    stage=/var/tmp/software
+    rm -rf $stage && mkdir -p $stage/pkg || die "cannot create $stage"
+    echo "fetching $1"
+    fetch "$1" $stage/package.tar || die "cannot fetch $1"
+    tar -x -f $stage/package.tar -C $stage/pkg || die "not a tar package"
+    verify $stage/pkg
+    active=$(env_get active)
+    running=$(booted)
+    # Never overwrite the running slot; from a development boot, spare the active one.
+    case "$running" in
+        slot-a|slot-b) target=$(other "$running") ;;
+        *) target=$(other "${active:-slot-b}") ;;
+    esac
+    echo "installing $(sed -n 's/^version=//p' $stage/pkg/manifest.txt) into $target"
+    boot_rw
+    rm -rf "$BOOT/$target.new"
+    mkdir "$BOOT/$target.new" || die "cannot write BOOT"
+    for f in $PKG_FILES; do
+        cp "$stage/pkg/$f" "$BOOT/$target.new/$f" || die "cannot write $f"
+    done
+    sync
+    verify "$BOOT/$target.new"
+    rm -rf "$BOOT/$target" && mv "$BOOT/$target.new" "$BOOT/$target" || die "cannot replace $target"
+    if [ -z "$active" ] || [ ! -f "$BOOT/$active/manifest.txt" ]; then
+        write_env "$target" ""    # nothing bootable yet: this is the system now
+        echo "$target is the active slot"
+    else
+        write_env "$active" "$target"
+        echo "$target boots once on the next start; it becomes active when it comes up"
+    fi
+    rm -rf $stage
+}
+
+rollback() {
+    mount_boot
+    active=$(env_get active)
+    target=$(other "${active:-slot-b}")
+    [ -f "$BOOT/$target/manifest.txt" ] || die "$target is empty"
+    boot_rw
+    write_env "$target" ""
+    echo "$target is the active slot from the next start"
+}
+
+confirm() {
+    running=$(booted)
+    case "$running" in slot-a|slot-b) ;; *) exit 0 ;; esac
+    mount_boot
+    [ "$(env_get active)" = "$running" ] && [ -z "$(env_get try)" ] && exit 0
+    boot_rw
+    write_env "$running" ""
+    echo "software: $running confirmed as the active slot"
+}
+
+boot_loader() {
+    [ $# -eq 1 ] || die "usage: ae350-software boot-loader <boot.bin>"
+    mount_boot
+    tmp=/var/tmp/boot.bin
+    mkdir -p /var/tmp
+    fetch "$1" $tmp || die "cannot fetch $1"
+    [ "$(stat -c %s $tmp)" -gt 65536 ] || die "boot.bin is implausibly small"
+    boot_rw
+    cp $tmp $BOOT/boot.bin.new && sync && mv $BOOT/boot.bin.new $BOOT/boot.bin && sync || die "cannot write boot.bin"
+    rm -f $tmp
+    echo "boot.bin installed ($(sha256sum $BOOT/boot.bin | cut -c1-16)...)"
+}
+
+cmd=${1:-show}
+[ $# -gt 0 ] && shift
+case "$cmd" in
+    show) show ;;
+    add) add "$@" ;;
+    rollback) rollback ;;
+    confirm) confirm ;;
+    boot-loader) boot_loader "$@" ;;
+    *) die "usage: ae350-software show | add <package> | rollback | confirm | boot-loader <file>" ;;
+esac

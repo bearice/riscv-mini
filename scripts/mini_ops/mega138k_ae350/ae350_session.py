@@ -92,14 +92,36 @@ class HardwareSession:
             self._cpu.close(resume=False)
             self._cpu=None
 
-    def restart_rom(self, entry=None, expected_rom=None):
+    def restart_rom(self, entry=None, expected_rom=None, require_rom_idle=False, rom_copies=()):
+        """Restart the ROM entry in M-mode. With require_rom_idle the hart must be
+        halted in M-mode inside the ROM image or one of the sections the ROM runs
+        from a copy (``rom_copies``: (run address, bytes), the hard-ILM loader),
+        whose readback must match: the ROM loader or its trap halt. A running OS
+        would keep its DMA engines writing DDR under the ROM and the uploaded
+        payload. This shows where the hart is, not that the board was reset."""
         from gateware.machines.mega138k_ae350.address_map import ROM_BASE
         entry = ROM_BASE if entry is None else entry
         cpu = self.halt()
+        pc = cpu.register(0x7b1)
+        dcsr = cpu.register(0x7b0)
+        if require_rom_idle:
+            regions = [(entry, expected_rom or b'')] + list(rom_copies)
+            inside = [(base, data) for base, data in regions if base <= pc < base + len(data)]
+            if not inside or (dcsr & 3) != 3:
+                raise SessionError('CPU is not idle in the ROM (pc=%#x, privilege %d); --keep-configuration '
+                                   'restarts only a hart idle in the ROM, e.g. after a reset while U7 holds no '
+                                   'BIOS for the running ABI' % (pc, dcsr & 3))
+            base, data = inside[0]
+            if base != entry and cpu.read_memory(base, len(data)) != data:
+                raise SessionError('Code at pc=%#x is not the selected ROM\'s copy' % pc)
         if expected_rom is not None:
             if cpu.read_memory(entry, len(expected_rom)) != expected_rom:
                 raise SessionError('ROM readback differs from the selected bootloader')
             self.op.record('restart-rom-match', bytes=len(expected_rom))
+        self.op.record('restart-rom', halted_pc=hex(pc), halted_privilege=dcsr & 3)
+        # Resume in M-mode with MPRV clear, wherever the hart was halted.
+        cpu.register(0x7b0, (dcsr & ~3) | 3)
+        cpu.register(0x300, cpu.register(0x300) & ~(1 << 17))
         cpu.register(0x7b1, entry)
         self.resume()
 

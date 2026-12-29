@@ -142,7 +142,7 @@ void ecall_dispatch(uint32_t *frame) {
     case BIOS_RGB:result=board_ws2812_set(a[0]>>16,a[0]>>8,a[0])?-1:0;break;
     case BIOS_AUDIO_BEGIN:
         if(!(a[0]&3u) && a[1] && a[1]<=65535 && pointer(a[0],a[1]*4u)) {
-            if(!audio_tx_init()) {
+            if(AE350_AUDIO_PRESENT && !audio_tx_init()) {
                 audio_ring=(uint32_t *)a[0];ring_size=a[1];
                 ring_head=ring_tail=ring_count=audio_active=audio_error=audio_fetched=0;result=0;
             }
@@ -183,7 +183,10 @@ void bios_runtime_init(void) {
     __asm__ volatile("csrw 0x7cc,%0\ncsrs 0x7ca,%1"::"r"(23),"r"(0x103):"memory");
     bios_flash_status=board_flash_init(&bios_flash);
     if(!bios_mount())ae350_bios_info.features|=1u;
-    video_ready=!ae350_video_init((uint16_t *)AE350_BIOS_SCANOUT0,(uint16_t *)AE350_BIOS_SCANOUT1,1280);
+    /* Optional peripherals are absent from some builds (the router build has neither
+     * video nor audio); touching their CSR pages then raises a bus error. */
+    video_ready=AE350_VIDEO_PRESENT &&
+        !ae350_video_init((uint16_t *)AE350_BIOS_SCANOUT0,(uint16_t *)AE350_BIOS_SCANOUT1,1280);
     if(video_ready) {ae350_bios_info.features|=2u|BIOS_FEATURE_VIDEO_SHADOW;ae350_tty_init(&tty);bios_video_flush();}
-    if(!audio_tx_init())ae350_bios_info.features|=1u<<4;
+    if(AE350_AUDIO_PRESENT && !audio_tx_init())ae350_bios_info.features|=1u<<4;
 }

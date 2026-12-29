@@ -62,6 +62,8 @@ class IOBindings:
         return self._rows('buttons')
 
     def ws2812(self):
+        if not self.machine.devices.ws2812:
+            return dict(pin=None, io_standard=None, present=False, wired=False)
         spec = self.signal(self.machine.devices.ws2812, 'data')
         return dict(pin=spec.pins[0], io_standard=spec.io_standard, present=True, wired=True)
 
@@ -113,6 +115,8 @@ class IOBindings:
 
     def video_binding(self):
         ref = self.machine.devices.video
+        if not ref:
+            return None
         signals = self.board.resources[ref].signals
         if self.board.resources[ref].kind != 'hdmi':
             return {key: signal.pins for key, signal in signals.items()}
@@ -124,6 +128,8 @@ class IOBindings:
             io_standard=clk.io_standard, bank_vccio=clk.bank_vccio or 3.3, drive=clk.drive_ma or 8)
 
     def audio_binding(self):
+        if not self.machine.devices.audio or not self.machine.devices.microphones:
+            return None
         def pins(ref, keys):
             signals = self.board.resources[ref].signals
             return {**{key: signals[key].pins[0] for key in keys},

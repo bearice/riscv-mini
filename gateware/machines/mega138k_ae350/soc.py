@@ -18,7 +18,9 @@ from pathlib import Path
 from migen import *
 from migen.fhdl.specials import Tristate
 from migen.genlib.resetsync import AsyncResetSynchronizer
+from gateware import stable_names
 from migen.genlib.cdc import MultiReg, BusSynchronizer
+from gateware.machines.mega138k_ae350.cdc_lean import LeanBusSynchronizer
 from litex.gen import LiteXModule, Open
 from litex.build.generic_platform import Pins, IOStandard, Subsignal, Misc
 from litex.build.gowin.common import gowin_special_overrides
@@ -35,7 +37,11 @@ gowin_special_overrides[TempAdc] = GowinTempAdc
 from gateware.gowin_platform import create_platform
 from gateware.machines.mega138k_ae350.ports import bind_ports
 from gateware.machines.mega138k_ae350.address_map import AddressMap
-from gateware.machines.mega138k_ae350.clock import ClockReset, PLLStatusSynchronizer
+from gateware.machines.mega138k_ae350.clock import ClockReset, DDRRelease, PLLStatusSynchronizer
+
+# Forwarding-engine clock (``rtr``). 85 MHz gives ingress line rate for every frame
+# length >= 60 B with the arbiter's 1-cycle frame gap (6 / 5.5625 * 78.125 MHz).
+ROUTER_HZ = 85_000_000
 from gateware.machines.mega138k_ae350.ddr3_ahb import DDR3UI, DDR3AHB, SameClockFIFO, REQ_WIDTH, RESP_WIDTH
 from gateware.machines.mega138k_ae350.video_memory import DDRMemoryArbiter
 from gateware.machines.mega138k_ae350.peripherals.video import FabricVideo
@@ -51,7 +57,7 @@ DDR3_CTRL = ('cs_n','ras_n','cas_n','we_n','cke','odt','reset_n')
 
 class GowinDDR3(LiteXModule):
     """Gowin_PLL_DDR3 + DDR3_Memory_Interface_Top with an ``ddr`` clock domain."""
-    def __init__(self, platform, pads, *, controller_module, pll_module, pll_initialization=False):
+    def __init__(self, platform, pads, *, controller_module, pll_module, pll_initialization=False, pll_reset=0):
         ui = DDR3UI()
         self.ui = ui
         self.clk_out = Signal()
@@ -67,9 +73,16 @@ class GowinDDR3(LiteXModule):
         memory_clk = Signal(name_override='ddr3_memory_clk')
         pll_stop = Signal()
         # Vendor Gowin_PLL_DDR3: 50 MHz in, CLKOUT0 50 MHz (IP reference clock),
-        # CLKOUT2 = the DDR clock of the selected IP point.
+        # CLKOUT2 = the DDR clock of the selected IP point. ``pll_reset`` is the
+        # board reset hold: a watchdog/software/key reset stops the DDR clocks
+        # and restarts the PLL_INIT search. The controller (synchronous reset,
+        # rst_n low only while its clocks are stopped) freezes and resumes with
+        # its previous calibration when the PLL relocks; clock.DDRRelease holds
+        # the CPU until then. The controller's rst_n with the memory clock
+        # running instead did not reliably recover from a reset taken during
+        # DDR traffic (about half failed).
         self.specials += Instance(pll_module, name='ddr3_pll',
-            i_clkin=clk50, i_reset=0,
+            i_clkin=clk50, i_reset=pll_reset,
             i_enclk0=1, i_enclk2=pll_stop,
             o_clkout0=clk_ref, o_clkout2=memory_clk, o_lock=self.pll_lock,
             **({'i_init_clk': clk50} if pll_initialization else {}))
@@ -132,6 +145,9 @@ class DDRSoC(LiteXModule):
         config = machine
         if config is None:
             raise ValueError('DDRSoC requires an explicitly resolved machine')
+        # Deterministic Verilog names (see gateware/stable_names.py): explicit names are
+        # tracked from here on; the rest are derived from the module tree at emission.
+        stable_names.track_explicit_names()
         missing = {'cpu', 'ddr3', 'ddr_pll'} - config.artifacts.keys()
         if missing:
             raise ValueError('DDRSoC requires generated IP artifacts: ' + ', '.join(sorted(missing)))
@@ -169,6 +185,7 @@ class DDRSoC(LiteXModule):
         platform.default_clk_name = 'clk50'
         platform.default_clk_period = 1e9 / board.input_clock_hz
         self.platform = platform
+        stable_names.install(self, platform)
 
         pads = {
             'addr':    [platform.request('ddr3_addr', i) for i in range(15)],
@@ -191,13 +208,15 @@ class DDRSoC(LiteXModule):
 
         self.crg = ClockReset(platform, fabric_hz=ae350_map.FABRIC_HZ,
             input_hz=board.input_clock_hz, cpu_hz=config.clocks.cpu,
-            pixel_hz=config.clocks.video, reset_active_low=resources['core_reset'].signals['reset'].active_low)
+            pixel_hz=config.clocks.video, reset_active_low=resources['core_reset'].signals['reset'].active_low,
+            router_hz=ROUTER_HZ if ae350_map.SFP_PRESENT else None)
         self.cpu = NativeAE350(wrapper=True, data_domain='mem', vendor_flash=True, module=config.artifacts['cpu']['module'])
         self.cpu.connect_boot_flash(platform.request('boot_flash'))
         self.ddr = GowinDDR3(platform, pads, controller_module=config.artifacts['ddr3']['module'],
                              pll_module=config.artifacts['ddr_pll']['module'],
                              pll_initialization=any(Path(name).name.lower() == 'pll_init.v'
-                                 for name in config.artifacts['ddr_pll']['files']))
+                                 for name in config.artifacts['ddr_pll']['files']),
+                             pll_reset=self.crg.system_reset.hold)
 
         # DDR UI clock domain and its asynchronous reset.
         self.cd_ddr = ClockDomain('ddr')
@@ -209,7 +228,7 @@ class DDRSoC(LiteXModule):
         ddr_reset_async.attr.add(('syn_keep', 1))
         self.comb += ddr_reset_async.eq(~self.ddr.pll_lock | ResetSignal('sys'))
         self.specials += AsyncResetSynchronizer(self.cd_ddr, ddr_reset_async)
-        self.async_reset_nets = [ddr_reset_async, *self.crg.hdmi_pll.async_reset_nets]
+        self.async_reset_nets = [ddr_reset_async, *(self.crg.hdmi_pll.async_reset_nets if self.crg.hdmi_pll is not None else [])]
         # The CPU data port, its interconnect and SD share the UI clock.
         if ae350_map.DATA_HZ * 4 != self.ddr_ck_hz:
             raise ValueError('clocks.data_memory_bus must equal the DDR UI clock (CK/4)')
@@ -222,30 +241,14 @@ class DDRSoC(LiteXModule):
         calib_mem = Signal()
         self.specials += MultiReg(self.ddr.init_calib_complete, calib_mem, 'mem')
 
-        # Calibration watchdog and CPU release in the always-running sys domain.
-        self.calib_timeout = calib_timeout = Signal()
-        self.calib_cycles = calib_cycles = Signal(32)
-        cpu_hold = Signal(reset=1)
-        wait = Signal(28)
-        cycles_latched = Signal()
+        # Calibration watchdog and CPU release in the always-running sys domain:
+        # the DDR interface must have been seen down since this sys reset and
+        # be back (lock and calibration) for a settle time.
+        self.ddr_release = DDRRelease(calib_sys, lock_sys, ae350_map.FABRIC_HZ // 4)
+        self.calib_timeout = calib_timeout = self.ddr_release.timeout
+        self.calib_cycles = calib_cycles = self.ddr_release.cycles
+        cpu_hold = self.ddr_release.cpu_hold
         self.comb += self.cpu.reset.eq(cpu_hold)
-        self.sync += [
-            If(~calib_sys,
-                If(wait != ae350_map.FABRIC_HZ // 4,
-                    wait.eq(wait + 1),
-                ).Else(
-                    calib_timeout.eq(1),
-                ),
-            ).Else(
-                If(~cycles_latched,
-                    calib_cycles.eq(wait),
-                    cycles_latched.eq(1),
-                ),
-            ),
-            If(calib_sys | calib_timeout,
-                cpu_hold.eq(0),
-            ),
-        ]
 
         # Liveness of the DDR UI clock, sampled from the ddr domain.
         alive = Signal(16)
@@ -301,17 +304,26 @@ class DDRSoC(LiteXModule):
         # Transfer one coherent, held diagnostic snapshot through a request /
         # acknowledge handshake. MultiReg on each live counter bit is unsafe.
         # Only the exported words cross; the full recorder stays in DDR.
-        recorder = [self.ddr_port.rec_w, self.ddr_port.rec_w_mask,
-                    self.ddr_port.rec_w_data[:32], self.ddr_port.rec_r,
-                    self.ddr_port.rec_r_sel[:32], self.ddr_port.rec_r_blk[:32],
-                    self.ddr_port.rec_r_blk[32:64],
-                    Cat(self.ddr_port.rec_w_n, self.ddr_port.rec_r_n)]
-        self.recorder_cdc = BusSynchronizer(256, 'ddr', 'sys')
-        self.comb += self.recorder_cdc.i.eq(Cat(*recorder))
-        snapshot = [self.recorder_cdc.o[i*32:(i+1)*32] for i in range(8)]
+        # The packed handshake counters (word 7: DDR_CSR+0x3c, and the halves the
+        # image ABI exports at +0x14/+0x18) always cross. The trace words 0..6
+        # (DDR_CSR+0x20..+0x38) exist only with DDR3AHB(trace_recorder=True);
+        # otherwise they read 0.
+        counters = Cat(self.ddr_port.rec_w_n, self.ddr_port.rec_r_n)
+        if self.ddr_port.trace_recorder:
+            recorder = [self.ddr_port.rec_w, self.ddr_port.rec_w_mask,
+                        self.ddr_port.rec_w_data[:32], self.ddr_port.rec_r,
+                        self.ddr_port.rec_r_sel[:32], self.ddr_port.rec_r_blk[:32],
+                        self.ddr_port.rec_r_blk[32:64], counters]
+            self.recorder_cdc = LeanBusSynchronizer(256, 'ddr', 'sys')
+            self.comb += self.recorder_cdc.i.eq(Cat(*recorder))
+            snapshot = [self.recorder_cdc.o[i*32:(i+1)*32] for i in range(8)]
+        else:
+            self.recorder_cdc = LeanBusSynchronizer(32, 'ddr', 'sys')
+            self.comb += self.recorder_cdc.i.eq(counters)
+            snapshot = [Constant(0, 32)] * 7 + [self.recorder_cdc.o]
         # 112 bits are the existing diagnostic words. The next two 32-bit
         # words are mem-domain counters at 0x44 and 0x48, outside the image ABI.
-        self.data_cdc = BusSynchronizer(176, 'mem', 'sys')
+        self.data_cdc = LeanBusSynchronizer(176, 'mem', 'sys')
         self.comb += self.data_cdc.i.eq(Cat(self.ddr_port.debug, self.ddr_port.debug_hi,
                                           self.ddr_port.last_control,
                                           self.ddr_port.write_control, self.ddr_port.read_control,
@@ -325,94 +337,130 @@ class DDRSoC(LiteXModule):
             0x44: self.data_cdc.o[112:144], 0x48: self.data_cdc.o[144:176],
             **{32 + 4*i: word for i, word in enumerate(snapshot)}}
         # Not self.platform: that attribute is the Gowin board platform.
-        video = FabricVideo(runtime=True, hpd_supported=True,
-                            hpd_debounce_cycles=ae350_map.FABRIC_HZ//500)
-        self.async_reset_nets.append(video.pipeline_reset)
-        self.comb += video.hpd_input.eq(platform.request('hdmi_hpd'))
+        video = None
+        if ae350_map.VIDEO_PRESENT:
+            video = FabricVideo(runtime=True, hpd_supported=True,
+                                hpd_debounce_cycles=ae350_map.FABRIC_HZ//500)
+            self.async_reset_nets.append(video.pipeline_reset)
+            self.comb += video.hpd_input.eq(platform.request('hdmi_hpd'))
         self.sd_native = ClockDomainsRenamer('mem')(FabricSD(platform.request('sdcard'),platform.device,ae350_map.DATA_HZ,ae350_map.DDR_SIZE))
         self.sd = SDClockCrossing(self.sd_native)
-        from gateware.machines.mega138k_ae350.peripherals.usb import SoftUSBHost, USBRegisterBridge, USBClock
-        self.usb_clock = USBClock(platform, platform.lookup_request('clk50'), ResetSignal('sys'), config.clocks.usb)
-        from gateware.machines.mega138k_ae350.peripherals.usb_ohci import OHCIHost
-        self.usb = OHCIHost(platform)
-        self.usb_registers = USBRegisterBridge(self.usb.bus, config.clocks.usb, identity=0xae350c02)
-        self.specials += MultiReg(Cat(self.usb.rx_dp, self.usb.rx_dn, self.usb.tx_oe, self.usb_clock.locked),
-                                  self.usb_registers.raw_status, 'sys')
-        self.usb_registers.irq = Signal(name="usb_irq_sync_q")
-        usb_irq_meta = Signal(name="usb_irq_sync_meta")
-        usb_irq_meta.attr.update({("syn_preserve", 1), ("syn_keep", 1)})
-        self.usb_registers.irq.attr.update({("syn_preserve", 1), ("syn_keep", 1)})
-        self.sync.sys += [
-            usb_irq_meta.eq(self.usb.interrupt),
-            self.usb_registers.irq.eq(usb_irq_meta),
-        ]
-        usb_pads = platform.request('soft_usb')
-        for name, output in (('tx_dp', self.usb.tx_dp),
-                             ('tx_dn', self.usb.tx_dn)):
-            self.specials += Tristate(getattr(usb_pads, name), output, self.usb.tx_oe)
-        for name in ('pullup', 'term_dp', 'term_dn', 'ref_dp', 'ref_dn'):
-            self.specials += Tristate(getattr(usb_pads, name), 0, 0)
-        self.comb += [
-            self.usb.rx_dp.eq(usb_pads.rx_dp),
-            self.usb.rx_dn.eq(usb_pads.rx_dn),
-        ]
-        from gateware.machines.mega138k_ae350.peripherals.ethernet_dma import EthernetDMA
-        self.ethernet_dma = EthernetDMA(default_rx_taps=int(round(config.rtl.ethernet_rx_delay_ps / 12.5)))
+        self.usb_clock = None
+        self.usb = None
+        self.usb_registers = None
+        if ae350_map.USB_PRESENT:
+            from gateware.machines.mega138k_ae350.peripherals.usb import SoftUSBHost, USBRegisterBridge, USBClock
+            self.usb_clock = USBClock(platform, platform.lookup_request('clk50'), ResetSignal('sys'), config.clocks.usb)
+            from gateware.machines.mega138k_ae350.peripherals.usb_ohci import OHCIHost
+            self.usb = OHCIHost(platform)
+            self.usb_registers = USBRegisterBridge(self.usb.bus, config.clocks.usb, identity=0xae350c02)
+            self.specials += MultiReg(Cat(self.usb.rx_dp, self.usb.rx_dn, self.usb.tx_oe, self.usb_clock.locked),
+                                      self.usb_registers.raw_status, 'sys')
+            self.usb_registers.irq = Signal(name="usb_irq_sync_q")
+            usb_irq_meta = Signal(name="usb_irq_sync_meta")
+            usb_irq_meta.attr.update({("syn_preserve", 1), ("syn_keep", 1)})
+            self.usb_registers.irq.attr.update({("syn_preserve", 1), ("syn_keep", 1)})
+            self.sync.sys += [
+                usb_irq_meta.eq(self.usb.interrupt),
+                self.usb_registers.irq.eq(usb_irq_meta),
+            ]
+            usb_pads = platform.request('soft_usb')
+            for name, output in (('tx_dp', self.usb.tx_dp),
+                                 ('tx_dn', self.usb.tx_dn)):
+                self.specials += Tristate(getattr(usb_pads, name), output, self.usb.tx_oe)
+            for name in ('pullup', 'term_dp', 'term_dn', 'ref_dp', 'ref_dn'):
+                self.specials += Tristate(getattr(usb_pads, name), 0, 0)
+            self.comb += [
+                self.usb.rx_dp.eq(usb_pads.rx_dp),
+                self.usb.rx_dn.eq(usb_pads.rx_dn),
+            ]
+        self.ethernet_dma = None
+        if ae350_map.ETH_PRESENT:
+            from gateware.machines.mega138k_ae350.peripherals.ethernet_dma import EthernetDMA
+            self.ethernet_dma = EthernetDMA(default_rx_taps=int(round(config.rtl.ethernet_rx_delay_ps / 12.5)))
         self.sfp = None
+        self.router = None
         if ae350_map.SFP_PRESENT:
             from gateware.machines.mega138k_ae350.peripherals.ethernet_sfp_10g import EthernetSFP10G
-            self.sfp = EthernetSFP10G(platform, platform.request('sfp0'), platform.request('sfp1'))
-        from gateware.machines.mega138k_ae350.peripherals.gfx2d import Gfx2D
-        self.gfx2d = Gfx2D(ddr_size=ae350_map.DDR_SIZE, shader=ae350_map.GFX2D_SHADER,
-                           perf=perf)
+            from gateware.machines.mega138k_ae350.peripherals.router.router_top import RouterTop
+            # The forwarding engine runs in its own ``rtr`` clock, decoupled from the
+            # 78.125 MHz MAC by the SFP subsystem's dual-clock frame FIFOs.
+            self.sfp = EthernetSFP10G(platform, platform.request('sfp0'), platform.request('sfp1'),
+                                      client_domain='rtr', client_locked=self.crg.router_pll.locked,
+                                      rx_monitor=config.rtl.sfp_rx_monitor)
+            self.async_reset_nets.extend(self.sfp.async_reset_nets)
+            self.specials += AsyncResetSynchronizer(self.crg.cd_rtr, self.sfp.reset_async)
+            self.router = ClockDomainsRenamer({'eth_xgmac': 'rtr'})(RouterTop(ram_bytes=ae350_map.DDR_SIZE))
+        self.gfx2d = None
+        if ae350_map.GFX2D_PRESENT:
+            from gateware.machines.mega138k_ae350.peripherals.gfx2d import Gfx2D
+            self.gfx2d = Gfx2D(ddr_size=ae350_map.DDR_SIZE, shader=ae350_map.GFX2D_SHADER,
+                               perf=perf)
         self.ext = AE350Fabric(self.cpu, registers, io_map, ae350_map, video=video, sd=self.sd,
                                flash=self.cpu.flash_apb, usb=self.usb_registers, ethernet=self.ethernet_dma,
-                               sfp=self.sfp, gfx2d=self.gfx2d)
+                               sfp=self.sfp, gfx2d=self.gfx2d, router=self.router,
+                               with_audio=bool(ae350_map.AUDIO_PRESENT),
+                               with_ws2812=bool(ae350_map.WS2812_PRESENT))
         self.video_arbiter = arbiter = ClockDomainsRenamer('ddr')(
-            DDRMemoryArbiter(self.ddr.ui,cpu_ui,video.ui,self.ethernet_dma.memory.ui,self.usb.dma.memory.ui,gfx2d=self.gfx2d.ui,video_priority=True,
-                             gfx_reads=8, cpu_reads=2, perf=perf))
-        self.comb += [arbiter.network_pending.eq(self.ethernet_dma.memory.pending),
-                      arbiter.usb_pending.eq(self.usb.dma.memory.pending),
-                      arbiter.perf_clear.eq(self.gfx2d.perf_clear_ddr),
-                      self.ddr_port.ui.perf_clear.eq(self.gfx2d.perf_clear_ddr),
+            DDRMemoryArbiter(self.ddr.ui, cpu_ui,
+                             video.ui if video is not None else None,
+                             self.ethernet_dma.memory.ui if self.ethernet_dma is not None else None,
+                             self.usb.dma.memory.ui if self.usb is not None else None,
+                             gfx2d=self.gfx2d.ui if self.gfx2d is not None else None,
+                             router=self.router.memory.ui if self.router is not None else None,
+                             video_priority=video is not None,
+                             gfx_reads=8 if self.gfx2d is not None else 1,
+                             cpu_reads=2, perf=perf))
+        self.comb += [arbiter.cpu_pending.eq(self.ddr_port.ui_pending_ddr),
                       self.ddr_port.ui.snoop_valid.eq(arbiter.wr_snoop),
                       self.ddr_port.ui.snoop_blk.eq(arbiter.wr_snoop_blk)]
-        ext_perf = list(arbiter.perf) + list(self.ddr_port.ui.perf)
-        assert len(ext_perf) == len(self.gfx2d.ext_perf)
-        self.comb += [d.eq(s) for d, s in zip(self.gfx2d.ext_perf, ext_perf)]
-        self.comb += [self.crg.hdmi_pll.mode.eq(video.mode),
-                      self.crg.hdmi_pll.cus_idiv.eq(video.cus_pll[0:2]),
-                      self.crg.hdmi_pll.cus_m8.eq(video.cus_pll[2:12]),
-                      self.crg.hdmi_pll.cus_pixel_div.eq(video.cus_pll[12:19]),
-                      self.crg.hdmi_pll.cus_serial_div.eq(video.cus_pll[19:26]),
-                      self.crg.video_clock_reset.eq(video.clock_reset),
-                      video.clock_locked.eq(self.crg.hdmi_pll.locked),
-                      arbiter.cpu_pending.eq(self.ddr_port.ui_pending_ddr),
-                      arbiter.video_pending.eq(video.reader.pending | video.reader.reserve_next |
-                                               video.reader.wants_next),
-                      video.cpu_commands.eq(arbiter.cpu_commands),
-                      video.video_commands.eq(arbiter.video_commands),
-                      video.max_wait.eq(arbiter.max_video_wait),
-                      video.memory_fault.eq(arbiter.unexpected_response),
-                      video.reset.eq(ResetSignal('sys') | ~self.ddr.init_calib_complete |
-                                     ~self.crg.hdmi_pll.locked)]
-        self.submodules.hdmi_audio = HDMIAudio(self.ext.audio.hdmi, video.pixels)
-        self.hdmi_phy = phy = GowinHDMIPHY(
-            ClockSignal('hdmi_pix'), ClockSignal('hdmi_5x'), ClockSignal('hdmi_reset'),
-            platform.request('hdmi_clk_p'), platform.request('hdmi_clk_n'),
-            Cat(*[platform.request('hdmi_data_p', i) for i in range(3)]),
-            Cat(*[platform.request('hdmi_data_n', i) for i in range(3)]), self.hdmi_audio)
-        self.comb += [phy.resetn.eq(~ResetSignal('sys') & ~video.mode_busy & video.video_enable),
-                     phy.locked.eq(self.crg.hdmi_pll.locked), phy.rgb.eq(video.pixels.rgb),
-                     phy.de.eq(video.pixels.de), phy.hsync.eq(video.pixels.hsync),
-                     phy.vsync.eq(video.pixels.vsync)]
-        tx_pad = platform.request('audio')
-        rx_pad = platform.request('microphone')
-        for name in ('bck', 'ws', 'din', 'pa_en'):
-            self.comb += getattr(tx_pad, name).eq(getattr(self.ext.audio.tx_pads, name))
-        for name in ('bck', 'lr', 'ws'):
-            self.comb += getattr(rx_pad, name).eq(getattr(self.ext.audio.rx_pads, name))
-        self.comb += self.ext.audio.rx_pads.data.eq(rx_pad.data)
+        if self.ethernet_dma is not None:
+            self.comb += arbiter.network_pending.eq(self.ethernet_dma.memory.pending)
+        if self.router is not None:
+            self.comb += arbiter.router_pending.eq(self.router.memory.pending)
+        if self.usb is not None:
+            self.comb += arbiter.usb_pending.eq(self.usb.dma.memory.pending)
+        if self.gfx2d is not None:
+            self.comb += [arbiter.perf_clear.eq(self.gfx2d.perf_clear_ddr),
+                          self.ddr_port.ui.perf_clear.eq(self.gfx2d.perf_clear_ddr)]
+            ext_perf = list(arbiter.perf) + list(self.ddr_port.ui.perf)
+            assert len(ext_perf) == len(self.gfx2d.ext_perf)
+            self.comb += [d.eq(s) for d, s in zip(self.gfx2d.ext_perf, ext_perf)]
+        if video is not None:
+            self.comb += [self.crg.hdmi_pll.mode.eq(video.mode),
+                          self.crg.hdmi_pll.cus_idiv.eq(video.cus_pll[0:2]),
+                          self.crg.hdmi_pll.cus_m8.eq(video.cus_pll[2:12]),
+                          self.crg.hdmi_pll.cus_pixel_div.eq(video.cus_pll[12:19]),
+                          self.crg.hdmi_pll.cus_serial_div.eq(video.cus_pll[19:26]),
+                          self.crg.video_clock_reset.eq(video.clock_reset),
+                          video.clock_locked.eq(self.crg.hdmi_pll.locked),
+                          arbiter.video_pending.eq(video.reader.pending | video.reader.reserve_next |
+                                                   video.reader.wants_next),
+                          video.cpu_commands.eq(arbiter.cpu_commands),
+                          video.video_commands.eq(arbiter.video_commands),
+                          video.max_wait.eq(arbiter.max_video_wait),
+                          video.memory_fault.eq(arbiter.unexpected_response),
+                          video.reset.eq(ResetSignal('sys') | ~self.ddr.init_calib_complete |
+                                         ~self.ddr.pll_lock | ~self.crg.hdmi_pll.locked)]
+            hdmi_audio_if = self.ext.audio.hdmi if self.ext.audio is not None else None
+            self.submodules.hdmi_audio = HDMIAudio(hdmi_audio_if, video.pixels) if hdmi_audio_if is not None else None
+            self.hdmi_phy = phy = GowinHDMIPHY(
+                ClockSignal('hdmi_pix'), ClockSignal('hdmi_5x'), ClockSignal('hdmi_reset'),
+                platform.request('hdmi_clk_p'), platform.request('hdmi_clk_n'),
+                Cat(*[platform.request('hdmi_data_p', i) for i in range(3)]),
+                Cat(*[platform.request('hdmi_data_n', i) for i in range(3)]), self.hdmi_audio)
+            self.comb += [phy.resetn.eq(~ResetSignal('sys') & ~video.mode_busy & video.video_enable),
+                         phy.locked.eq(self.crg.hdmi_pll.locked), phy.rgb.eq(video.pixels.rgb),
+                         phy.de.eq(video.pixels.de), phy.hsync.eq(video.pixels.hsync),
+                         phy.vsync.eq(video.pixels.vsync)]
+        if ae350_map.AUDIO_PRESENT:
+            tx_pad = platform.request('audio')
+            rx_pad = platform.request('microphone')
+            for name in ('bck', 'ws', 'din', 'pa_en'):
+                self.comb += getattr(tx_pad, name).eq(getattr(self.ext.audio.tx_pads, name))
+            for name in ('bck', 'lr', 'ws'):
+                self.comb += getattr(rx_pad, name).eq(getattr(self.ext.audio.rx_pads, name))
+            self.comb += self.ext.audio.rx_pads.data.eq(rx_pad.data)
         self.comb += self.cpu.gpio_in.eq(self.ext.board.gpio_pin)
         for led in io_map.leds():
             pad = platform.request('user_led', led['index'])
@@ -422,7 +470,8 @@ class DDRSoC(LiteXModule):
             pad = platform.request('user_button', button['index'])
             level = ~pad if button['active_low'] else pad
             self.comb += self.ext.board.button_async[button['index']].eq(level)
-        self.comb += platform.request('ws2812').eq(self.ext.board.ws_pad)
+        if ae350_map.WS2812_PRESENT:
+            self.comb += platform.request('ws2812').eq(self.ext.board.ws_pad)
 
         serial = platform.request('serial')
         self.cpu.cpu_params.update(i_UART2_RXD=serial.rx, o_UART2_TXD=serial.tx,
@@ -452,18 +501,27 @@ class DDRSoC(LiteXModule):
         platform.add_verilog_include_path(str(soc_sources_dir))
         self.cpu.connect_jtag(platform.request('cpu_jtag'))
         self.cpu.connect_management(platform.request('system_i2c'))
-        eth_pads = platform.request('ethernet_management')
-        eth = self.ext.ethernet_management
-        self.comb += [eth_pads.reset_n.eq(eth.reset_n),eth_pads.mdc.eq(eth.mdc),
-                      eth_pads.refclk.eq(eth.refclk)]
-        self.specials += Tristate(eth_pads.mdio, 0, eth.mdio_low, eth.mdio_i)
-        from gateware.machines.mega138k_ae350.peripherals.ethernet_rgmii import EthernetRGMII, add_mac_timing_buffers
-        from liteeth.mac.core import LiteEthMACCore
-        self.ethernet_phy = EthernetRGMII(platform,eth_pads,platform.lookup_request('clk50'),
-                                         eth.reset_n,config.clocks.ethernet_tx,config.rtl.ethernet_rx_delay_ps)
-        self.ethernet_mac = ResetInserter(['sys'])(LiteEthMACCore(self.ethernet_phy,32,with_sys_datapath=True,with_store_and_forward=True,tx_cdc_depth=8))
-        self.comb += self.ethernet_mac.reset_sys.eq(~eth.reset_n)
-        add_mac_timing_buffers(self.ethernet_mac,platform)
+        self.ethernet_phy = None
+        self.ethernet_mac = None
+        if self.ethernet_dma is not None:
+            eth_pads = platform.request('ethernet_management')
+            eth = self.ext.ethernet_management
+            self.comb += [eth_pads.reset_n.eq(eth.reset_n),eth_pads.mdc.eq(eth.mdc),
+                          eth_pads.refclk.eq(eth.refclk)]
+            self.specials += Tristate(eth_pads.mdio, 0, eth.mdio_low, eth.mdio_i)
+            from gateware.machines.mega138k_ae350.peripherals.ethernet_rgmii import EthernetRGMII, add_mac_timing_buffers
+            from liteeth.mac.core import LiteEthMACCore
+            self.ethernet_phy = EthernetRGMII(platform,eth_pads,platform.lookup_request('clk50'),
+                                             eth.reset_n,config.clocks.ethernet_tx,config.rtl.ethernet_rx_delay_ps)
+            self.ethernet_mac = ResetInserter(['sys'])(LiteEthMACCore(self.ethernet_phy,32,with_sys_datapath=True,with_store_and_forward=True,tx_cdc_depth=8))
+            self.comb += self.ethernet_mac.reset_sys.eq(~eth.reset_n)
+            add_mac_timing_buffers(self.ethernet_mac,platform)
+        else:
+            # add_mac_timing_buffers creates the GSC file the rules below append to.
+            platform.toolchain.additional_tcl_commands += [
+                'close [open ae350_ethernet.gsc w]',
+                'add_file ae350_ethernet.gsc',
+            ]
         # GowinSynthesis reads only the last added GSC file, which is the
         # Ethernet one, so every synthesis rule is appended to it.
         # SUG550 §5.17: Gowin otherwise packs the GFX2D FSM state decode into
@@ -476,104 +534,68 @@ class DDRSoC(LiteXModule):
             'puts $syn_constraints {GLOBAL syn_romstyle=logic}',
             *['puts $syn_constraints {INS "ae350_ddr_fifo_%d" syn_ramstyle=block_ram}' % width
               for width in (REQ_WIDTH, RESP_WIDTH)],
-            'puts $syn_constraints {INS "g3d_sb_mem" syn_ramstyle=block_ram}',
-            *['puts $syn_constraints {INS "g3d_zlb_m%d" syn_ramstyle=block_ram}' % j
-              for j in range(4)],
-            'puts $syn_constraints {INS "f3d_sb6_mem" syn_ramstyle=block_ram}',
-            'puts $syn_constraints {INS "g3d_recip_lut" syn_romstyle=block_rom}',
+            *([
+                'puts $syn_constraints {INS "g3d_sb_mem" syn_ramstyle=block_ram}',
+                *['puts $syn_constraints {INS "g3d_zlb_m%d" syn_ramstyle=block_ram}' % j
+                  for j in range(4)],
+                'puts $syn_constraints {INS "f3d_sb6_mem" syn_ramstyle=block_ram}',
+                'puts $syn_constraints {INS "g3d_recip_lut" syn_romstyle=block_rom}',
+            ] if self.gfx2d is not None else []),
+            # Router policy metadata delay rings and nexthop ingress tables: keep them out
+            # of the congested fabric
+            *([
+                'puts $syn_constraints {INS "%s" syn_ramstyle=block_ram}' % name
+                for name in ('rtr_p0_meta_dl', 'rtr_p1_meta_dl', 'rtr_nh_meta0',
+                             # hash LPM banks (one per family and cuckoo way)
+                             'rtr_lpm_v4_w0', 'rtr_lpm_v4_w1', 'rtr_lpm_v6_w0', 'rtr_lpm_v6_w1')
+            ] if self.router is not None else []),
+            # Router DMA DDR queues hold one transaction: two-entry register files
+            # instead of 32 block-RAM sites for 4-deep, 321/256-bit queues.
+            *([
+                'puts $syn_constraints {INS "%s" syn_ramstyle=registers}' % name
+                for name in ('rtr_ddr_req', 'rtr_ddr_resp')
+            ] if self.router is not None else []),
+            # Likewise the RGMII EthernetDMA's two-entry DDR queues
+            *([
+                'puts $syn_constraints {INS "%s" syn_ramstyle=registers}' % name
+                for name in ('eth_ddr_req', 'eth_ddr_resp')
+            ] if self.ethernet_dma is not None else []),
+            # The 64-entry SD read FIFO: one block RAM instead of ~900 flip-flops
+            # plus a 64:1 read multiplexer (GW5AST has no distributed RAM).
+            'puts $syn_constraints {INS "ae350_sd_rd_fifo" syn_ramstyle=block_ram}',
             'close $syn_constraints',
         ]
-        if self.sfp is not None:
-            self.comb += [
-                If(self.sfp.dma_sel == 1,
-                    # Route to SFP0 (10GBASE-R)
-                    self.sfp.dma_sink.valid.eq(self.ethernet_dma.sink.valid),
-                    self.sfp.dma_sink.data.eq(self.ethernet_dma.sink.data),
-                    self.sfp.dma_sink.be.eq(self.ethernet_dma.sink.be),
-                    self.sfp.dma_sink.last.eq(self.ethernet_dma.sink.last),
-                    self.sfp.dma_sink.error.eq(self.ethernet_dma.sink.error),
-                    self.ethernet_dma.sink.ready.eq(self.sfp.dma_sink.ready),
-
-                    self.ethernet_dma.source.valid.eq(self.sfp.dma_source.valid),
-                    self.ethernet_dma.source.data.eq(self.sfp.dma_source.data),
-                    self.ethernet_dma.source.be.eq(self.sfp.dma_source.be),
-                    self.ethernet_dma.source.last.eq(self.sfp.dma_source.last),
-                    self.ethernet_dma.source.error.eq(self.sfp.dma_source.error),
-                    self.sfp.dma_source.ready.eq(self.ethernet_dma.source.ready),
-
-                    self.sfp.sfp1_dma_sink.valid.eq(0),
-                    self.sfp.sfp1_dma_source.ready.eq(0),
-                    self.ethernet_mac.sink.valid.eq(0),
-                    self.ethernet_mac.source.ready.eq(0),
-                ).Elif(self.sfp.dma_sel == 2,
-                    # Route to SFP1 (1G BASE-X / SGMII)
-                    self.sfp.sfp1_dma_sink.valid.eq(self.ethernet_dma.sink.valid),
-                    self.sfp.sfp1_dma_sink.data.eq(self.ethernet_dma.sink.data),
-                    self.sfp.sfp1_dma_sink.be.eq(self.ethernet_dma.sink.be),
-                    self.sfp.sfp1_dma_sink.last.eq(self.ethernet_dma.sink.last),
-                    self.sfp.sfp1_dma_sink.error.eq(self.ethernet_dma.sink.error),
-                    self.ethernet_dma.sink.ready.eq(self.sfp.sfp1_dma_sink.ready),
-
-                    self.ethernet_dma.source.valid.eq(self.sfp.sfp1_dma_source.valid),
-                    self.ethernet_dma.source.data.eq(self.sfp.sfp1_dma_source.data),
-                    self.ethernet_dma.source.be.eq(self.sfp.sfp1_dma_source.be),
-                    self.ethernet_dma.source.last.eq(self.sfp.sfp1_dma_source.last),
-                    self.ethernet_dma.source.error.eq(self.sfp.sfp1_dma_source.error),
-                    self.sfp.sfp1_dma_source.ready.eq(self.ethernet_dma.source.ready),
-
-                    self.sfp.dma_sink.valid.eq(0),
-                    self.sfp.dma_source.ready.eq(0),
-                    self.ethernet_mac.sink.valid.eq(0),
-                    self.ethernet_mac.source.ready.eq(0),
-                ).Else(
-                    # Route to RGMII PHY
-                    self.ethernet_mac.sink.valid.eq(self.ethernet_dma.sink.valid),
-                    self.ethernet_mac.sink.data.eq(self.ethernet_dma.sink.data),
-                    self.ethernet_mac.sink.be.eq(self.ethernet_dma.sink.be),
-                    self.ethernet_mac.sink.last.eq(self.ethernet_dma.sink.last),
-                    self.ethernet_mac.sink.error.eq(self.ethernet_dma.sink.error),
-                    self.ethernet_dma.sink.ready.eq(self.ethernet_mac.sink.ready),
-
-                    self.ethernet_dma.source.valid.eq(self.ethernet_mac.source.valid),
-                    self.ethernet_dma.source.data.eq(self.ethernet_mac.source.data),
-                    self.ethernet_dma.source.be.eq(self.ethernet_mac.source.be),
-                    self.ethernet_dma.source.last.eq(self.ethernet_mac.source.last),
-                    self.ethernet_dma.source.error.eq(self.ethernet_mac.source.error),
-                    self.ethernet_mac.source.ready.eq(self.ethernet_dma.source.ready),
-
-                    self.sfp.dma_sink.valid.eq(0),
-                    self.sfp.dma_source.ready.eq(0),
-                    self.sfp.sfp1_dma_sink.valid.eq(0),
-                    self.sfp.sfp1_dma_source.ready.eq(0),
-                )
-            ]
-        else:
+        # Onboard RGMII management PHY is dedicated to EthernetDMA as the OS management port.
+        if self.ethernet_dma is not None:
             self.comb += [
                 self.ethernet_dma.sink.connect(self.ethernet_mac.sink),
                 self.ethernet_mac.source.connect(self.ethernet_dma.source),
             ]
-        self.comb += [
-            self.ethernet_dma.rx_clock_events.eq(self.ethernet_phy.rx_clock_events),
-            self.ethernet_dma.phy_rx_frames.eq(self.ethernet_phy.phy_rx_frames),
-            self.ethernet_dma.phy_tx_frames.eq(self.ethernet_phy.phy_tx_frames),
-            self.ethernet_dma.phy_rx_er_frames.eq(self.ethernet_phy.phy_rx_er_frames),
-            self.ethernet_dma.mac_crc_errors.eq(self.ethernet_mac.rx_datapath.crc_errors.status),
-            self.ethernet_dma.mac_rx_drops.eq(self.ethernet_mac.rx_datapath.drops.status),
-            self.ethernet_dma.mac_preamble_errors.eq(self.ethernet_mac.rx_datapath.preamble_errors.status),
-            self.ethernet_dma.rx_word_rx_er.eq(self.ethernet_mac.rx_word_rx_er),
-            self.ethernet_dma.rx_fcs_rx_er.eq(self.ethernet_mac.rx_fcs_rx_er),
-            self.ethernet_dma.rx_frame_fcs_error.eq(self.ethernet_mac.rx_frame_fcs_error),
-            *[self.ethernet_phy.rx_delay_taps[i].eq(self.ethernet_dma.rx_delay_taps[i]) for i in range(5)],
-            self.ethernet_phy.rx_delay_load.eq(self.ethernet_dma.rx_delay_load)]
-        phy_status_rgmii = Signal(2)
-        self.specials += MultiReg(Cat(self.ethernet_phy.locked,eth.reset_n), phy_status_rgmii, 'sys')
-        if self.sfp is not None:
-            self.comb += Case(self.sfp.dma_sel, {
-                1: self.ethernet_dma.phy_status.eq(Cat(self.sfp.pcs_status_sys, ~self.sfp.sfp0_los_synced)),
-                2: self.ethernet_dma.phy_status.eq(Cat(self.sfp.sfp1_link_status_sys, ~self.sfp.sfp1_los_synced)),
-                "default": self.ethernet_dma.phy_status.eq(phy_status_rgmii),
-            })
-        else:
+        # Attach dual-10G hardware router pipeline to SFP0/SFP1 XGMAC128 streams.
+        if self.sfp is not None and self.router is not None:
+            # The engine (rtr) is reset with either PLL unlocked (see EthernetSFP10G).
+            self.comb += self.router.xgmac_locked.eq(self.sfp.pll_lock & self.crg.router_pll.locked)
+            for idx in range(2):
+                self.comb += [
+                    self.sfp.ext_rx[idx].connect(self.router.sfp_rx[idx]),
+                    self.router.sfp_tx[idx].connect(self.sfp.ext_tx[idx]),
+                ]
+        if self.ethernet_dma is not None:
+            self.comb += [
+                self.ethernet_dma.rx_clock_events.eq(self.ethernet_phy.rx_clock_events),
+                self.ethernet_dma.phy_rx_frames.eq(self.ethernet_phy.phy_rx_frames),
+                self.ethernet_dma.phy_tx_frames.eq(self.ethernet_phy.phy_tx_frames),
+                self.ethernet_dma.phy_rx_er_frames.eq(self.ethernet_phy.phy_rx_er_frames),
+                self.ethernet_dma.mac_crc_errors.eq(self.ethernet_mac.rx_datapath.crc_errors.status),
+                self.ethernet_dma.mac_rx_drops.eq(self.ethernet_mac.rx_datapath.drops.status),
+                self.ethernet_dma.mac_preamble_errors.eq(self.ethernet_mac.rx_datapath.preamble_errors.status),
+                self.ethernet_dma.rx_word_rx_er.eq(self.ethernet_mac.rx_word_rx_er),
+                self.ethernet_dma.rx_fcs_rx_er.eq(self.ethernet_mac.rx_fcs_rx_er),
+                self.ethernet_dma.rx_frame_fcs_error.eq(self.ethernet_mac.rx_frame_fcs_error),
+                *[self.ethernet_phy.rx_delay_taps[i].eq(self.ethernet_dma.rx_delay_taps[i]) for i in range(5)],
+                self.ethernet_phy.rx_delay_load.eq(self.ethernet_dma.rx_delay_load)]
+            phy_status_rgmii = Signal(2)
+            self.specials += MultiReg(Cat(self.ethernet_phy.locked,eth.reset_n), phy_status_rgmii, 'sys')
             self.comb += self.ethernet_dma.phy_status.eq(phy_status_rgmii)
         user_flash = platform.request('user_flash')
         self.comb += [user_flash.cs_n.eq(self.ext.qspi.cs_n), user_flash.clk.eq(self.ext.qspi.clk)]
@@ -585,6 +607,11 @@ class DDRSoC(LiteXModule):
         platform.add_period_constraint(platform.lookup_request('cpu_jtag').tck, 10000)
         self.specials += Tristate(platform.request('fan_pwm'), 0, self.ext.sense.pull)
         self.comb += self.ext.sense.tach.eq(platform.request('fan_tach'))
+        # Watchdog and software reset hold the board reset; the cause comes back.
+        reset_request = self.crg.system_reset
+        self.comb += [reset_request.cause.eq(self.ext.sysctl.cause),
+                      reset_request.request.eq(self.ext.sysctl.request),
+                      self.ext.sysctl.cause_in.eq(reset_request.last_sys)]
 
         # Extra timing constraints the LiteX backend cannot express:
         # the DDR user clock and memory clock are unrelated to the fabric clocks.
@@ -594,19 +621,25 @@ class DDRSoC(LiteXModule):
         def build_timing_constraints(vns):
             name, ext = _orig_sdc(vns)
             extra = [
-                'create_generated_clock -name eth_ref_clk -source [get_ports {clk50}] -divide_by 2 [get_ports {ethernet_management_refclk}]',
+                *(['create_generated_clock -name eth_ref_clk -source [get_ports {clk50}] -divide_by 2 [get_ports {ethernet_management_refclk}]']
+                  if self.ethernet_phy is not None else []),
                 # PLL LOCK is asynchronous even when its initialization FSM
                 # uses clk50. Only the metastability catcher is exempt; the
                 # second stage and every status consumer remain timed.
                 'set_false_path -to [get_pins {%s}]' % self.lock_status.first_stage_pin,
+                # System reset request/cause between sys and the resetless clk50
+                # input domain: only the catcher stage is exempt.
+                *['set_false_path -to [get_pins {%s}]' % pin
+                  for pin in self.crg.system_reset.first_stage_pins],
                 # Asynchronous reset assertion into 2-FF synchronizers; their
                 # synchronous release (D chain) remains timed.
                 'set_false_path -through [get_nets {%s}]' % ' '.join(
                     vns.get_name(s) for s in self.async_reset_nets),
                 *self.crg.pll.extra_constraints,
                 *self.crg.hdmi_clock_constraints,
-                *self.ethernet_phy.constraints,
+                *(self.ethernet_phy.constraints if self.ethernet_phy is not None else []),
                 *(self.sfp.constraints if self.sfp is not None else []),
+                *(self.crg.router_pll.constraints if self.crg.router_pll is not None else []),
                 # SDK example/Flash defines the slave/input/pad clocks
                 # separately. Bound them by the fastest source (AHB/APB sys)
                 # rather than reusing its example's 50-MHz period. Only these
@@ -624,18 +657,20 @@ class DDRSoC(LiteXModule):
                     % (1000.0 / (self.ddr_ck_hz / 1e6), 500.0 / (self.ddr_ck_hz / 1e6)),
                 'create_clock -name ddr_clk_ref -period 20 -waveform {0 10} [get_nets {ddr3_clk_ref}]',
                 'set_clock_groups -asynchronous '
-                '-group [get_clocks {sys_clk}] -group [get_clocks {cpu_clk}] '
-                '-group [get_clocks {usb_clk}] '
-                '-group [get_clocks {eth_tx_clk}] -group [get_clocks {eth_rx_clk}] ' +
-                ('-group [get_clocks {%s}] ' % self.crg.hdmi_pll.clock_names) +
+                '-group [get_clocks {sys_clk}] -group [get_clocks {cpu_clk}] ' +
+                ('-group [get_clocks {usb_clk}] ' if self.usb is not None else '') +
+                ('-group [get_clocks {eth_tx_clk}] -group [get_clocks {eth_rx_clk}] '
+                 if self.ethernet_phy is not None else '') +
+                (('-group [get_clocks {%s}] ' % self.crg.hdmi_pll.clock_names) if self.crg.hdmi_pll is not None else '') +
                 '-group [get_clocks {ddr_ui_clk}] -group [get_clocks {ddr_memory_clk}] '
                 '-group [get_clocks {ddr_clk_ref}]' +
-                (' -group [get_clocks {xgmii_clk}] -group [get_clocks {ge_clk}] -group [get_clocks {serdes1_tx_clk}] -group [get_clocks {serdes1_rx_clk}] -group [get_clocks {serdes2_tx_clk}] -group [get_clocks {serdes2_rx_clk}]'
+                (' -group [get_clocks {xgmii_clk xgmac_clk}] -group [get_clocks {rtr_clk}] -group [get_clocks {serdes0_tx_clk}] -group [get_clocks {serdes0_rx_clk}] -group [get_clocks {serdes1_tx_clk}] -group [get_clocks {serdes1_rx_clk}]'
                  if self.sfp is not None else ''),
                 # The global top-100 list is dominated by ddr_ui_clk; keep the
                 # APB/fabric domain's worst paths visible as well.
-                'report_timing -setup -from_clock [get_clocks {eth_tx_clk}] '
-                '-to_clock [get_clocks {eth_tx_clk}] -max_paths 100 -max_common_paths 1',
+                *(['report_timing -setup -from_clock [get_clocks {eth_tx_clk}] '
+                   '-to_clock [get_clocks {eth_tx_clk}] -max_paths 100 -max_common_paths 1']
+                  if self.ethernet_phy is not None else []),
                 'report_timing -setup -max_paths 1000 -max_common_paths 1',
                 'report_timing -setup -from_clock [get_clocks {sys_clk}] '
                 '-to_clock [get_clocks {sys_clk}] -max_paths 50 -max_common_paths 2',
