@@ -532,7 +532,7 @@ r70 位流从 SRAM 运行，内核内嵌 BusyBox initramfs。`ip6tnl`、`ip6gre`
 
 - 物理口的 `mtu` 是介质 MTU：Linux MTU = 值 − 14，打 tag 再 − 4。`family inet mtu` 直接设置三层 MTU。
 - IPv6 隧道设 `encaplimit none`，ttl 默认 64。
-- 一条 route 写多个 `next-hop` 就是 ECMP，走软件转发，CLI 不限个数。目前只有 IPv6 可用：内核没有打开 `CONFIG_IP_ROUTE_MULTIPATH`，IPv4 的多下一跳路由装不进内核，commit 给出 `not installed` 警告。
+- 一条 route 只能有一个 `next-hop`，不支持 ECMP：硬件的一条路由只对应一个下一跳，多下一跳只能退回软件转发。配置多个时 commit check 报错，不改动运行状态；换下一跳要先 `delete ... next-hop` 再 `set`。内核也不打开 `CONFIG_IP_ROUTE_MULTIPATH`。在 shell 里手动加的 IPv6 多路径路由仍按陷阱走软件。
 
 ### commit
 

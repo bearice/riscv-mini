@@ -170,7 +170,7 @@ class RouterCliTest(unittest.TestCase):
             'delete interfaces xe1 unit 20',
             'delete routing-options static route 10.99.0.0/20 next-hop',
             'set routing-options static route 10.99.0.0/20 next-hop 10.1.0.3',
-            'set routing-options static route 10.98.0.0/16 next-hop 10.1.0.2 next-hop 10.1.0.3',
+            'set routing-options static route 10.98.0.0/16 next-hop 10.1.0.2',
             'set interfaces xe0 mtu 9014',
             'commit'))
         self.assertIn('ip link del gr0.1', ip)
@@ -180,18 +180,22 @@ class RouterCliTest(unittest.TestCase):
         self.assertNotIn('ip addr del 10.20.0.1/24 dev xe1.20', ip)  # goes away with its device
         self.assertIn('ip route replace 10.99.0.0/20 table 254 proto static via 10.1.0.3', ip)
         self.assertFalse([l for l in ip if l.startswith('ip route del 10.99.0.0/20')])  # replaced in place
-        self.assertIn('ip route replace 10.98.0.0/16 table 254 proto static nexthop via 10.1.0.2 nexthop via 10.1.0.3', ip)
+        self.assertIn('ip route replace 10.98.0.0/16 table 254 proto static via 10.1.0.2', ip)
         self.assertIn('ip link set dev xe0 mtu 9000', ip)  # media MTU minus the Ethernet header
         self.assertNotIn('ip link add link xe1 name xe1.31 type vlan id 31', ip)  # untouched units stay
 
-    def test_many_next_hops(self):
-        # the next-hop list has no fixed-size buffer (39 used to overflow a 512-byte one)
-        hops = [f'set routing-options static route 10.9.0.0/16 next-hop 192.168.10.{i}' for i in range(1, 40)]
-        out = self.cli.configure('set interfaces xe0 unit 0 family inet address 192.168.10.254/24', *hops, 'commit')
+    def test_multiple_next_hops_rejected(self):
+        # no ECMP: the hardware forwards to one next hop per route
+        self.commit_base()
+        for prefix, hops in (('static route 10.9.0.0/16', [f'10.1.0.{i}' for i in range(2, 41)]),
+                             ('rib inet6.0 static route 2001:db8:9::/48', ['2001:db8:1::2', '2001:db8:1::3'])):
+            lines = [f'set routing-options {prefix} next-hop {h}' for h in hops]
+            out = self.cli.configure(*lines, 'commit')
+            self.assertIn(f'{len(hops)} next hops configured, only one is supported', out)
+            self.assertNotIn('commit complete', out)
+            self.assertEqual(ip_lines(out), [])
+        out = self.cli.configure(lines[0], 'commit')
         self.assertIn('commit complete', out)
-        route = [l for l in ip_lines(out) if l.startswith('ip route replace 10.9.0.0/16 ')][0]
-        self.assertEqual(route.count(' nexthop via '), 39)
-        self.assertTrue(route.endswith(' nexthop via 192.168.10.39'))
 
     def test_tunnel_interface_disable(self):
         self.commit_base()

@@ -234,7 +234,7 @@ static int check_static(const struct node *conf, const struct node *st, const ch
 			char **err)
 {
 	for (struct node *r = st ? st->kids : NULL; r; r = r->next) {
-		int fam = prefix_family(r->val), kinds = 0;
+		int fam = prefix_family(r->val), kinds = 0, hops = 0;
 
 		if (fam_only && fam != fam_only) {
 			*err = xasprintf("route %s: %s routes belong in %s", r->val, fam == 4 ? "IPv4" : "IPv6",
@@ -244,6 +244,14 @@ static int check_static(const struct node *conf, const struct node *st, const ch
 		kinds = !!kid_find(r, "next-hop", NULL) + flag(r, "discard") + flag(r, "reject");
 		if (kinds != 1) {
 			*err = xasprintf("route %s: configure exactly one of next-hop, discard or reject", r->val);
+			return -1;
+		}
+		/* no ECMP: the hardware has no multipath next hop, the route would leave the fast path */
+		for (struct node *nh = r->kids; nh; nh = nh->next)
+			hops += !strcmp(nh->s->name, "next-hop");
+		if (hops > 1) {
+			*err = xasprintf("route %s: %d next hops configured, only one is supported (no ECMP); delete the others",
+					 r->val, hops);
 			return -1;
 		}
 		for (struct node *nh = r->kids; nh; nh = nh->next) {
@@ -470,34 +478,24 @@ static void compile_routes(const struct node *c, const struct node *st, const ch
 
 	for (struct node *r = st ? st->kids : NULL; r; r = r->next) {
 		const char *pref = leaf(r, "preference");
+		const struct node *k = kid_find(r, "next-hop", NULL);	/* at most one: check_static */
 		char metric[32] = "", slot[160], buf[32], *nh = NULL;
 		const char *dev = inst ? inst : "";
-		size_t nhlen = 0;
-		FILE *f = open_memstream(&nh, &nhlen);	/* any number of next hops */
-		int n = 0;
 
 		if (pref)
 			snprintf(metric, sizeof(metric), " metric %s", pref);
-		for (struct node *k = r->kids; k; k = k->next)
-			if (!strcmp(k->s->name, "next-hop"))
-				n++;
-		for (struct node *k = r->kids; k; k = k->next) {
-			const char *d;
+		if (k) {
+			const char *d = addr_family(k->val) ? NULL : ifl_to_dev(c, k->val, buf, sizeof(buf));
 
-			if (strcmp(k->s->name, "next-hop"))
-				continue;
-			d = addr_family(k->val) ? NULL : ifl_to_dev(c, k->val, buf, sizeof(buf));
-			if (d && n == 1)
+			if (d)
 				dev = d;
-			fprintf(f, "%s%s%s%s%s", n > 1 ? " nexthop" : "", d ? "" : " via ", d ? "" : k->val,
-				d ? " dev " : "", d ? d : "");
+			nh = xasprintf(" %s %s", d ? "dev" : "via", d ? d : k->val);
 		}
-		fclose(f);
 		snprintf(slot, sizeof(slot), "route %u %s%s", table, r->val, metric);
 		add_obj(o, PH_ROUTE, dev, NULL, slot, table,
 			xasprintf("route replace %s%s table %u proto static%s%s",
 				  flag(r, "discard") ? "blackhole " : flag(r, "reject") ? "unreachable " : "", r->val,
-				  table, metric, nh),
+				  table, metric, nh ? nh : ""),
 			xasprintf("route del %s table %u%s", r->val, table, metric));
 		free(nh);
 	}
