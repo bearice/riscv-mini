@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <sys/types.h>
 
 #define CONFIG_DIR_DEFAULT "/config"
 #define N_ROLLBACK 10
@@ -30,6 +31,9 @@ const char *config_dir(void);
 bool dry_run(void);
 char *read_file(const char *path);
 int write_file(const char *path, const char *data);	/* durable replace via a temporary file */
+int write_tmp(const char *tmp, const char *data);	/* write_file's first half: no rename */
+int replace_file(const char *tmp, const char *path);	/* its second half: durable rename */
+bool proc_is(pid_t pid, const char *comm);	/* /proc/<pid>/comm is comm */
 int write_kfile(const char *path, const char *data);	/* /proc/sys, sysfs, debugfs */
 bool path_exists(const char *path);
 

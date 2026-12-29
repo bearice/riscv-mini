@@ -180,11 +180,11 @@ VRF master 自己不是 VIF，它决定其下 VIF 的 `vrf` 字段（第 7 节�
 | `vif_id` | 表项号 + 1（0 保留，上送头中表示 VIF 未命中） |
 | 端口、带 VLAN、VID | 端口 netdev，或 VLAN 子接口的下层端口和 VID |
 | `vrf` | netdev 的 l3mdev master 对应的硬件 VRF 号，没有则为 0 |
-| `l3_en` | netdev 为 up，且该接口的 IPv4 或 IPv6 转发已开启（`net.ipv4.conf.<dev>.forwarding` / `net.ipv6.conf.<dev>.forwarding`） |
+| `l3_en` | netdev 为 up，且该接口的 IPv4 和 IPv6 转发都已开启（`net.ipv4.conf.<dev>.forwarding` 和 `net.ipv6.conf.<dev>.forwarding`，且 IPv6 没有被 `disable_ipv6` 关掉） |
 | MTU | netdev 的 MTU（IP 层），字段 14 位，最大 16383 |
 | 模板号 | 隧道 VIF 的模板 |
 
-`l3_en` 为 0 时，这个接口收到的报文全部上送。这样转发开关仍然由内核决定。
+`l3_en` 为 0 时，这个接口收到的报文全部上送。这样转发开关仍然由内核决定。硬件只有这一位，两个地址族共用：只开了一个族的转发时，两个族都走软件，否则另一个族会被硬件转发。`/init` 和 commit 都会同时打开两个族的转发，只有在 shell 里手动改 sysctl 才会出现这种情况。
 
 ### 5.3 生命周期
 
@@ -227,7 +227,7 @@ VRF master 自己不是 VIF，它决定其下 VIF 的 `vrf` 字段（第 7 节�
 | GRE 不带 csum/seq；`ikey == okey` 或都没有 | 硬件只支持可选 key |
 | ip6tnl/ip6gre 设了 `encaplimit none` | 硬件模板和解析都不支持目的选项扩展头 |
 | 底层 VRF（`link` 或所在 VRF）有对应的硬件 VRF | 外层包在底层 VRF 里再查一次路由 |
-| IPv6 远端的异或折叠值和其他 IPv6 隧道不冲突 | 隧道 CAM 只匹配折叠值 |
+| 没有其他已 up 的同类隧道（同为 ipip/sit、gre、ip6tnl 或 ip6gre）可能收到它的包：远端相同（IPv6 比较折叠值）且 key 相同，或者远端为 any、collect_md、回退设备（`gre0` 等，up 时） | 隧道 CAM 不匹配本端地址，IPv6 远端只匹配折叠值；否则 CAM 项会把另一条隧道的包解封装到这条隧道里。冲突的隧道全部走软件，冲突消失后（另一条删除或 down）自动重新上硬件。底层 VRF 不参与比较（内核查隧道时也会跨 link 回退），所以这条规则偏保守 |
 | CAM、模板、tun_id 都还有余量 | — |
 
 不满足的隧道 netdev 不建 VIF，照常在软件里工作：外层包上送，内核解封装；发往它的流量走陷阱，内核封装。
@@ -264,6 +264,7 @@ VRF master 自己不是 VIF，它决定其下 VIF 的 `vrf` 字段（第 7 节�
 - 第一个接口加入某个 VRF 时分配硬件 VRF 号，最后一个接口离开时回收。
 - FIB 事件里路由所在的表号决定它装进哪个 VRF；没有映射的表不装。
 - 有非默认的策略路由规则（`ip rule`；VRF 自动加的 l3mdev 规则不算）时进入 abort，因为硬件只能按 VRF 查表。
+- debugfs `reload` 和 RouterDMA 故障后的自动恢复都会先检查内核里是否还有这类规则、default 表里是否还有路由；还有的话该地址族保持 abort，不会悄悄回到硬件转发。
 
 ## 8. 路由（FIB offload）
 
@@ -506,7 +507,7 @@ r70 位流从 SRAM 运行，内核内嵌 BusyBox initramfs。`ip6tnl`、`ip6gre`
 - 层级：`system`（host-name、domain-name、name-server、root-authentication、services ssh）、`interfaces`、`routing-options`（static route，`rib inet6.0`）、`routing-instances`（instance-type virtual-router 或 vrf）。
 - 管道：`match`、`except`、`find`、`count`、`last`、`no-more`、`save`。
 - 编辑：Tab 补全，`?` 列出候选，上下键翻历史。
-- 配置保存在 SD 卡的 CONFIG 分区（`/config`）：`router.conf`、`rollback/1.conf`–`9.conf`、`commit.log`。commit 先把当前配置复制成 `rollback/1.conf`，再原子替换 `router.conf`；文件和目录都 fsync。CONFIG 不存在时 `/config` 在 RAM 里，开机会提示。第一次开机从 `/etc/router-factory.conf` 复制出 `router.conf`；开机由 `cli --boot` 应用。
+- 配置保存在 SD 卡的 CONFIG 分区（`/config`）：`router.conf`、`rollback/1.conf`–`9.conf`、`commit.log`。commit 在应用之前先把候选配置写进 `router.conf.tmp` 并 fsync，写不进（分区满、只读等）时 commit 失败，什么都不改；应用成功后再把它原子地改名成 `router.conf`，旧的 `router.conf` 成为 `rollback/1.conf`；文件和目录都 fsync。改名失败时用旧配置恢复运行状态，commit 报错。CONFIG 不存在时 `/config` 在 RAM 里，开机会提示。第一次开机从 `/etc/router-factory.conf` 复制出 `router.conf`；开机由 `cli --boot` 应用。
 - `system ntp { server ...; }`：commit 时启动 BusyBox ntpd。不写 server 时用 fxp0 DHCP 租约里的 NTP 服务器（option 42）。`show ntp status|associations`，`set date ntp [server]` 立即对时。板上没有 RTC，开机时间从 1970 年开始，对上时以前的日志和 commit 时间是 1970 年。
 
 ### ssh 与 root 认证
@@ -531,7 +532,7 @@ r70 位流从 SRAM 运行，内核内嵌 BusyBox initramfs。`ip6tnl`、`ip6gre`
 
 - 物理口的 `mtu` 是介质 MTU：Linux MTU = 值 − 14，打 tag 再 − 4。`family inet mtu` 直接设置三层 MTU。
 - IPv6 隧道设 `encaplimit none`，ttl 默认 64。
-- 一条 route 写多个 `next-hop` 就是 ECMP。
+- 一条 route 写多个 `next-hop` 就是 ECMP，走软件转发，CLI 不限个数。目前只有 IPv6 可用：内核没有打开 `CONFIG_IP_ROUTE_MULTIPATH`，IPv4 的多下一跳路由装不进内核，commit 给出 `not installed` 警告。
 
 ### commit
 
@@ -541,6 +542,7 @@ r70 位流从 SRAM 运行，内核内嵌 BusyBox initramfs。`ip6tnl`、`ip6gre`
   2. 再应用新对象，以及受影响设备（重建、移入 VRF、状态改变）上的依赖对象（`ip -batch`，出错即失败）。
   3. 最后单独装路由。装不进的路由只给警告（`not installed`），与 Junos 中不活跃的路由类似。
 - 第 2 步失败时，用旧配置恢复，commit 报错。
+- 管理口 fxp0：配置里没有 `interfaces fxp0` 时由 `/init` 启动的 udhcpc 管理。commit 第一次把 fxp0 加进配置时，先建 `/var/run/fxp0.configured`（之后 udhcpc 脚本不再改 fxp0），停掉 udhcpc 并等它退出（它同步执行脚本，退出后就不会再有续租回调），再删掉 fxp0 上的 IPv4 地址（租约或回退地址）和 udhcpc 加的路由（`proto boot`），然后才应用配置。commit 把 fxp0 从配置里删掉时，撤销完配置的地址后重新启动 udhcpc。
 - `CLI_DRY_RUN=1` 只打印要执行的 `ip` 命令，主机单元测试 `tests/mega138k_ae350/test_router_cli.py` 用它检查编译结果。
 
 ### 操作命令

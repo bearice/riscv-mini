@@ -15,8 +15,11 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 enum { PH_VRF = 10, PH_LINK = 20, PH_MASTER = 30, PH_MTU = 35, PH_ALIAS = 36, PH_STATE = 40, PH_ADDR = 50,
@@ -467,9 +470,11 @@ static void compile_routes(const struct node *c, const struct node *st, const ch
 
 	for (struct node *r = st ? st->kids : NULL; r; r = r->next) {
 		const char *pref = leaf(r, "preference");
-		char metric[32] = "", nh[512] = "", slot[160], buf[32];
+		char metric[32] = "", slot[160], buf[32], *nh = NULL;
 		const char *dev = inst ? inst : "";
-		int n = 0, len = 0;
+		size_t nhlen = 0;
+		FILE *f = open_memstream(&nh, &nhlen);	/* any number of next hops */
+		int n = 0;
 
 		if (pref)
 			snprintf(metric, sizeof(metric), " metric %s", pref);
@@ -484,15 +489,17 @@ static void compile_routes(const struct node *c, const struct node *st, const ch
 			d = addr_family(k->val) ? NULL : ifl_to_dev(c, k->val, buf, sizeof(buf));
 			if (d && n == 1)
 				dev = d;
-			len += snprintf(nh + len, sizeof(nh) - len, "%s%s%s%s%s", n > 1 ? " nexthop" : "",
-					d ? "" : " via ", d ? "" : k->val, d ? " dev " : "", d ? d : "");
+			fprintf(f, "%s%s%s%s%s", n > 1 ? " nexthop" : "", d ? "" : " via ", d ? "" : k->val,
+				d ? " dev " : "", d ? d : "");
 		}
+		fclose(f);
 		snprintf(slot, sizeof(slot), "route %u %s%s", table, r->val, metric);
 		add_obj(o, PH_ROUTE, dev, NULL, slot, table,
 			xasprintf("route replace %s%s table %u proto static%s%s",
 				  flag(r, "discard") ? "blackhole " : flag(r, "reject") ? "unreachable " : "", r->val,
 				  table, metric, nh),
 			xasprintf("route del %s table %u%s", r->val, table, metric));
+		free(nh);
 	}
 }
 
@@ -596,7 +603,8 @@ static void compile(const struct node *c, struct objs *o)
 						xasprintf("link set dev %s nomaster", dev));
 				if (own) {
 					snprintf(slot, sizeof(slot), "state %s", dev);
-					if (flag(u, "disable"))
+					/* a tunnel's interface has no device: its disable applies to every unit */
+					if (flag(u, "disable") || (tun && flag(d, "disable")))
 						add_obj(o, PH_STATE, dev, NULL, slot, 0, xasprintf("link set dev %s down", dev),
 							NULL);
 					else
@@ -803,6 +811,119 @@ static bool dev_exists(const char *dev, const struct objs *old, const struct str
 	return path_exists(path);
 }
 
+/*
+ * Management port: /init runs DHCP on fxp0 unless the configuration has it.
+ * A commit that takes fxp0 over stops the client (and with it any lease hook
+ * that could still run), then drops what the lease or the fallback address
+ * installed; one that gives fxp0 back starts the client again.
+ */
+#define MGMT_IF		"fxp0"
+#define MGMT_DHCP_PID	"/var/run/udhcpc.fxp0.pid"
+#define MGMT_OWNED	"/var/run/fxp0.configured"	/* the udhcpc script leaves fxp0 alone */
+
+static bool owns_mgmt(const struct node *c)
+{
+	return kid_find(c, "interfaces", MGMT_IF) != NULL;
+}
+
+static void mgmt_run(FILE *out, char *const argv[])
+{
+	char *e = NULL;
+
+	if (run_argv(argv, NULL, &e) && e && *e)
+		fprintf(out, "warning: %s: %s", argv[0], e);
+	free(e);
+}
+
+static void mgmt_dhcp_stop(FILE *out)
+{
+	char *s;
+	pid_t pid;
+	int fd;
+
+	if (dry_run()) {
+		fprintf(out, "stop udhcpc on " MGMT_IF "\n");
+		return;
+	}
+	fd = open(MGMT_OWNED, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);	/* first: a lease hook from now on exits */
+	if (fd >= 0)
+		close(fd);
+	s = read_file(MGMT_DHCP_PID);
+	pid = s ? (pid_t)atoi(s) : 0;
+	free(s);
+	if (proc_is(pid, "udhcpc")) {
+		/* it runs its script synchronously: once it is gone no hook is left running */
+		kill(pid, SIGTERM);
+		for (int t = 0; t < 150 && !kill(pid, 0); t++)
+			usleep(20000);
+		if (!kill(pid, 0))
+			kill(pid, SIGKILL);
+	}
+	unlink(MGMT_DHCP_PID);
+	if (path_exists("/sys/class/net/" MGMT_IF)) {
+		char *flush_addr[] = { "ip", "-4", "addr", "flush", "dev", MGMT_IF, NULL };
+		char *flush_rt[] = { "ip", "-4", "route", "flush", "dev", MGMT_IF, "proto", "boot", NULL };
+
+		mgmt_run(out, flush_addr);	/* lease or fallback address */
+		mgmt_run(out, flush_rt);	/* default routes the script added */
+	}
+}
+
+static void mgmt_dhcp_start(FILE *out)
+{
+	char *s;
+	pid_t pid;
+
+	if (dry_run()) {
+		fprintf(out, "start udhcpc on " MGMT_IF "\n");
+		return;
+	}
+	unlink(MGMT_OWNED);
+	if (!path_exists("/sys/class/net/" MGMT_IF))
+		return;
+	s = read_file(MGMT_DHCP_PID);
+	pid = s ? (pid_t)atoi(s) : 0;
+	free(s);
+	if (proc_is(pid, "udhcpc"))
+		return;
+	{
+		char *up[] = { "ip", "link", "set", MGMT_IF, "up", NULL };
+
+		mgmt_run(out, up);
+	}
+	/* detached (own session, reparented to init): it outlives this cli and its terminal */
+	pid = fork();
+	if (pid == 0) {
+		if (fork() == 0) {
+			int fd = open("/tmp/udhcpc.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+			int nul = open("/dev/null", O_RDONLY);
+			sigset_t none;
+
+			setsid();
+			if (nul >= 0)
+				dup2(nul, 0);
+			if (fd >= 0) {
+				dup2(fd, 1);
+				dup2(fd, 2);
+			}
+			for (int i = 3; i < 1024; i++)
+				close(i);
+			for (int sig = 1; sig < NSIG; sig++)
+				signal(sig, SIG_DFL);
+			sigemptyset(&none);
+			sigprocmask(SIG_SETMASK, &none, NULL);
+			execlp("udhcpc", "udhcpc", "-i", MGMT_IF, "-s", "/usr/share/udhcpc/default.script", "-b", "-t", "3",
+			       "-T", "2", "-A", "15", "-O", "ntpsrv", "-p", MGMT_DHCP_PID, (char *)NULL);
+			_exit(127);
+		}
+		_exit(0);
+	}
+	if (pid > 0)
+		waitpid(pid, NULL, 0);
+	else
+		fprintf(out, "warning: cannot start udhcpc on " MGMT_IF ": %s\n", strerror(errno));
+}
+
 static int sync_conf(const struct node *old, const struct node *new, FILE *out, char **err)
 {
 	struct objs o = { 0 }, n = { 0 };
@@ -892,6 +1013,8 @@ static int sync_conf(const struct node *old, const struct node *new, FILE *out, 
 	}
 	free(order);
 
+	if (owns_mgmt(new) && !owns_mgmt(old))
+		mgmt_dhcp_stop(out);
 	ip_batch(&undo, QUIET, out, NULL);
 	rc = ip_batch(&apply, STRICT, out, err);
 	/* A static route whose next hop does not resolve (interface down) stays configured but
@@ -900,6 +1023,8 @@ static int sync_conf(const struct node *old, const struct node *new, FILE *out, 
 		ip_batch(&routes, WARN, out, NULL);
 	if (!rc)
 		apply_system(old, new, out);
+	if (!rc && owns_mgmt(old) && !owns_mgmt(new))
+		mgmt_dhcp_start(out);	/* after the undo took the configured addresses off */
 	if (!dry_run()) {
 		write_kfile("/proc/sys/net/ipv4/ip_forward", "1\n");
 		write_kfile("/proc/sys/net/ipv6/conf/all/forwarding", "1\n");

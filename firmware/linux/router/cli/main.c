@@ -101,12 +101,17 @@ static void sync_active(void)
 	conf_free(d);
 }
 
-static void save_rotate(const char *text, const char *comment)
+/*
+ * A commit saves in two steps around applying: the candidate is written to
+ * router.conf.tmp first, so a CONFIG partition that is full or read-only fails
+ * the commit before anything changes; after a successful apply it replaces
+ * router.conf atomically (a power cut leaves the old or the new one) and the
+ * previous one becomes rollback 1.
+ */
+static char *save_stage(const char *text, char **err)
 {
-	char *log = xasprintf("%s/commit.log", config_dir());
-	char ts[64];
+	char *p = conf_path(0), *tmp = xasprintf("%s.tmp", p), *hdr, ts[64];
 	time_t now = time(NULL);
-	FILE *f;
 
 	mkdir(config_dir(), 0755);
 	{
@@ -115,7 +120,31 @@ static void save_rotate(const char *text, const char *comment)
 		mkdir(dir, 0755);
 		free(dir);
 	}
-	/* router.conf itself is only ever replaced atomically: a power cut leaves the old or the new one */
+	strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S %Z", localtime(&now));
+	hdr = xasprintf("# ae350-router configuration, committed %s by root\n%s", ts, text);
+	if (write_tmp(tmp, hdr)) {
+		*err = xasprintf("could not write %s: %s", tmp, strerror(errno));
+		free(tmp);
+		tmp = NULL;
+	}
+	free(hdr);
+	free(p);
+	return tmp;
+}
+
+static int save_install(char *staged, const char *comment, char **err)
+{
+	char *cur = conf_path(0), *old = read_file(cur), *log, ts[64];
+	time_t now = time(NULL);
+	FILE *f;
+
+	if (replace_file(staged, cur)) {
+		*err = xasprintf("could not replace %s: %s", cur, strerror(errno));
+		free(old);
+		free(cur);
+		return -1;
+	}
+	free(cur);
 	for (int i = N_ROLLBACK - 1; i >= 2; i--) {
 		char *from = conf_path(i - 1), *to = conf_path(i);
 
@@ -123,25 +152,16 @@ static void save_rotate(const char *text, const char *comment)
 		free(from);
 		free(to);
 	}
-	{
-		char *cur = conf_path(0), *one = conf_path(1), *t = read_file(cur);
+	if (old) {
+		char *one = conf_path(1);
 
-		if (t && write_file(one, t))
+		if (write_file(one, old))
 			fprintf(stderr, "warning: could not write %s: %s\n", one, strerror(errno));
-		free(t);
-		free(cur);
 		free(one);
+		free(old);
 	}
-	{
-		char *p = conf_path(0), *hdr;
-
-		strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S %Z", localtime(&now));
-		hdr = xasprintf("# ae350-router configuration, committed %s by root\n%s", ts, text);
-		if (write_file(p, hdr))
-			fprintf(stderr, "warning: could not write %s: %s\n", p, strerror(errno));
-		free(hdr);
-		free(p);
-	}
+	strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S %Z", localtime(&now));
+	log = xasprintf("%s/commit.log", config_dir());
 	f = fopen(log, "a");
 	if (f) {
 		fprintf(f, "%s by root via cli%s%s\n", ts, comment ? "\t" : "", comment ? comment : "");
@@ -150,6 +170,7 @@ static void save_rotate(const char *text, const char *comment)
 		fclose(f);
 	}
 	free(log);
+	return 0;
 }
 
 /* Commits from several sessions run one at a time. */
@@ -173,6 +194,7 @@ static void close_lock(int fd)
 int do_commit(const char *comment, bool check_only, FILE *out)
 {
 	char *err = NULL;
+	char *staged = NULL;
 	int lock;
 
 	if (commit_check(g_cand, &err)) {
@@ -197,21 +219,46 @@ int do_commit(const char *comment, bool check_only, FILE *out)
 			return -1;
 		}
 	}
+	if (!conf_equal(g_active, g_cand)) {
+		char *text = conf_text(g_cand);
+
+		staged = save_stage(text, &err);
+		free(text);
+		if (!staged) {
+			fprintf(out, "error: %s\nerror: commit failed: the configuration cannot be saved; nothing was changed\n",
+				err);
+			free(err);
+			close_lock(lock);
+			return -1;
+		}
+	}
 	if (commit_apply(g_active, g_cand, out, &err)) {
 		fprintf(out, "error: %s", err ? err : "unknown failure\n");
 		if (err && err[strlen(err) - 1] != '\n')
 			fputc('\n', out);
 		fprintf(out, "error: commit failed: the previous configuration remains active\n");
 		free(err);
+		if (staged) {
+			unlink(staged);
+			free(staged);
+		}
 		close_lock(lock);
 		return -1;
 	}
-	if (!conf_equal(g_active, g_cand)) {
-		char *text = conf_text(g_cand);
+	if (staged && save_install(staged, comment, &err)) {
+		char *e2 = NULL;
 
-		save_rotate(text, comment);
-		free(text);
+		fprintf(out, "error: %s\n", err);
+		if (commit_apply(g_cand, g_active, out, &e2))
+			fprintf(out, "error: restoring the previous configuration failed: %s\n", e2 ? e2 : "");
+		fprintf(out, "error: commit failed: the configuration cannot be saved; the previous configuration is active again\n");
+		free(e2);
+		free(err);
+		free(staged);
+		close_lock(lock);
+		return -1;
 	}
+	free(staged);
 	conf_free(g_active);
 	g_active = conf_dup(g_cand);
 	close_lock(lock);

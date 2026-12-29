@@ -184,6 +184,47 @@ class RouterCliTest(unittest.TestCase):
         self.assertIn('ip link set dev xe0 mtu 9000', ip)  # media MTU minus the Ethernet header
         self.assertNotIn('ip link add link xe1 name xe1.31 type vlan id 31', ip)  # untouched units stay
 
+    def test_many_next_hops(self):
+        # the next-hop list has no fixed-size buffer (39 used to overflow a 512-byte one)
+        hops = [f'set routing-options static route 10.9.0.0/16 next-hop 192.168.10.{i}' for i in range(1, 40)]
+        out = self.cli.configure('set interfaces xe0 unit 0 family inet address 192.168.10.254/24', *hops, 'commit')
+        self.assertIn('commit complete', out)
+        route = [l for l in ip_lines(out) if l.startswith('ip route replace 10.9.0.0/16 ')][0]
+        self.assertEqual(route.count(' nexthop via '), 39)
+        self.assertTrue(route.endswith(' nexthop via 192.168.10.39'))
+
+    def test_tunnel_interface_disable(self):
+        self.commit_base()
+        ip = ip_lines(self.cli.configure('set interfaces gr0 disable', 'commit'))
+        self.assertIn('ip link set dev gr0.1 down', ip)
+        ip = ip_lines(self.cli.configure('delete interfaces gr0 disable', 'commit'))
+        self.assertIn('ip link set dev gr0.1 up', ip)
+
+    def test_unsaved_commit_fails(self):
+        self.commit_base()
+        tmp = self.cli.confdir / 'router.conf.tmp'
+        tmp.mkdir()  # the configuration cannot be written
+        out = self.cli.configure('set system host-name r9', 'commit')
+        self.assertIn('error: commit failed: the configuration cannot be saved; nothing was changed', out)
+        self.assertNotIn('commit complete', out)
+        self.assertNotIn('hostname r9', out)  # nothing applied
+        self.assertIn('host-name r1;', (self.cli.confdir / 'router.conf').read_text())
+        tmp.rmdir()
+        out = self.cli.configure('set system host-name r9', 'commit')
+        self.assertIn('commit complete', out)
+        self.assertIn('host-name r9;', (self.cli.confdir / 'router.conf').read_text())
+        self.assertFalse(list(self.cli.confdir.glob('*.tmp')))
+
+    def test_management_port_dhcp_handoff(self):
+        out = self.cli.configure('set interfaces fxp0 unit 0 family inet address 192.168.1.20/24', 'commit')
+        self.assertIn('stop udhcpc on fxp0', out)
+        self.assertLess(out.index('stop udhcpc on fxp0'), out.index('ip addr replace 192.168.1.20/24 dev fxp0'))
+        out = self.cli.configure('set interfaces fxp0 description mgmt', 'commit')
+        self.assertNotIn('udhcpc', out)  # fxp0 stays configured
+        out = self.cli.configure('delete interfaces fxp0', 'commit')
+        self.assertIn('start udhcpc on fxp0', out)
+        self.assertLess(out.index('ip addr del 192.168.1.20/24 dev fxp0'), out.index('start udhcpc on fxp0'))
+
     def test_delete_instance(self):
         self.commit_base()
         ip = ip_lines(self.cli.configure('delete routing-instances red', 'delete interfaces lo0', 'commit'))

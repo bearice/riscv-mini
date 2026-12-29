@@ -351,38 +351,83 @@ int write_kfile(const char *path, const char *data)
 	return rc;
 }
 
-/* Durable replace: the configuration may live on the SD card and power can go at any time. */
-int write_file(const char *path, const char *data)
+/* Write a file durably without renaming it (errno kept on failure). */
+int write_tmp(const char *tmp, const char *data)
 {
-	char *tmp = xasprintf("%s.tmp", path), *dir = xstrdup(path), *slash;
 	FILE *f = fopen(tmp, "w");
-	int rc = -1;
+	int rc, e = 0;
 
-	if (f) {
-		rc = fputs(data, f) < 0 ? -1 : 0;
-		if (fflush(f) || fsync(fileno(f)))
-			rc = -1;
-		if (fclose(f))
-			rc = -1;
-		if (!rc)
-			rc = rename(tmp, path);
-		if (rc)
-			unlink(tmp);
+	if (!f)
+		return -1;
+	rc = fputs(data, f) < 0 ? -1 : 0;
+	if (fflush(f) || fsync(fileno(f)))
+		rc = -1;
+	if (rc)
+		e = errno;
+	if (fclose(f) && !rc) {
+		rc = -1;
+		e = errno;
 	}
+	if (rc) {
+		unlink(tmp);
+		errno = e;
+	}
+	return rc;
+}
+
+/* Rename tmp over path and make the rename itself durable (errno kept on failure). */
+int replace_file(const char *tmp, const char *path)
+{
+	char *dir, *slash;
+
+	if (rename(tmp, path)) {
+		int e = errno;
+
+		unlink(tmp);
+		errno = e;
+		return -1;
+	}
+	dir = xstrdup(path);
 	slash = strrchr(dir, '/');
-	if (!rc && slash) {
+	if (slash) {
 		int fd;
 
 		*slash = 0;
 		fd = open(*dir ? dir : "/", O_RDONLY | O_DIRECTORY);
 		if (fd >= 0) {
-			fsync(fd);	/* the rename itself */
+			fsync(fd);
 			close(fd);
 		}
 	}
 	free(dir);
+	return 0;
+}
+
+/* Durable replace: the configuration may live on the SD card and power can go at any time. */
+int write_file(const char *path, const char *data)
+{
+	char *tmp = xasprintf("%s.tmp", path);
+	int rc = write_tmp(tmp, data);
+
+	if (!rc)
+		rc = replace_file(tmp, path);
 	free(tmp);
 	return rc;
+}
+
+/* Whether pid runs the named program (/proc/<pid>/comm). */
+bool proc_is(pid_t pid, const char *comm)
+{
+	char path[48], *c;
+	bool yes;
+
+	if (pid <= 0)
+		return false;
+	snprintf(path, sizeof(path), "/proc/%d/comm", (int)pid);
+	c = read_file(path);
+	yes = c && !strncmp(c, comm, strlen(comm)) && (c[strlen(comm)] == '\n' || !c[strlen(comm)]);
+	free(c);
+	return yes;
 }
 
 bool path_exists(const char *path)

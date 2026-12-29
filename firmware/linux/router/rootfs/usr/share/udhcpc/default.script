@@ -3,6 +3,8 @@
 # Falls back to static 192.168.1.20/24 on leasefail so direct-link SSH still works.
 
 [ -n "$1" ] || exit 1
+# A commit gave fxp0 to the configuration (the cli stops this client too): hands off.
+[ -e /var/run/fxp0.configured ] && exit 0
 
 FALLBACK_IP="${AE350_FALLBACK_IP:-192.168.1.20}"
 FALLBACK_MASK="${AE350_FALLBACK_MASK:-255.255.255.0}"

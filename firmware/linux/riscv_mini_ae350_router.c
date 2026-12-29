@@ -29,9 +29,13 @@
  *  - VRF: l3mdev tables map to hardware VRFs 1..15 (main/local = 0).
  *  - Tunnels: offloadable tunnels get a tunnel CAM entry, an encapsulation
  *    template, a tunnel VIF and a nexthop that is valid while the outer
- *    route resolves in hardware.
+ *    route resolves in hardware. The CAM cannot tell tunnels apart by local
+ *    endpoint (nor IPv6 remotes beyond a fold): a tunnel that another up
+ *    tunnel could receive packets for stays in software.
  *  - A route the LPM cannot hold puts its family in abort: the family is
- *    disabled (everything punts) until a reload through debugfs.
+ *    disabled (everything punts) until a reload through debugfs. A reload
+ *    or a hardware recovery keeps the family aborted while a policy rule or
+ *    a route in table default is still there.
  * Indexes the hardware may still reference (VIF, nexthop, template, tunnel)
  * are reused only after a drain fence.
  *
@@ -397,6 +401,9 @@ struct rtr {
 	unsigned long pend_vif, pend_tun_id, pend_cam, pend_tmpl;
 	unsigned long pend_nh[BITS_TO_LONGS(N_NEXTHOP)];
 	bool pending;
+	/* tunnels kept in software as ambiguous, reported once (reconcile scratch) */
+	int tun_note[N_TUN_ID];
+	unsigned long tun_note_seen;
 	struct rtr_stats stats;
 
 	struct notifier_block netdev_nb;
@@ -1653,14 +1660,59 @@ static void rtr_fam_abort(struct rtr *r, int fam, const char *why)
 			rtr_route_flags(r, rt, false, false, true);
 }
 
+/*
+ * What hardware lookup cannot follow and no event will report again: a
+ * policy rule (other than the defaults and the l3mdev rule) or a route in
+ * table default. NULL when the family may be offloaded.
+ */
+static const char *rtr_fam_blocker(struct rtr *r, int fam)
+{
+	struct fib_rules_ops *ops = NULL;
+	struct rtr_route *rt;
+	struct fib_rule *rule;
+	const char *why = NULL;
+
+	ASSERT_RTNL();
+#ifdef CONFIG_IP_MULTIPLE_TABLES
+	if (fam == FAM4)
+		ops = init_net.ipv4.rules_ops;
+#endif
+#ifdef CONFIG_IPV6_MULTIPLE_TABLES
+	if (fam == FAM6)
+		ops = init_net.ipv6.fib6_rules_ops;
+#endif
+	if (ops) {
+		rcu_read_lock();
+		list_for_each_entry_rcu(rule, &ops->rules_list, list)
+			if (!rule->l3mdev &&
+			    !(fam == FAM4 ? fib4_rule_default(rule) : fib6_rule_default(rule))) {
+				why = "policy routing rule";
+				break;
+			}
+		rcu_read_unlock();
+	}
+	if (why)
+		return why;
+	list_for_each_entry(rt, &r->routes, list)
+		if (rt->fam == fam && rt->tb == RT_TABLE_DEFAULT)
+			return "route in table default";
+	return NULL;
+}
+
 /* Rewrite a family from the records: after a reload or a hardware reset. */
 static void rtr_fam_reload(struct rtr *r, int fam)
 {
 	struct rtr_fam *f = &r->fam[fam];
+	const char *why = rtr_fam_blocker(r, fam);
 	struct rtr_route *rt;
 	struct rtr_nh *nh, *tmp;
 
 	f->aborted = false;
+	if (why) {
+		/* still there: abort again, which also empties a reset LPM */
+		rtr_fam_abort(r, fam, why);
+		return;
+	}
 	f->abort_reason[0] = 0;
 	if (lpm_reset(&f->lpm) || lpm_write_config(&f->lpm, true)) {
 		rtr_fam_abort(r, fam, "hardware");
@@ -1951,19 +2003,81 @@ static void rtr_tuns_refresh(struct rtr *r)
 	}
 }
 
-static bool rtr_tun_fold_clash(struct rtr *r, const struct rtr_tun_desc *d)
+/*
+ * The tunnel CAM matches kind, outer family, key, underlay VRF and a fold of
+ * the remote, not the local endpoint: an entry also takes packets the kernel
+ * would deliver to another tunnel with the same remote (or an IPv6 remote of
+ * the same fold) and a different local address. Offload a tunnel only when no
+ * other up tunnel of its kind could receive such packets. Wildcards (remote
+ * any, the fallback devices, external/collect_md) of the kind take whatever
+ * no exact tunnel matches, so any of them blocks. The underlay VRF is not
+ * compared: the kernel's lookup falls back across links.
+ */
+static bool rtr_tun_rx_ambiguous(struct net_device *dev, const struct rtr_tun_desc *d)
 {
-	unsigned int i;
+	struct net_device *x;
 
-	for (i = 0; i < N_TUN_ID; i++) {
-		const struct rtr_tun *t = r->tuns[i];
+	for_each_netdev(&init_net, x) {
+		const char *kind = x->rtnl_link_ops ? x->rtnl_link_ops->kind : NULL;
+		u8 remote[16] = { };
+		bool v6, gre, md, keyp = false;
+		u32 key = 0;
 
-		if (t && t->d.v6 && d->v6 && t->d.uvrf == d->uvrf && t->d.kind == d->kind &&
-		    t->d.keyp == d->keyp && (!d->keyp || t->d.key == d->key) &&
-		    rtr_fold(t->d.remote, true) == rtr_fold(d->remote, true))
+		if (x == dev || !kind || !(x->flags & IFF_UP))
+			continue;
+		if (!strcmp(kind, "ipip") || !strcmp(kind, "sit") || !strcmp(kind, "gre")) {
+			const struct ip_tunnel *t = netdev_priv(x);
+
+			v6 = false;
+			gre = kind[0] == 'g';
+			md = t->collect_md;
+			memcpy(remote, &t->parms.iph.daddr, 4);
+			if (gre) {
+				keyp = test_bit(IP_TUNNEL_KEY_BIT, t->parms.i_flags);
+				key = be32_to_cpu(t->parms.i_key);
+			}
+		} else if (!strcmp(kind, "ip6tnl") || !strcmp(kind, "ip6gre")) {
+			const struct ip6_tnl *t = netdev_priv(x);
+
+			v6 = true;
+			gre = kind[3] == 'g';
+			md = t->parms.collect_md;
+			memcpy(remote, &t->parms.raddr, 16);
+			if (gre) {
+				keyp = test_bit(IP_TUNNEL_KEY_BIT, t->parms.i_flags);
+				key = be32_to_cpu(t->parms.i_key);
+			}
+		} else {
+			continue;	/* gretap, erspan, ...: other GRE protocol types */
+		}
+		if (v6 != d->v6 || gre != (d->kind == TUN_KIND_GRE))
+			continue;
+		if (md || !memchr_inv(remote, 0, v6 ? 16 : 4))
+			return true;
+		if (keyp == d->keyp && (!keyp || key == d->key) && rtr_fold(remote, v6) == rtr_fold(d->remote, v6))
 			return true;
 	}
 	return false;
+}
+
+/* Say once (per tunnel, while it stays ambiguous) why it is not offloaded. */
+static void rtr_tun_note(struct rtr *r, struct net_device *dev)
+{
+	int i, empty = -1;
+
+	for (i = 0; i < N_TUN_ID; i++) {
+		if (r->tun_note[i] == dev->ifindex) {
+			r->tun_note_seen |= BIT(i);
+			return;
+		}
+		if (!r->tun_note[i] && empty < 0)
+			empty = i;
+	}
+	if (empty >= 0) {
+		r->tun_note[empty] = dev->ifindex;
+		r->tun_note_seen |= BIT(empty);
+	}
+	netdev_info(dev, "another tunnel could receive its packets (the tunnel CAM matches no local endpoint): not offloaded\n");
 }
 
 static void rtr_tun_destroy(struct rtr *r, struct rtr_tun *t)
@@ -2009,10 +2123,6 @@ static void rtr_tun_create(struct rtr *r, struct net_device *dev, const struct r
 	struct rtr_tun *t;
 	int id, cam, tm;
 
-	if (rtr_tun_fold_clash(r, d)) {
-		netdev_info(dev, "IPv6 remote folds onto another tunnel: not offloaded\n");
-		return;
-	}
 	id = rtr_free_bit(r->tun_id_used, r->pend_tun_id, 1, N_TUN_ID);
 	cam = rtr_free_bit(r->cam_used, r->pend_cam, 0, N_TUN_CAM);
 	tm = rtr_free_bit(r->tmpl_used, r->pend_tmpl, 0, N_TMPL);
@@ -2080,12 +2190,18 @@ static void rtr_tun_create(struct rtr *r, struct net_device *dev, const struct r
 
 /* ---------------------------------------------------------------- reconcile */
 
+/*
+ * A VIF's one l3_en bit routes both families: set it only when the kernel
+ * forwards both on the device, so a family with forwarding off (or IPv6
+ * disabled) is never routed in hardware. A difference punts both families.
+ */
 static bool rtr_dev_forwarding(struct net_device *dev)
 {
 	struct in_device *in4 = __in_dev_get_rtnl(dev);
 	struct inet6_dev *in6 = __in6_dev_get(dev);
 
-	return (in4 && IN_DEV_FORWARD(in4)) || (in6 && READ_ONCE(in6->cnf.forwarding));
+	return in4 && IN_DEV_FORWARD(in4) && in6 && !READ_ONCE(in6->cnf.disable_ipv6) &&
+	       READ_ONCE(in6->cnf.forwarding);
 }
 
 /* An upper of a port that needs unicast for MACs other than the station's. */
@@ -2190,6 +2306,7 @@ static void rtr_reconcile(struct rtr *r)
 	lockdep_assert_held(&r->l3_lock);
 	if (!r->l3_ready)
 		return;
+	r->tun_note_seen = 0;
 restart:
 	destroyed = false;
 
@@ -2215,7 +2332,7 @@ restart:
 		if (v && v->kind == VIF_TUNNEL) {
 			struct rtr_tun *t = v->tun;
 
-			if (rtr_tun_desc(r, dev, &td)) {
+			if (rtr_tun_desc(r, dev, &td) && !rtr_tun_rx_ambiguous(dev, &td)) {
 				td.l3_en = rtr_dev_forwarding(dev);
 				if (td.mtu == t->d.mtu && td.l3_en == t->d.l3_en &&
 				    !memcmp(&td, &t->d, offsetof(struct rtr_tun_desc, mtu))) {
@@ -2234,6 +2351,10 @@ restart:
 			continue;	/* gone or changed: destroyed below */
 		}
 		if (!v && rtr_tun_desc(r, dev, &td)) {
+			if (rtr_tun_rx_ambiguous(dev, &td)) {
+				rtr_tun_note(r, dev);
+				continue;
+			}
 			td.l3_en = rtr_dev_forwarding(dev);
 			rtr_tun_create(r, dev, &td);
 			v = rtr_vif_by_dev(r, dev);
@@ -2276,6 +2397,9 @@ again:
 	/* a changed tunnel or VLAN was destroyed above: create its replacement */
 	if (destroyed && pass++ == 0)
 		goto restart;
+	for (i = 0; i < N_TUN_ID; i++)
+		if (!(r->tun_note_seen & BIT(i)))
+			r->tun_note[i] = 0;	/* offloaded, gone or unambiguous now */
 }
 
 /* ---------------------------------------------------------------- events */
@@ -2363,11 +2487,6 @@ static void rtr_route_event(struct rtr *r, int fam, u32 tb, const u8 *pfx, unsig
 	struct rtr_route *rt;
 	int vrf = rtr_tb_vrf(r, tb);
 
-	if (tb == RT_TABLE_DEFAULT && event == FIB_EVENT_ENTRY_REPLACE) {
-		/* consulted after main: a merged VRF 0 would let it beat shorter main routes */
-		rtr_fam_abort(r, fam, "route in table default");
-		return;
-	}
 	if (event == FIB_EVENT_ENTRY_DEL) {
 		rt = rtr_route_find(r, fam, tb, pfx, plen);
 		if (!rt)
@@ -2386,6 +2505,14 @@ static void rtr_route_event(struct rtr *r, int fam, u32 tb, const u8 *pfx, unsig
 		else
 			rtr_fib6_record(rt, w->f6.rt, w->f6.multipath || event == FIB_EVENT_ENTRY_APPEND);
 		rtr_route_resolve(r, rt);
+		if (tb == RT_TABLE_DEFAULT) {
+			/*
+			 * Consulted after main: a merged VRF 0 would let it beat shorter
+			 * main routes. Recorded (not linked) so a reload sees it is there.
+			 */
+			rtr_fam_abort(r, fam, "route in table default");
+			return;
+		}
 	}
 	if (vrf >= 0)
 		rtr_hosts_under(r, fam, vrf, pfx, plen);
